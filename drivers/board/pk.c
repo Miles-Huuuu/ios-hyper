@@ -2517,7 +2517,7 @@ hakios_pk_start(void)
 	while (!err) {
 		unsigned rsn_phase;
 		uint64_t rx_before = wifi_rx.received, tx_before = wifi_tx.submitted;
-		static unsigned pk_idle_polls;
+		static unsigned pk_idle_polls, pk_busy_streak;
 		extern bool pk_has_tx_pending(void);
 		extern void pk_wait_us(unsigned us);
 
@@ -2811,9 +2811,11 @@ hakios_pk_start(void)
 				 * come in 250 us and there are 1024 buffers; something to send ends the sleep at once.
 				 */
 				pk_idle_polls = 0;
+				pk_busy_streak = 0;
 				sleep_us_val = 250;
 			} else if (wifi_net_state != PeachNetOnline) {
 				pk_idle_polls = 0;
+				pk_busy_streak = 0;
 				sleep_us_val = 500;
 			} else {
 				bool screen_off = (hakios_backlight_power != NULL && hakios_backlight_power() == 0);
