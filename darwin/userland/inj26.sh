@@ -248,7 +248,7 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 # Edge Back, the swipe from the screen's right edge (components/edgeback; Settings > Xiaomi, off unless turned on)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib -I"$RN/../include" -I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
-	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m"
+	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m" "$RN/../components/edgeback/edge_tools.m"
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dylib -I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
 	-o "$O/libhakios-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m"

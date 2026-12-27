@@ -215,6 +215,9 @@ tags yet, so the current work is one section.
   BGRA8Unorm / BGRA8Unorm_sRGB, which QuartzCore accepts here (`libhakios-weather-xr.dylib`, injected into Weather)
 - Settings: the Tweaks row is hidden when iOS was started without tweaks (`notweaks=1`): its switches would do nothing then
 - Xiaomi 17 Pro Max: the Camera app on the rear display, with a live picture, zoom, timer and shutter (Settings > Xiaomi > Camera, off unless turned on)
+- Settings > Xiaomi > Accessibility, all off unless turned on: Back gesture (called Edge Back before), Quick ball (a floating button
+  with five actions) and Side toolbox (apps from a line at the screen's edge). Not in landscape or on the Lock Screen
+- Xiaomi 17 Pro Max: no thin line any more in the middle of the screen, nor a free pixel at its left edge
 
 ## 2026-12-24
 

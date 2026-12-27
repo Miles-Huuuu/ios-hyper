@@ -251,7 +251,7 @@ rw_eb_hyper_notch(double bounds_w, double bounds_h, bool is_right, double y_cent
 	double dir = is_right ? -1.0 : 1.0, x_edge = is_right ? bounds_w : 0.0;
 	double yc = rw_eb_clamp_d(y_center, 0.0, bounds_h);
 	double mid = x_edge + dir * (d * 0.5 + 0.7);
-	const double past = is_right ? 0.0 : 1.0;       /* on the left it starts a point past the edge: a pixel stayed free there */
+	const double past = is_right ? 0.0 : 1.0;       /* on the left it starts a point past the edge */
 	struct rw_eb_pt up[7], down[7];
 
 	if (out == NULL) {
