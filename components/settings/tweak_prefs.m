@@ -1349,7 +1349,7 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 @end
 
 @implementation HKXiaomiController {
-	NSArray<NSNumber *> *_parts;
+	NSArray<NSArray<NSNumber *> *> *_parts;         // the groups, and the rows in each
 	BOOL _zh;
 }
 
@@ -1357,13 +1357,12 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 {
 	self = [super initWithStyle:UITableViewStyleInsetGrouped];
 	if (self) {
-		NSMutableArray *parts = [NSMutableArray arrayWithObject:@(HKPartHyperOS)];
+		NSMutableArray *parts = [NSMutableArray arrayWithObject:@[ @(HKPartHyperOS) ]];
 		if (rear_sysctl_get("kern.hakios.rear_face_gate", -1) >= 0) {
-			[parts addObject:@(HKPartRear)];
-			[parts addObject:@(HKPartCamera)];
+			[parts addObject:@[ @(HKPartRear), @(HKPartCamera) ]];
 		}
 		if (rear_sysctl_get("hw.nx789j_edgeback_enable", -1) >= 0) {
-			[parts addObject:@(HKPartEdgeBack)];
+			[parts addObject:@[ @(HKPartEdgeBack) ]];
 		}
 		_parts = parts;
 		_zh = chinese();
@@ -1376,9 +1375,9 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 	edge_back_set(s.isOn);
 }
 
-- (HKPart)part:(NSInteger)section
+- (HKPart)part:(NSIndexPath *)at
 {
-	return (HKPart)_parts[(NSUInteger)section].integerValue;
+	return (HKPart)_parts[(NSUInteger)at.section][(NSUInteger)at.row].integerValue;
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
@@ -1389,22 +1388,14 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
-	(void)tableView, (void)section;
-	return 1;
+	(void)tableView;
+	return (NSInteger)_parts[(NSUInteger)section].count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	(void)tableView;
-	switch ([self part:section]) {
-	case HKPartHyperOS:
-		return _zh ? @"手机会重新启动并直接进入澎湃 OS。" : @"Your phone restarts straight into HyperOS.";
-	case HKPartEdgeBack:
-		return _zh ? @"从屏幕左边缘或右边缘向内轻扫即可返回，取代 iOS 自带的返回手势。对开启后打开的 App 生效。"
-		           : @"Swipe in from the left or right edge of the screen to go back, in place of the iOS back gesture. Works in apps opened after you turn it on.";
-	default:
-		return nil;
-	}
+	return section != 0 ? nil : _zh ? @"手机会重新启动并直接进入澎湃 OS。" : @"Your phone restarts straight into HyperOS.";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -1412,14 +1403,14 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 	(void)tableView;
 	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];     // (a few rows)
 	UISwitch *s;
-	switch ([self part:indexPath.section]) {
+	switch ([self part:indexPath]) {
 	case HKPartHyperOS:
 		cell.textLabel.text = _zh ? @"切换到澎湃 OS" : @"Switch to HyperOS";
 		cell.textLabel.textColor = UIColor.systemBlueColor;
 		break;
 	case HKPartRear:
 	case HKPartCamera: {
-		HKRearPage page = [self part:indexPath.section] == HKPartCamera ? HKRearCamera : HKRearMain;
+		HKRearPage page = [self part:indexPath] == HKPartCamera ? HKRearCamera : HKRearMain;
 		cell.textLabel.text = rear_title(page);
 		cell.imageView.image = rear_icon(page);
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
@@ -1440,7 +1431,7 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	switch ([self part:indexPath.section]) {
+	switch ([self part:indexPath]) {
 	case HKPartHyperOS:
 		[HKTweaksTarget switchToHyperOS:(UIView *)[tableView cellForRowAtIndexPath:indexPath] ?: tableView];
 		break;
