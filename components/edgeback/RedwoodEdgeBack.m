@@ -1031,43 +1031,18 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
 
 - (void)triggerReturnToHome
 {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        BOOL ok = NO;
-        int fd = open(HAKIOS_TOUCH_DEVICE, O_WRONLY);
-        if (fd >= 0) {
-            struct hakios_touch down = {
-                .time = mach_absolute_time(),
-                .type = HAKIOS_BUTTON_DOWN,
-                .finger = HAKIOS_BUTTON_HOME,
-                .x = 0,
-                .y = 0,
-            };
-            struct hakios_touch up = {
-                .time = 0,
-                .type = HAKIOS_BUTTON_UP,
-                .finger = HAKIOS_BUTTON_HOME,
-                .x = 0,
-                .y = 0,
-            };
-            if (write(fd, &down, sizeof(down)) == (ssize_t)sizeof(down)) {
-                usleep(30000);
-                up.time = mach_absolute_time();
-                if (write(fd, &up, sizeof(up)) == (ssize_t)sizeof(up)) {
-                    ok = YES;
-                }
-            }
-            close(fd);
-        }
-        if (!ok) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                id uiCtrl = eb_objc_shared_instance("SBUIController");
-                SEL menuSel = sel_registerName("clickedMenuButton");
-                if (uiCtrl != nil && [uiCtrl respondsToSelector:menuSel]) {
-                    ((void (*)(id, SEL))objc_msgSend)(uiCtrl, menuSel);
-                }
-            });
-        }
-    });
+    int fd = self.devFd;
+    if (fd < 0) {
+        eb_log("[edgeback] root->home aborted: devFd < 0\n");
+        return;
+    }
+    struct rw_edgeback_synth_req req;
+    memset(&req, 0, sizeof(req));
+    req.orientation = self.lastPushedOrient;
+    req.ui_y_permille = 0u;
+    if (ioctl(fd, RW_EB_IOC_RETURN_HOME, &req) != 0) {
+        eb_log("[edgeback] RW_EB_IOC_RETURN_HOME failed errno=%d\n", errno);
+    }
 }
 
 - (void)onContextNote:(NSNotification *)note

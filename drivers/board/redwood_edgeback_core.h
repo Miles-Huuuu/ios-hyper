@@ -31,6 +31,11 @@
 #define RW_EB_SYNTH_STEPS               10u
 #define RW_EB_SYNTH_STEP_MS             8u
 #define RW_EB_SYNTH_UP_DELAY_MS         4u
+#define RW_EB_SYNTH_KIND_BACK           0u
+#define RW_EB_SYNTH_KIND_HOME           1u
+#define RW_EB_HOME_SYNTH_STEPS          10u
+#define RW_EB_HOME_SYNTH_STEP_MS        10u
+#define RW_EB_HOME_SYNTH_UP_DELAY_MS    2u
 #define RW_EB_HAPTIC_COOLDOWN_US        120000ULL
 #define RW_EB_UI_UPDATE_MIN_US          6000ULL
 
@@ -118,10 +123,14 @@ struct rw_eb_machine {
 	uint64_t landscape_armed_us;
 
 	bool     synth_active;
+	uint8_t  synth_kind;
 	uint32_t synth_orient;
 	uint32_t synth_step;
 	uint32_t synth_y_px;
 	uint32_t synth_end_px;
+	uint32_t synth_x_px;
+	uint32_t synth_start_y_px;
+	uint32_t synth_end_y_px;
 	uint32_t synth_last_x;
 	uint32_t synth_last_y;
 
@@ -543,6 +552,7 @@ rw_eb_begin_synth(struct rw_eb_machine *m, uint32_t orient, int32_t logical_y_px
 
 	rw_eb_ui_to_norm(orient, 3u, safe_y, &norm_x, &norm_y);
 	m->synth_active = true;
+	m->synth_kind = RW_EB_SYNTH_KIND_BACK;
 	(void)rw_eb_next_gen(&m->synth_gen);
 	m->synth_orient = orient;
 	m->synth_step = 0u;
@@ -1092,6 +1102,41 @@ rw_eb_step_synth_tick(struct rw_eb_machine *m, uint32_t gen, uint64_t now_mach,
 		return;
 	}
 	m->synth_step++;
+	if (m->synth_kind == RW_EB_SYNTH_KIND_HOME) {
+		if (m->synth_step <= RW_EB_HOME_SYNTH_STEPS) {
+			uint32_t k = m->synth_step;
+			uint32_t span = (m->synth_start_y_px > m->synth_end_y_px) ?
+			    (m->synth_start_y_px - m->synth_end_y_px) : 0u;
+			uint32_t ui_y = m->synth_start_y_px - (span * k) / RW_EB_HOME_SYNTH_STEPS;
+			uint32_t norm_x = 0u, norm_y = 0u;
+
+			rw_eb_ui_to_norm(m->synth_orient, m->synth_x_px, ui_y, &norm_x, &norm_y);
+			m->synth_last_x = norm_x;
+			m->synth_last_y = norm_y;
+
+			act->has_synth_sample = true;
+			act->synth_sample.time_mach = now_mach;
+			act->synth_sample.type = REDWOOD_TOUCH_MOVE;
+			act->synth_sample.finger = RW_EB_SYNTH_FINGER;
+			act->synth_sample.x = norm_x;
+			act->synth_sample.y = norm_y;
+			act->arm_synth_timer = true;
+			act->synth_timer_ms = (k == RW_EB_HOME_SYNTH_STEPS) ?
+			    RW_EB_HOME_SYNTH_UP_DELAY_MS : RW_EB_HOME_SYNTH_STEP_MS;
+			act->synth_timer_gen = m->synth_gen;
+		} else {
+			act->has_synth_sample = true;
+			act->synth_sample.time_mach = now_mach;
+			act->synth_sample.type = REDWOOD_TOUCH_UP;
+			act->synth_sample.finger = RW_EB_SYNTH_FINGER;
+			act->synth_sample.x = m->synth_last_x;
+			act->synth_sample.y = m->synth_last_y;
+			(void)rw_eb_next_gen(&m->synth_gen);
+			m->synth_active = false;
+			m->synth_kind = RW_EB_SYNTH_KIND_BACK;
+		}
+		return;
+	}
 	if (m->synth_step <= RW_EB_SYNTH_STEPS) {
 		uint32_t k = m->synth_step;
 		uint32_t dist = (m->synth_end_px > 3u) ? (m->synth_end_px - 3u) : 600u;
@@ -1214,6 +1259,76 @@ rw_eb_request_test_synth(struct rw_eb_machine *m, const struct rw_edgeback_synth
 	ui_h = rw_eb_orient_is_landscape(orient) ? RW_EB_PHYS_W : RW_EB_PHYS_H;
 	y_px = (int32_t)((ui_h * y_pm) / 1000u);
 	rw_eb_begin_synth(m, orient, y_px, now_mach, act);
+}
+
+/*
+ * Synthesize a native full-screen bottom Home Bar swipe-up (DeckSwipeUp) from y=99.2% to y=64.0%
+ * over 10 steps x 10 ms (~100 ms) using RW_EB_SYNTH_FINGER, bypassing /dev/hakios-touch root check.
+ */
+static inline void
+rw_eb_request_home_swipe(struct rw_eb_machine *m, const struct rw_edgeback_synth_req *req,
+    uint64_t now_mach, struct rw_eb_actions *act)
+{
+	uint32_t orient = m->ctx.orientation;
+	uint32_t ui_w, ui_h, start_x, start_y, end_y;
+	uint32_t norm_x = 0u, norm_y = 0u;
+
+	rw_eb_actions_reset(act);
+	if ((m->ctx.flags & (RW_EB_CTX_SCREEN_OFF | RW_EB_CTX_LOCKED |
+	    RW_EB_CTX_HOME_SCREEN | RW_EB_CTX_OVERLAY_OPEN)) != 0u) {
+		return;
+	}
+	if ((m->hw_down_mask & (1u << RW_EB_SYNTH_FINGER)) != 0u) {
+		return;
+	}
+	if (req != NULL && rw_eb_orient_is_valid(req->orientation)) {
+		orient = req->orientation;
+	}
+	if (!rw_eb_orient_is_valid(orient)) {
+		orient = RW_EB_ORIENT_PORTRAIT;
+	}
+	if (m->synth_active) {
+		act->emit_synth_abort_up = true;
+		act->synth_abort_up.time_mach = now_mach;
+		act->synth_abort_up.type = REDWOOD_TOUCH_UP;
+		act->synth_abort_up.finger = RW_EB_SYNTH_FINGER;
+		act->synth_abort_up.x = m->synth_last_x;
+		act->synth_abort_up.y = m->synth_last_y;
+		act->cancel_synth_timer = true;
+		m->stats.synth_aborted++;
+	}
+
+	ui_w = rw_eb_orient_is_landscape(orient) ? RW_EB_PHYS_H : RW_EB_PHYS_W;
+	ui_h = rw_eb_orient_is_landscape(orient) ? RW_EB_PHYS_W : RW_EB_PHYS_H;
+	start_x = ui_w / 2u;
+	start_y = (ui_h * 992u) / 1000u;
+	end_y = (ui_h * 640u) / 1000u;
+	if (start_y >= ui_h) {
+		start_y = ui_h - 1u;
+	}
+
+	rw_eb_ui_to_norm(orient, start_x, start_y, &norm_x, &norm_y);
+	m->synth_active = true;
+	m->synth_kind = RW_EB_SYNTH_KIND_HOME;
+	(void)rw_eb_next_gen(&m->synth_gen);
+	m->synth_orient = orient;
+	m->synth_step = 0u;
+	m->synth_x_px = start_x;
+	m->synth_start_y_px = start_y;
+	m->synth_end_y_px = end_y;
+	m->synth_last_x = norm_x;
+	m->synth_last_y = norm_y;
+
+	act->has_synth_sample = true;
+	act->synth_sample.time_mach = now_mach;
+	act->synth_sample.type = REDWOOD_TOUCH_DOWN;
+	act->synth_sample.finger = RW_EB_SYNTH_FINGER;
+	act->synth_sample.x = norm_x;
+	act->synth_sample.y = norm_y;
+	act->arm_synth_timer = true;
+	act->synth_timer_ms = RW_EB_HOME_SYNTH_STEP_MS;
+	act->synth_timer_gen = m->synth_gen;
+	m->stats.synth_started++;
 }
 
 #endif /* _BSD_DEV_REDWOOD_EDGEBACK_CORE_H_ */

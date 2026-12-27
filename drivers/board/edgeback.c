@@ -392,6 +392,19 @@ eb_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unused struc
 		lck_mtx_unlock(&eb_lock);
 		break;
 	}
+	case RW_EB_IOC_RETURN_HOME: {
+		struct rw_edgeback_synth_req req;
+		if ((fflag & FWRITE) == 0) {
+			return EPERM;
+		}
+		memcpy(&req, data, sizeof(req));
+		lck_mtx_lock(&eb_lock);
+		rw_eb_request_home_swipe(&g_eb, &req, mach_absolute_time(), &act);
+		eb_inject_actions_locked(&act, NULL);
+		have_act = true;
+		lck_mtx_unlock(&eb_lock);
+		break;
+	}
 	default:
 		rc = ENOTTY;
 		break;

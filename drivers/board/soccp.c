@@ -791,7 +791,7 @@ static uint32_t fastchg_wls_clr = 1; /* default 1: clear latched nu1671 INT_LO/H
 static uint32_t fastchg_cp = 1; /* default 1: safe 2:1 PPS charge pump (Stage B+ <= 4.8A / ~48W, sc8585 BUS_OCP=0x16=5.4A) */
 static uint32_t fastchg_cp_ma = 4800;
 static uint32_t fastchg_cp4 = 1; /* default 1: 4:1 PPS on pdo6 (5-20V/4A, target ~60-68W, sc8585 BUS_OCP=0x12=4.8A) */
-static uint32_t fastchg_cp4_ma = 3800;
+static uint32_t fastchg_cp4_ma = 3950;
 static bool cp_is_4to1;
 static bool cp4_blocked;
 static unsigned btc_hot_cnt;
@@ -1295,7 +1295,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		bool adc_ok = hakios_cp_read_adc(raw, &r0b, &r11);
 		const char *abort_why = NULL;
 		const char *tag = cp_is_4to1 ? "cp4to1" : "cp2to1";
-		int cv_bmv = cp_is_4to1 ? 4330 : 4350;
+		int cv_bmv = 4350;
 		int max_bmv = 4400;
 		int max_bma = cp_is_4to1 ? 15000 : 9500;
 		uint32_t min_vbus = cp_is_4to1 ? 12000u : 6500u;
@@ -1375,9 +1375,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		uint32_t pps_max_ma = cp_is_4to1 ? pps20_max_ma : pps5_max_ma;
 		uint32_t pps_min_mv = cp_is_4to1 ? pps20_min_mv : pps5_min_mv;
 		uint32_t pps_max_mv = cp_is_4to1 ? pps20_max_mv : pps5_max_mv;
-		uint32_t cp_cap_ma = cp_is_4to1 ? 3700u : 4200u;
-		int bma_soft = cp_is_4to1 ? 13500 : 8400;
-		int bma_hard = cp_is_4to1 ? 14200 : 8800;
+		uint32_t cp_cap_ma = cp_is_4to1 ? 3900u : 4200u;
+		int bma_soft = cp_is_4to1 ? 13500 : 8800;
+		int bma_hard = cp_is_4to1 ? 14200 : 9200;
 		uint32_t v_step = cp_is_4to1 ? 80u : 40u;
 
 		if (pps_max_ma > 0 && target_ma > pps_max_ma) {
@@ -1399,8 +1399,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				cp_ireq_ma = target_ma;
 			}
 		}
-		uint32_t vmax = cp_is_4to1 ? ((uint32_t)bmv * 4u + 1800u) : ((uint32_t)bmv * 2u + 1200u);
-		uint32_t v_ceil = cp_is_4to1 ? 19200u : 10200u;
+		uint32_t vmax = cp_is_4to1 ? ((uint32_t)bmv * 4u + 2400u) : ((uint32_t)bmv * 2u + 1500u);
+		uint32_t v_ceil = cp_is_4to1 ? 19800u : 10600u;
 		if (vmax > v_ceil) {
 			vmax = v_ceil;
 		}
@@ -1435,7 +1435,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		int bmv = 0, bma = 0, btc = 0;
 		if (hakios_bq_live(&bmv, &bma, &btc) && bmv >= 3200 && bmv < 4300 && btc >= 15 && btc <= 40) {
 			bool try4 = fastchg_cp4 && !cp4_blocked && pps20_max_ma >= 3500 && pps20_max_mv >= 19000 &&
-			    bmv < 4250 && btc <= 38;
+			    bmv < 4300 && btc <= 40;
 			bool use4 = false;
 			bool prepped = false;
 
@@ -1453,7 +1453,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				uint32_t p_min = use4 ? pps20_min_mv : pps5_min_mv;
 				uint32_t p_max = use4 ? pps20_max_mv : pps5_max_mv;
 				uint32_t v0 = (uint32_t)bmv * ratio + (use4 ? 450u : 350u);
-				uint32_t v0_cap = use4 ? 18500u : 9600u;
+				uint32_t v0_cap = use4 ? 18800u : 9600u;
 				if (v0 < p_min) {
 					v0 = p_min;
 				}
@@ -1465,7 +1465,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				}
 				uint32_t i0 = use4 ? 1500u : 2000u;
 				uint32_t lo_tol = use4 ? 400u : 150u;
-				uint32_t hi_tol = use4 ? 1200u : 800u;
+				uint32_t hi_tol = use4 ? 1500u : 800u;
 				uint32_t tgt_mv = (uint32_t)bmv * ratio;
 				uint32_t lo_mv = tgt_mv > lo_tol ? tgt_mv - lo_tol : 0u;
 				uint32_t hi_mv = tgt_mv + hi_tol;
@@ -1475,7 +1475,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				bool ok_chk = false;
 
 				if (w_pps) {
-					/* Poll up to 3.0s so 5V -> 17-18V (4:1) PPS ramps have time to settle. */
+					/* Poll up to 3.0s so 5V -> 17-18V (4:1) PPS ramps have time to settle; re-send once at 1.5s for 4:1 APDO switches. */
 					for (int k = 0; k < 12; k++) {
 						delay_for_interval(250, NSEC_PER_MSEC);
 						ok_chk = mca_read_u32(MCA_PROP_BUS_VOLT, &vchk);
@@ -1484,6 +1484,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 						ichk /= 1000u;
 						if (ok_chk && (vchk < 3500u || (vchk >= lo_mv && vchk <= hi_mv))) {
 							break;
+						}
+						if (use4 && k == 5) {
+							(void)soccp_select_pps(v0, i0);
 						}
 					}
 				}

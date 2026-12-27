@@ -165,6 +165,7 @@ _Static_assert(sizeof(struct rw_edgeback_synth_req) == 8u, "rw_edgeback_synth_re
 #define RW_EB_IOC_SET_CONTEXT           _IOW('E', 3, struct rw_edgeback_context)
 #define RW_EB_IOC_GET_STATS             _IOR('E', 4, struct rw_edgeback_stats)
 #define RW_EB_IOC_TEST_SYNTH            _IOW('E', 5, struct rw_edgeback_synth_req)
+#define RW_EB_IOC_RETURN_HOME           _IOW('E', 6, struct rw_edgeback_synth_req)
 #endif
 
 #ifdef KERNEL
