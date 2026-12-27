@@ -1185,6 +1185,18 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  
  /*
   * Jetsam Page Shortage Thresholds (PSTs):
+@@ -9452,6 +9452,11 @@ memorystatus_control(struct proc *p, struct memorystatus_control_args *args, int
+ 	case MEMORYSTATUS_CMD_FREEZER_CONTROL:
+ 		error = memorystatus_freezer_control(args->flags, args->buffer, args->buffersize, ret);
+ 		break;
++#else /* !CONFIG_FREEZE */
++	case MEMORYSTATUS_CMD_SET_PROCESS_IS_FREEZABLE:
++		/* hakios: CONFIG_FREEZE is off, so disabling freeze (flags == 0) is a no-op */
++		error = (args->flags == 0) ? 0 : EINVAL;
++		break;
+ #endif /* CONFIG_FREEZE */
+ 
+ #if DEVELOPMENT || DEBUG
 diff --git a/bsd/kern/kern_memorystatus_internal.h b/bsd/kern/kern_memorystatus_internal.h
 --- a/bsd/kern/kern_memorystatus_internal.h
 +++ b/bsd/kern/kern_memorystatus_internal.h
