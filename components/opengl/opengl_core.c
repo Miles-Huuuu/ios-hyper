@@ -286,6 +286,60 @@ my_glGetQueryObjectuiv(void *context, GLuint id, GLenum pname, GLuint *params)
 extern void glReadPixels(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
 
 /*
+ * The names iOS's applications look for in GL_EXTENSIONS and Mesa does not list, though they work here:
+ *   GL_IMG_texture_compression_pvrtc        (2026-12-07, Jetpack Joyride) every iPhone reads PVRTC and iOS games count on it;
+ *                                           the textures are decoded here (my_glCompressedTexImage2D)
+ *   GL_APPLE_framebuffer_multisample        (2026-12-27) OpenGL ES 1 and 2's way to a multisampled picture: its two functions
+ *                                           are below (my_glResolveMultisampleFramebufferAPPLE)
+ * Not GL_EXT_shader_framebuffer_fetch, which iPhones list too: this Mesa's Vulkan driver cannot do it (a shader that reads
+ * gl_LastFragData crashed on a PC).
+ */
+#define NAME_PVRTC      "GL_IMG_texture_compression_pvrtc"
+#define NAME_MSAA       "GL_APPLE_framebuffer_multisample"
+
+static bool
+names_have(const char *names, const char *name)
+{
+	size_t n = strlen(name);
+
+	for (const char *at = names; (at = strstr(at, name)) != NULL; at += n) {
+		if ((at == names || at[-1] == ' ') && (at[n] == ' ' || at[n] == 0)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static const char *
+extension_names(unsigned long api, const char *mesa)
+{
+	static char *made[4];
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	char *names;
+
+	if (api >= 4) {
+		return mesa;
+	}
+	pthread_mutex_lock(&lock);
+	if ((names = made[api]) == NULL && (names = malloc(strlen(mesa) + 80)) != NULL) {
+		strcpy(names, mesa);
+		if (names[0] != 0 && names[strlen(names) - 1] != ' ') {
+			strcat(names, " ");
+		}
+		if (!names_have(names, NAME_PVRTC)) {
+			strcat(names, NAME_PVRTC " ");
+		}
+		if (api < 3 && !names_have(names, NAME_MSAA)) {
+			strcat(names, NAME_MSAA " ");
+		}
+		names[strlen(names) - 1] = 0;
+		made[api] = names;
+	}
+	pthread_mutex_unlock(&lock);
+	return names != NULL ? names : mesa;
+}
+
+/*
  * glGetString, said every time with its answer, and never NULL: Mesa answers NULL for a name it does not know, and a game
  * that measures the answer (strlen) dies of it.
  */
@@ -297,29 +351,8 @@ my_glGetString(void *context, GLenum name)
 	enter(context);
 	answer = glGetString(name);
 	say("glGetString(%#x): %.200s\n", name, answer != NULL ? (const char *)answer : "NULL -> \"\"");
-	/*
-	 * (2026-12-07, Jetpack Joyride) every iPhone GPU reads PVRTC and iOS games count on it; Mesa has none. The textures
-	 * are decoded here (my_glCompressedTexImage2D), so the extension is named like on an iPhone.
-	 */
-	if (name == 0x1f03 /* GL_EXTENSIONS */ && answer != NULL && strstr((const char *)answer, "GL_IMG_texture_compression_pvrtc") == NULL) {
-		static char *with_pvrtc;
-		static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-
-		pthread_mutex_lock(&lock);
-		if (with_pvrtc == NULL) {
-			size_t n = strlen((const char *)answer);
-
-			with_pvrtc = malloc(n + 40);
-			if (with_pvrtc != NULL) {
-				memcpy(with_pvrtc, answer, n);
-				strcpy(with_pvrtc + n, n > 0 && answer[n - 1] != ' ' ? " GL_IMG_texture_compression_pvrtc" :
-				    "GL_IMG_texture_compression_pvrtc");
-			}
-		}
-		pthread_mutex_unlock(&lock);
-		if (with_pvrtc != NULL) {
-			return (const GLubyte *)with_pvrtc;
-		}
+	if (name == 0x1f03 /* GL_EXTENSIONS */ && answer != NULL && context != NULL) {
+		return (const GLubyte *)extension_names(((struct eagl *)context)->api, (const char *)answer);
 	}
 	return answer != NULL ? answer : (const GLubyte *)"";
 }
