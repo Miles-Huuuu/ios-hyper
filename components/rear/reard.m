@@ -73,7 +73,7 @@
 
 #define HIST_LEN        48
 #define AOD_IDLE_SECS   30.0
-#define DEFAULT_TIMEOUT 180
+#define DEFAULT_TIMEOUT 10
 #define UNLOCK_SECS     10.0
 #define SPLASH_SECS     10.0
 
@@ -205,7 +205,9 @@ static int g_last_front_bright = 0x180;
 static int g_pref_bright = 0x180;
 static bool g_user_power = true;
 
+static uint64_t g_last_wake_pulse_ms;
 static void hw_set_power(bool on) { int v = on ? 1 : 0; if (g_hw_power != v) { g_hw_power = v; set_sysctl("kern.hakios.rear_power", v); } }
+static void hw_wake_pulse(void) { g_hw_power = 1; g_last_wake_pulse_ms = now_ms(); set_sysctl("kern.hakios.rear_power", 1); }
 static void hw_set_brightness(int level) {
 	level = MAX(8, MIN(4095, level));
 	if (g_hw_bright != level) { g_hw_bright = level; set_sysctl("kern.hakios.rear_brightness", level); }
@@ -329,12 +331,23 @@ idle_timeout_secs(void)
 {
 	static struct timespec seen;
 	static int cached = DEFAULT_TIMEOUT;
+	static int synced = -1;
 	struct stat st;
-	if (stat(TIMEOUT_FILE, &st) != 0) { return DEFAULT_TIMEOUT; }
-	if (st.st_mtimespec.tv_sec == seen.tv_sec && st.st_mtimespec.tv_nsec == seen.tv_nsec) { return cached; }
-	seen = st.st_mtimespec;
-	NSString *txt = [NSString stringWithContentsOfFile:@TIMEOUT_FILE encoding:NSUTF8StringEncoding error:nil];
-	if (txt.length > 0) { int v = txt.intValue; cached = (v <= 0) ? 0 : MAX(30, MIN(3600, v)); }
+	if (stat(TIMEOUT_FILE, &st) != 0) {
+		cached = DEFAULT_TIMEOUT;
+		seen.tv_sec = 0; seen.tv_nsec = 0;
+	} else if (st.st_mtimespec.tv_sec != seen.tv_sec || st.st_mtimespec.tv_nsec != seen.tv_nsec) {
+		seen = st.st_mtimespec;
+		NSString *txt = [NSString stringWithContentsOfFile:@TIMEOUT_FILE encoding:NSUTF8StringEncoding error:nil];
+		if (txt.length > 0) {
+			int v = txt.intValue;
+			cached = (v <= 0) ? 0 : MAX(5, MIN(3600, v));
+		}
+	}
+	if (synced != cached) {
+		synced = cached;
+		set_sysctl("kern.hakios.rear_face_timeout", cached);
+	}
 	return cached;
 }
 
@@ -2572,6 +2585,9 @@ static void note_activity(const char *reason) {
 	int to = idle_timeout_secs();
 	rear_awake_until = (to > 0) ? [now dateByAddingTimeInterval:to] : [NSDate distantFuture];
 	if (rear_auto_asleep) { rear_auto_asleep = false; say("wake: %s", reason); }
+	if (g_user_power && reason != NULL && strcmp(reason, "front off") != 0 && strcmp(reason, "boot") != 0) {
+		hw_wake_pulse();
+	}
 }
 static bool is_front_on(void) { return sysctl_get("hw.backlight.power", 0) == 1; }
 static bool is_front_locked(NSDate *now) {
@@ -2579,7 +2595,9 @@ static bool is_front_locked(NSDate *now) {
 	return !rear_unlocked_until || [now timeIntervalSinceDate:rear_unlocked_until] >= 0;
 }
 static bool is_in_place_aod(NSDate *now) {
-	return g_force_aod || is_front_locked(now) || (last_touch_at && [now timeIntervalSinceDate:last_touch_at] >= AOD_IDLE_SECS);
+	int to = idle_timeout_secs();
+	double aod_after = (to > 0) ? MAX(5.0, MIN(AOD_IDLE_SECS, (double)to)) : AOD_IDLE_SECS;
+	return g_force_aod || is_front_locked(now) || (last_touch_at && [now timeIntervalSinceDate:last_touch_at] >= aod_after);
 }
 static NSArray<NSString *> *pages_list(void) {
 	NSMutableArray<NSString *> *a = [NSMutableArray arrayWithObjects:@"clock", nil];
@@ -3160,8 +3178,18 @@ main(void)
 				apply_prefs(false);
 				if (!g_user_power) { hw_set_power(false); last_key = nil; if (timer_interval_ns != TICK_SLOW_NS) { timer_interval_ns = TICK_SLOW_NS; dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, TICK_SLOW_NS), TICK_SLOW_NS, 100 * NSEC_PER_MSEC); } return; }
 
+				int gate_mode = sysctl_get("kern.hakios.rear_face_gate", 0);
+				int ori = (gate_mode != 0) ? sysctl_get("hw.sensors.orientation", 0) : 0;
+				bool face_down = (gate_mode != 0 && ori == 6);
+				static bool g_was_face_down;
+				if (face_down && !g_was_face_down) {
+					g_force_aod = false;
+					note_activity("face down");
+				}
+				g_was_face_down = face_down;
+
 				bool auto_timer = (timer_state == 3 && timer_left() > 0) || timer_state == 2;
-				bool keep_alive = front_on || (playing && !is_night_hour(now)) || pomo_running || (timer_state == 3 && timer_left() > 0);
+				bool keep_alive = face_down || front_on || (playing && !is_night_hour(now)) || pomo_running || (timer_state == 3 && timer_left() > 0);
 				int to = idle_timeout_secs();
 				if (!keep_alive && to > 0 && rear_awake_until && [now timeIntervalSinceDate:rear_awake_until] >= 0) {
 					if (!rear_auto_asleep) { rear_auto_asleep = true; say("sleep: idle %ds", to); }
@@ -3199,10 +3227,27 @@ main(void)
 					say("music: auto-pop music page (chosen cleared)");
 				}
 				g_was_active_music = active_music;
+				static bool g_was_active_timer;
+				if (active_timer && !g_was_active_timer) {
+					g_force_aod = false;
+					note_activity("timer start");
+				}
+				g_was_active_timer = active_timer;
 				if (g_power_splash_active && !power_splash) {
 					g_power_splash_active = false;
 					if (!g_splash_user_moved) { chosen_screen = nil; }
 					g_splash_user_moved = false;
+				}
+
+				/* Pause unnecessary drawing when kernel orientation gate has the panel off (blocked or grace expired) */
+				int panel_active = (gate_mode != 0) ? sysctl_get("kern.hakios.rear_panel_active", 1) : 1;
+				if (gate_mode != 0 && panel_active == 0 && (now_ms() - g_last_wake_pulse_ms) >= 600) {
+					last_key = nil;
+					if (timer_interval_ns != TICK_SLOW_NS) {
+						timer_interval_ns = TICK_SLOW_NS;
+						dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, TICK_SLOW_NS), TICK_SLOW_NS, 100 * NSEC_PER_MSEC);
+					}
+					return;
 				}
 
 				/* Priority: charger 10 s splash (unless user swiped away) > active music > running pomo > running timer > paused music > paused timer > clock */

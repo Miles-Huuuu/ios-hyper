@@ -53,6 +53,7 @@
 #include <mach/mach.h>
 #include <spawn.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
 
 extern char **environ;
@@ -446,10 +447,203 @@ owner_of(UIView *v)
 
 static __weak UINavigationController *modal_nav;                 // only if no navigation controller was found
 
+#define REAR_TIMEOUT_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.timeout"
+#define REAR_TIMEOUT_DEFAULT 10
+
+static int
+rear_sysctl_get(const char *name, int fallback)
+{
+	int v = fallback;
+	size_t n = sizeof(v);
+	return sysctlbyname(name, &v, &n, NULL, 0) == 0 ? v : fallback;
+}
+
+static void
+rear_sysctl_set(const char *name, int v)
+{
+	(void)sysctlbyname(name, NULL, NULL, &v, sizeof(v));
+}
+
+static int
+rear_read_timeout(void)
+{
+	NSString *txt = [NSString stringWithContentsOfFile:REAR_TIMEOUT_FILE encoding:NSUTF8StringEncoding error:nil];
+	if (txt.length > 0) {
+		int v = txt.intValue;
+		return (v <= 0) ? 0 : (v < 5 ? 5 : (v > 3600 ? 3600 : v));
+	}
+	int k = rear_sysctl_get("kern.hakios.rear_face_timeout", REAR_TIMEOUT_DEFAULT);
+	return (k <= 0) ? 0 : (k < 5 ? 5 : (k > 3600 ? 3600 : k));
+}
+
+static void
+rear_save_timeout(int secs)
+{
+	int v = (secs <= 0) ? 0 : (secs < 5 ? 5 : (secs > 3600 ? 3600 : secs));
+	NSString *dir = [REAR_TIMEOUT_FILE stringByDeletingLastPathComponent];
+	[[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+	NSString *out = [NSString stringWithFormat:@"%d\n", v];
+	[out writeToFile:REAR_TIMEOUT_FILE atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	rear_sysctl_set("kern.hakios.rear_face_timeout", v);
+	say(@"rear settings: timeout saved = %ds", v);
+}
+
+@interface HKRearDisplaySettingsViewController : UITableViewController
+@end
+
+@implementation HKRearDisplaySettingsViewController {
+	NSArray<NSNumber *> *_presets;
+	int _timeoutSecs;
+	int _gateMode;
+	BOOL _zh;
+}
+
+- (instancetype)init
+{
+	self = [super initWithStyle:UITableViewStyleInsetGrouped];
+	if (self) {
+		_presets = @[ @5, @10, @15, @30, @60, @180, @0 ];
+		_zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+		_timeoutSecs = rear_read_timeout();
+		_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 1);
+	}
+	return self;
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+	[super viewWillAppear:animated];
+	_timeoutSecs = rear_read_timeout();
+	_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 1);
+	[self.tableView reloadData];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+{
+	(void)tableView;
+	return 2;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+	(void)tableView;
+	if (section == 0) {
+		return (NSInteger)_presets.count + 1;   /* presets + custom input row */
+	}
+	return 3;                                       /* gate mode: 1 strict, 2 block face-up, 0 off */
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
+{
+	(void)tableView;
+	if (section == 0) {
+		return _zh ? @"自动息屏时间" : @"Auto-Off Timeout";
+	}
+	return _zh ? @"朝向门控模式" : @"Orientation Gate";
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
+{
+	(void)tableView;
+	if (section == 0) {
+		return _zh ? @"正面朝上时，主动亮屏/双击/音乐/充电/定时触发背屏点亮，按此时间自动息屏；反面朝上则正常亮起并进入 AOD 模式。设为常亮（0）不自动息屏。"
+		           : @"When face-up, active wakes (front on, double-tap, music, charger, timer) turn off after this timeout; when face-down, the rear display lights normally and enters AOD. Set 0 for always-on.";
+	}
+	return _zh ? @"默认严格模式：仅反面朝上常亮，正面朝上等其他朝向受自动息屏时间限制。"
+	           : @"Default strict mode: stays on when face-down; face-up and other orientations follow the auto-off timeout.";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"HKRearCell"];
+	if (cell == nil) {
+		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"HKRearCell"];
+	}
+	cell.detailTextLabel.text = nil;
+	cell.accessoryType = UITableViewCellAccessoryNone;
+
+	if (indexPath.section == 0) {
+		if (indexPath.row < (NSInteger)_presets.count) {
+			int val = _presets[(NSUInteger)indexPath.row].intValue;
+			if (val == 0) {
+				cell.textLabel.text = _zh ? @"常亮（不自动息屏）" : @"Never (Always On)";
+			} else if (val == REAR_TIMEOUT_DEFAULT) {
+				cell.textLabel.text = _zh ? @"10 秒（默认）" : @"10 Seconds (Default)";
+			} else {
+				cell.textLabel.text = [NSString stringWithFormat:_zh ? @"%d 秒" : @"%d Seconds", val];
+			}
+			cell.accessoryType = (_timeoutSecs == val) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+		} else {
+			BOOL isCustom = ![_presets containsObject:@(_timeoutSecs)];
+			cell.textLabel.text = _zh ? @"自定义秒数…" : @"Custom Seconds…";
+			cell.detailTextLabel.text = isCustom ? [NSString stringWithFormat:_zh ? @"%d 秒" : @"%ds", _timeoutSecs] : nil;
+			cell.accessoryType = isCustom ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryDisclosureIndicator;
+		}
+	} else {
+		static const int modes[3] = { 1, 2, 0 };
+		int m = modes[indexPath.row];
+		if (m == 1) {
+			cell.textLabel.text = _zh ? @"严格模式（仅反面朝上常亮，默认）" : @"Strict (Face Down Only, Default)";
+		} else if (m == 2) {
+			cell.textLabel.text = _zh ? @"仅正面朝上息屏" : @"Block Face Up Only";
+		} else {
+			cell.textLabel.text = _zh ? @"关闭朝向门控" : @"Disabled";
+		}
+		cell.accessoryType = (_gateMode == m) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+	}
+	return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	if (indexPath.section == 0) {
+		if (indexPath.row < (NSInteger)_presets.count) {
+			int val = _presets[(NSUInteger)indexPath.row].intValue;
+			_timeoutSecs = val;
+			rear_save_timeout(val);
+			[tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
+		} else {
+			UIAlertController *ac = [UIAlertController
+			    alertControllerWithTitle:_zh ? @"自定义自动息屏时间" : @"Custom Auto-Off Timeout"
+			                     message:_zh ? @"请输入 5–3600 秒（输入 0 表示常亮）" : @"Enter 5–3600 seconds (0 for always-on)"
+			              preferredStyle:UIAlertControllerStyleAlert];
+			[ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+				tf.keyboardType = UIKeyboardTypeNumberPad;
+				tf.placeholder = @"10";
+				tf.text = [NSString stringWithFormat:@"%d", self->_timeoutSecs];
+			}];
+			[ac addAction:[UIAlertAction actionWithTitle:_zh ? @"取消" : @"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+			[ac addAction:[UIAlertAction actionWithTitle:_zh ? @"确定" : @"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+				(void)a;
+				NSString *raw = ac.textFields.firstObject.text;
+				if (raw.length == 0) {
+					return;
+				}
+				int v = raw.intValue;
+				v = (v <= 0) ? 0 : (v < 5 ? 5 : (v > 3600 ? 3600 : v));
+				self->_timeoutSecs = v;
+				rear_save_timeout(v);
+				[self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
+			}]];
+			[self presentViewController:ac animated:YES completion:nil];
+		}
+	} else {
+		static const int modes[3] = { 1, 2, 0 };
+		int m = modes[indexPath.row];
+		_gateMode = m;
+		rear_sysctl_set("kern.hakios.rear_face_gate", m);
+		say(@"rear settings: face_gate = %d", m);
+		[tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+	}
+}
+@end
+
 @interface HKTweaksTarget : NSObject
 + (void)open:(UIControl *)sender;
 + (void)openPort:(UIControl *)sender;
 + (void)switchToHyperOS:(UIControl *)sender;
++ (void)openRear:(UIControl *)sender;
 + (void)openEdgeBack:(UIControl *)sender;
 + (void)present:(UIViewController *)list over:(UIViewController *)host sender:(UIView *)sender;
 + (void)close:(id)sender;
@@ -506,6 +700,38 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 + (void)openPort:(UIControl *)sender
 {
 	[UIApplication.sharedApplication openURL:[NSURL URLWithString:PORT_URL] options:@{} completionHandler:nil];
+}
+
++ (void)openRear:(UIControl *)sender
+{
+	BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+	UIViewController *host = owner_of(sender);
+	UINavigationController *nav = host.navigationController;
+	for (UIViewController *p = host; nav == nil && p != nil; p = p.parentViewController) {
+		if ([p isKindOfClass:[UINavigationController class]]) {
+			nav = (UINavigationController *)p;
+		}
+	}
+	if (nav != nil && (nav.transitionCoordinator != nil || [nav.topViewController isKindOfClass:[HKRearDisplaySettingsViewController class]])) {
+		return;
+	}
+	UIViewController *list = [[HKRearDisplaySettingsViewController alloc] init];
+	list.title = zh ? @"背屏" : @"Rear Display";
+	list.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+	if (nav != nil && hook_stack()) {
+		push_direct(nav, list, YES);
+		if ([nav.viewControllers containsObject:list]) {
+			__weak UINavigationController *wnav = nav;
+			dispatch_async(dispatch_get_main_queue(), ^{
+				if (wnav != nil && list.parentViewController == nil && ![wnav.viewControllers containsObject:list]) {
+					say(@"SwiftUI dropped Rear Display list");
+					[HKTweaksTarget present:list over:host sender:sender];
+				}
+			});
+			return;
+		}
+	}
+	[HKTweaksTarget present:list over:host sender:sender];
 }
 
 + (void)openEdgeBack:(UIControl *)sender
@@ -714,6 +940,35 @@ hyperos_icon(void)
 }
 
 static NSString *
+rear_title(void)
+{
+	return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? @"背屏" : @"Rear Display";
+}
+
+static UIImage *
+rear_icon(void)
+{
+	UIImage *base = [UIImage systemImageNamed:@"iphone.rear.camera"];
+	if (base == nil) {
+		base = [UIImage systemImageNamed:@"rectangle.inset.filled"];
+	}
+	if (base == nil) {
+		base = [UIImage systemImageNamed:@"display"];
+	}
+	return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(ICON_PT, ICON_PT)]
+	    imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+		(void)ctx;
+		[[UIColor systemTealColor] setFill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, ICON_PT, ICON_PT) cornerRadius:6.5] fill];
+		if (base != nil) {
+			UIImage *white = [base imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+			CGFloat pad = 5.5;
+			[white drawInRect:CGRectMake(pad, pad, ICON_PT - pad * 2, ICON_PT - pad * 2)];
+		}
+	}];
+}
+
+static NSString *
 edgeback_title(void)
 {
 	return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? @"侧滑返回" : @"EdgeBack";
@@ -776,6 +1031,7 @@ make_card(void)
 	card.rows = @[
 		make_row(@"Tweaks", row_icon(), @selector(open:)),
 		make_row(@"HyperOS", hyperos_icon(), @selector(switchToHyperOS:)),
+		make_row(rear_title(), rear_icon(), @selector(openRear:)),
 		make_row(edgeback_title(), edgeback_icon(), @selector(openEdgeBack:)),
 		make_row(@"GitHub", port_icon(), @selector(openPort:)),
 	];
