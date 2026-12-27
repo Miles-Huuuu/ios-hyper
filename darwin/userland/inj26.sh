@@ -87,6 +87,9 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib
 # second one names two functions that only Settings has, so they are looked up when it loads
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirilook.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook.dylib" "$RN/../components/siri/siri_look.m"
 $DYN -fobjc-arc -dynamiclib -Wl,-undefined,dynamic_lookup -install_name /hakios/lib/libhakios-sirilook-settings.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook-settings.dylib" "$RN/../components/siri/siri_look_settings.m"
+# the card of AirPods opened beside the phone, and Settings > General > iPhone Storage
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-airpods.dylib -framework Foundation -lobjc -o "$O/libhakios-airpods.dylib" "$RN/../components/bluetooth/airpods_card.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storagepage.dylib -framework Foundation -lobjc -o "$O/libhakios-storagepage.dylib" "$RN/../components/storage/storage_page.m"
 # the device passcode, built in (components/passcode/passcode.m, 11-24 -- was the tweak Enable Passcode 1.5): iOS 27's
 # LocalAuthentication passcode path answered from /var/mobile/Library/Preferences/com.hakios.passcode.plist
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-passcode.dylib -framework Foundation -lobjc -o "$O/libhakios-passcode.dylib" "$RN/../components/passcode/passcode.m"
@@ -100,7 +103,9 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-homescreen.dylib
 # Island 3.1)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-island.dylib -framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc -o "$O/libhakios-island.dylib" "$RN/../components/island/sb_island.m"
 # Camera.app's preview given a size where AVFoundation leaves it none (components/camera/src/inject_camera_app.c)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c"
+# + the rear display camera (components/rear/camera_rear.m; the rear screen itself is reard's)
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-camapp.dylib -framework CoreFoundation -framework Foundation -framework UIKit -framework QuartzCore \
+	-framework CoreGraphics -lobjc -o "$O/libhakios-camapp.dylib" "$RN/../components/camera/src/inject_camera_app.c" "$RN/../components/rear/camera_rear.m"
 # (libhakios-statusbar.dylib, in every application, also names an uncaught exception on the console: darwin/userland/uncaught.c)
 # the App Store's SAP (Mescal) signature, made by the host's sapd, and the storefront it answers with
 # (components/apple-id/src/inject_mescal.m and inject_store.c; root26-darwin.sh STOREFRONT=1 injects them into the store daemons)
@@ -146,8 +151,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework Cor
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-gallerytrace.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-gallerytrace.dylib" "$RN/../components/wallpaper/inject_gallerytrace.c"
 # (2026-11-28) poster snapshots as PNG, not ATX (components/wallpaper/inject_snapformat.c): the gallery's tiles
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-snapformat.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-snapformat.dylib" "$RN/../components/wallpaper/inject_snapformat.c"
-# (2026-12-27) Weather down to the astronomy card: an extended-range CAMetalLayer format (552..555)
-# aborts the app; downgrade to BGRA8Unorm (80) / BGRA8Unorm_sRGB (81) in components/weather/inject_weather_xr.c
+# (2026-12-27) Weather down to the astronomy card: an extended-range CAMetalLayer format (552..555) aborts the app
+# (components/weather/inject_weather_xr.c): downgrade those to BGRA8Unorm / BGRA8Unorm_sRGB
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-weather-xr.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-weather-xr.dylib" "$RN/../components/weather/inject_weather_xr.c"
 # (2026-12-17) a wallpaper made from a photo is saved: HEIC (no HEVC encoder here) written as PNG in PosterBoard and the
 # Photos wallpaper maker (components/wallpaper/inject_heicpng.c)
@@ -162,7 +167,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-backlight.dylib -framework 
 $DYN -O2 -DHAKIOS_IOS27 -I"$RN/../components/camera/src" -I"$RN/.." -dynamiclib -install_name /hakios/lib/libhakios-capture.dylib -framework CoreFoundation -framework CoreGraphics \
 	-framework CoreMedia -framework CoreVideo -framework IOSurface -framework Metal -lobjc -o "$O/libhakios-capture.dylib" \
 	"$RN/../components/camera/src/inject_capture.c" "$RN/../components/camera/src/camera_device.c" "$RN/../components/camera/src/camera_isp.c" \
-	"$RN/../components/camera/src/gpu_isp.c"
+	"$RN/../components/camera/src/gpu_isp.c" "$RN/../components/camera/src/rear_frames.c"
 # (2026-12-01) our pages inside the App Store app (components/store/storepages.m): Apple's tab bar, our catalog + installer
 $DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storepages.dylib -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore \
 	-lobjc -o "$O/libhakios-storepages.dylib" "$RN/../components/store/storepages.m"
@@ -240,22 +245,13 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-powerlog.dylib \
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
 	-o "$O/libhakios-sirittsd.dylib" "$RN/../components/siri/inject_sirittsd.m"
-# EdgeBack (Android-style global edge-back + app root-to-Home + pure-UIKit Settings VC)
-$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib \
-	-I"$RN/../include" -I"$RN/../components/edgeback" \
-	-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
+# Edge Back, the swipe from the screen's right edge (components/edgeback; Settings > Xiaomi, off unless turned on)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib -I"$RN/../include" -I"$RN/../components/edgeback" \
+	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
 	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m"
-$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dylib \
-	-I"$RN/../include" -I"$RN/../components/edgeback" \
-	-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
-	-o "$O/libhakios-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m" "$RN/../components/edgeback/RedwoodEdgeBackPrefsUI.m"
-xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O2 \
-	-I"$RN/../include" -o "$O/rw-edgebackctl" "$RN/../components/edgeback/rw_edgebackctl.c"
-"$LDID" -S "$O/rw-edgebackctl"
-# Home Screen Customize weather icon placeholder fallback (components/wallpaper/sb_style_weather_fix.m)
-$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sbstyle.dylib \
-	-framework Foundation -framework UIKit -framework CoreGraphics -framework CoreFoundation -lobjc \
-	-o "$O/libhakios-sbstyle.dylib" "$RN/../components/wallpaper/sb_style_weather_fix.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dylib -I"$RN/../components/edgeback" \
+	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here

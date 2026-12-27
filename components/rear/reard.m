@@ -34,8 +34,8 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <math.h>
+#include <notify.h>
 #include <objc/message.h>
-#include <pthread.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,7 +65,10 @@
 #define LYRICS_DIR      "/var/mobile/Media/RearLyrics"
 #define NO_LYRICS_FILE  "/var/mobile/Library/Preferences/com.ioshyper.rear.no-lyrics"
 #define LYRIC_OFFSET_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.lyric-offset"
-#define NO_NET_LYRICS_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.no-net-lyrics"
+#define NET_LYRICS_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics" /* its presence: lyrics are looked up online */
+#define OPTIONS         @"/var/mobile/Library/Preferences/com.ioshyper.rear.options.plist" /* Settings > Xiaomi > Rear Display */
+#define NOTE_FILE       @"/var/mobile/Library/Caches/com.ioshyper.rear.note.plist"         /* sb_rear.c's, read once */
+#define NOTE_SECS       8.0
 #define DCIM_DIR        "/var/mobile/Media/DCIM/100APPLE"
 #define PREFS           @"/var/mobile/Library/Preferences/com.ioshyper.rear.plist"
 #define STYLE_FILE      "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
@@ -73,7 +76,9 @@
 
 #define HIST_LEN        48
 #define AOD_IDLE_SECS   30.0
-#define DEFAULT_TIMEOUT 10
+#define DEFAULT_TIMEOUT 180
+#define GATE_FILE       "/var/mobile/Library/Preferences/com.ioshyper.rear.face-gate"     /* 0, 1 or 2: Settings > Rear Display */
+#define GATE_TIMEOUT    10              /* the time with the gate on, when none was chosen */
 #define UNLOCK_SECS     10.0
 #define SPLASH_SECS     10.0
 
@@ -84,9 +89,11 @@
 #define AOD_MAX_BRIGHT   0x110 /* 272 */
 #define NIGHT_CAP_BRIGHT 0x160 /* 352 */
 #define DAY_FALLBACK_CAP 0x320 /* 800 */
+#define SUN_BRIGHT       0xC00 /* 3072 -- Sunlight Mode, from SUN_LUX on */
+#define SUN_LUX          5000.0
 
-#define SNAP_MS         185.0
-#define FRAME_NS        (16 * NSEC_PER_MSEC) /* 60 Hz tear-reduced staged snap */
+#define SNAP_MS         155.0
+#define FRAME_NS        (8 * NSEC_PER_MSEC)  /* 125 Hz snap timer ceiling */
 #define TICK_FAST_NS    (50 * NSEC_PER_MSEC)  /* 20 Hz crisp sweep when awake on playing music */
 #define TICK_SLOW_NS    (1000 * NSEC_PER_MSEC) /* 1 Hz idle/AOD/static/no-lyrics power saver */
 
@@ -226,6 +233,14 @@ static int g_auto_bright = 0x140;
 static int g_last_front_bright = 0x180;
 static int g_pref_bright = 0x180;
 static bool g_user_power = true;
+/* what Settings chose; each as it was before there was a choice */
+static struct {
+	bool music, power, pomo, timer, aod, smart, shot, shot_case, shot_whole, auto_bright, sunlight, camera;
+} g_opt = { .music = true, .power = true, .pomo = true, .timer = true, .aod = true, .shot = true, .shot_case = true, .auto_bright = true };
+/* the notification on show */
+static NSString *g_note_app, *g_note_title, *g_note_text;
+static NSDate *g_note_until; static UIImage *g_note_icon; static unsigned g_note_no;
+static bool note_showing(void) { return g_note_until != nil && [g_note_until timeIntervalSinceNow] > 0; }
 
 static uint64_t g_last_wake_pulse_ms;
 static void hw_set_power(bool on) { int v = on ? 1 : 0; if (g_hw_power != v) { g_hw_power = v; set_sysctl("kern.hakios.rear_power", v); } }
@@ -281,9 +296,12 @@ compute_target_brightness(bool front_on, NSDate *now, bool aod, bool snap)
 		target = MIN(g_last_front_bright, cap);
 	}
 
+	if (!g_opt.auto_bright) { target = g_pref_bright; mode = "chosen"; cur_mode = 3; }
+	if (g_opt.sunlight && !aod && lux_ema >= SUN_LUX * 1000.0) { target = MAX(target, SUN_BRIGHT); mode = "sunlight"; cur_mode = 4; }
+
 	int raw_out = aod ? MAX(AOD_MIN_BRIGHT, MIN(target, AOD_MAX_BRIGHT)) : target;
 	bool mode_changed = (cur_mode != last_mode) || (aod != last_aod);
-	if (snap || committed < 0 || mode_changed) {
+	if (snap || committed < 0 || mode_changed || cur_mode == 3) {
 		committed = raw_out; last_mode = cur_mode; last_aod = aod; pending_cnt = 0;
 	} else if (abs(raw_out - committed) >= 48) {
 		/* Anti-bounce debounce: require 2 consecutive readings >= 48 apart before moving target! */
@@ -301,51 +319,50 @@ compute_target_brightness(bool front_on, NSDate *now, bool aod, bool snap)
 }
 
 static int g_bright_target = 0x140;
-static int g_bright_start = 0x140;
-static uint64_t g_bright_t0_ms;
-static uint64_t g_bright_dur_ms = 360;
 static dispatch_source_t g_bright_timer;
 
 static void
 update_brightness_smooth(int target, bool snap)
 {
-	int clamped = MAX(8, MIN(4095, target));
-	if (snap || g_hw_bright < 0 || abs(clamped - g_auto_bright) <= 10) {
-		g_bright_target = g_auto_bright = clamped;
+	g_bright_target = MAX(8, MIN(4095, target));
+	if (snap || g_hw_bright < 0 || abs(g_bright_target - g_auto_bright) <= 10) {
+		g_auto_bright = g_bright_target;
 		hw_set_brightness(g_auto_bright);
 		if (g_bright_timer) { dispatch_source_cancel(g_bright_timer); g_bright_timer = nil; }
 		return;
 	}
-	/* Re-anchor cubic ease-in-out curve whenever target changes materially (including reversals) */
-	if (g_bright_timer && abs(clamped - g_bright_target) <= 6) { return; }
-	g_bright_start = g_auto_bright;
-	g_bright_target = clamped;
-	g_bright_t0_ms = now_ms();
-	g_bright_dur_ms = (clamped > g_bright_start) ? 360 : 420;
-	if (g_bright_timer) { dispatch_source_cancel(g_bright_timer); g_bright_timer = nil; }
+	if (g_bright_timer) { return; }
 	g_bright_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-	dispatch_source_set_timer(g_bright_timer, dispatch_time(DISPATCH_TIME_NOW, 33 * NSEC_PER_MSEC), 33 * NSEC_PER_MSEC, 6 * NSEC_PER_MSEC);
+	dispatch_source_set_timer(g_bright_timer, dispatch_time(DISPATCH_TIME_NOW, 0), 33 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
 	dispatch_source_set_event_handler(g_bright_timer, ^{
-		if (g_hw_power != 1) {
+		int diff = g_bright_target - g_auto_bright;
+		if (abs(diff) <= 4 || g_hw_power != 1) {
 			g_auto_bright = g_bright_target;
+			if (g_hw_power == 1) { hw_set_brightness(g_auto_bright); }
 			if (g_bright_timer) { dispatch_source_cancel(g_bright_timer); g_bright_timer = nil; }
 			return;
 		}
-		double p = MIN(1.0, (double)(now_ms() - g_bright_t0_ms) / (double)MAX(1ULL, g_bright_dur_ms));
-		double ease = p * p * (3.0 - 2.0 * p); /* smooth S-curve: gentle start & soft landing */
-		int next = g_bright_start + (int)lround((g_bright_target - g_bright_start) * ease);
-		if (p >= 1.0) {
-			g_auto_bright = g_bright_target;
-			hw_set_brightness(g_auto_bright);
-			if (g_bright_timer) { dispatch_source_cancel(g_bright_timer); g_bright_timer = nil; }
-			return;
-		}
-		if (abs(next - g_hw_bright) >= 6) {
-			g_auto_bright = next;
-			hw_set_brightness(next);
-		}
+		int step = (int)lround(diff * 0.14);
+		if (step == 0) { step = (diff > 0) ? 1 : -1; }
+		g_auto_bright += step;
+		hw_set_brightness(g_auto_bright);
 	});
 	dispatch_resume(g_bright_timer);
+}
+
+/* what Settings > Rear Display was set to, told to the kernel (which forgets it at a restart); no file: the boot line's */
+static int
+face_gate(void)
+{
+	static struct timespec seen;
+	struct stat st;
+
+	if (stat(GATE_FILE, &st) == 0 && (st.st_mtimespec.tv_sec != seen.tv_sec || st.st_mtimespec.tv_nsec != seen.tv_nsec)) {
+		NSString *txt = [NSString stringWithContentsOfFile:@GATE_FILE encoding:NSUTF8StringEncoding error:nil];
+		seen = st.st_mtimespec;
+		if (txt.length > 0) { set_sysctl("kern.hakios.rear_face_gate", MAX(0, MIN(2, txt.intValue))); }
+	}
+	return sysctl_get("kern.hakios.rear_face_gate", 0);
 }
 
 static int
@@ -356,7 +373,7 @@ idle_timeout_secs(void)
 	static int synced = -1;
 	struct stat st;
 	if (stat(TIMEOUT_FILE, &st) != 0) {
-		cached = DEFAULT_TIMEOUT;
+		cached = face_gate() != 0 ? GATE_TIMEOUT : DEFAULT_TIMEOUT;
 		seen.tv_sec = 0; seen.tv_nsec = 0;
 	} else if (st.st_mtimespec.tv_sec != seen.tv_sec || st.st_mtimespec.tv_nsec != seen.tv_nsec) {
 		seen = st.st_mtimespec;
@@ -696,7 +713,7 @@ music_ask(void)
 	if (!get_info || !get_playing) { return; }
 	/* Strictly non-reentrant: NEVER call refresh() synchronously inside MediaRemote callbacks! */
 	get_info(dispatch_get_main_queue(), ^(CFDictionaryRef info) {
-		if (!info && playing && now_ms() < g_music_keep_until_ms) { return; }
+		if (!info && now_ms() < g_music_keep_until_ms) { return; }
 		NSString *oldTitle = [now_playing[@"kMRMediaRemoteNowPlayingInfoTitle"] isKindOfClass:[NSString class]] ? now_playing[@"kMRMediaRemoteNowPlayingInfoTitle"] : nil;
 		now_playing = info ? [(__bridge NSDictionary *)info copy] : nil;
 		update_playback_clock();
@@ -783,8 +800,6 @@ static unsigned g_bg_cache_gen;
 static int g_bg_cache_mode = -1; /* (aod<<1)|g_dark */
 static bool g_music_bg_is_dark = true;
 static bool g_music_ctrl_is_dark = true;
-static NSData *g_art_pending_data;
-static dispatch_queue_t g_art_queue;
 
 static double
 bg_zone_lum(const uint8_t *base, int x0, int x1, int y0, int y1, int stride)
@@ -811,30 +826,13 @@ current_artwork_update(UIImage **art_out, UIImage **blur_out)
 	if (![song isEqualToString:g_last_song]) { g_last_song = song; g_song_since = [NSDate date]; }
 	NSData *artData = now_playing[@"kMRMediaRemoteNowPlayingInfoArtworkData"];
 	if ([artData isKindOfClass:[NSData class]] && artData.length > 0) {
-		if (![artData isEqualToData:g_kept_data] && ![artData isEqualToData:g_art_pending_data]) {
-			if (!g_art_queue) { g_art_queue = dispatch_queue_create("com.ioshyper.rear.art", DISPATCH_QUEUE_SERIAL); }
-			NSData *copyData = [artData copy];
-			NSString *songSnap = [song copy];
-			g_art_pending_data = copyData;
-			dispatch_async(g_art_queue, ^{
-				@autoreleasepool {
-					UIImage *d = [UIImage imageWithData:copyData];
-					UIImage *b = d ? make_blurred_backdrop(d) : nil;
-					dispatch_async(dispatch_get_main_queue(), ^{
-						if (g_art_pending_data != copyData) { return; }
-						g_art_pending_data = nil;
-						if (d && b) {
-							g_kept_art = d; g_kept_blur = b; g_kept_data = copyData; g_art_song = songSnap; g_blur_gen++;
-							if (refresh) { refresh(); }
-						}
-					});
-				}
-			});
+		if (![artData isEqualToData:g_kept_data]) {
+			UIImage *d = [UIImage imageWithData:artData];
+			if (d) { g_kept_art = d; g_kept_blur = make_blurred_backdrop(d); g_kept_data = artData; g_blur_gen++; }
 		}
-		if (g_kept_data && (g_kept_data == artData || [artData isEqualToData:g_kept_data])) { g_art_song = song; }
-		bool keepCur = (g_kept_art != nil) && ([g_art_song isEqualToString:song] || (g_song_since && [g_song_since timeIntervalSinceNow] > -6));
-		if (art_out) { *art_out = keepCur ? g_kept_art : nil; }
-		if (blur_out) { *blur_out = keepCur ? g_kept_blur : nil; }
+		if (g_kept_data == artData || [artData isEqualToData:g_kept_data]) { g_art_song = song; }
+		if (art_out) { *art_out = g_kept_art; }
+		if (blur_out) { *blur_out = g_kept_blur; }
 		return;
 	}
 	bool keep = (g_kept_art != nil) && ([g_art_song isEqualToString:song] || (g_song_since && [g_song_since timeIntervalSinceNow] > -6));
@@ -854,7 +852,7 @@ blit_cached_music_bg(CGContextRef ctx, UIImage *blur, bool aod)
 		UIGraphicsPushContext(bctx);
 		CGContextSetInterpolationQuality(bctx, kCGInterpolationHigh);
 		[blur drawInRect:CGRectMake(0, 0, SEEN_W, SEEN_H)];
-		/* Multi-zone Rec.709 luminance sampling (adapted from REAREye PanelColorSampler.kt):
+		/* Multi-zone Rec.709 luminance sampling (the idea: REAREye):
 		 * text zone and bottom controls zone adapt independently on split-tone covers! */
 		const uint8_t *raw_bytes = (const uint8_t *)g_bg_cache_px;
 		double text_lum = bg_zone_lum(raw_bytes, SAFE_LEFT, SAFE_RIGHT, 70, 395, 16);
@@ -986,7 +984,7 @@ parse_lrc(NSString *raw, bool *enhanced_out)
 	[out sortUsingComparator:^NSComparisonResult(HKLyricLine *a, HKLyricLine *b) {
 		return a.time < b.time ? NSOrderedAscending : (a.time > b.time ? NSOrderedDescending : NSOrderedSame);
 	}];
-	/* Match REAREye LyricParser.correctTime(): shift earlier duplicate timestamps halfway back */
+	/* As REAREye does: shift earlier duplicate timestamps halfway back */
 	for (NSUInteger i = 0; i + 1 < out.count; i++) {
 		if (fabs(out[i].time - out[i + 1].time) < 0.001) {
 			double prev_t = (i > 0) ? out[i - 1].time : 0.0;
@@ -1134,6 +1132,14 @@ net_lrc_ctx_key(NSString *artist, NSString *album, double dur)
 	return [NSString stringWithFormat:@"%@\t%@\t%ld", artist ?: @"", album ?: @"", (long)llround(dur)];
 }
 
+/* The string `key` of a reply's object, nil where either is something else. */
+static NSString *
+text_in(id object, NSString *key)
+{
+	id text = [object isKindOfClass:[NSDictionary class]] ? object[key] : nil;
+	return [text isKindOfClass:[NSString class]] ? text : nil;
+}
+
 static NSData *
 http_get_sync(NSString *urlStr, double timeoutSec)
 {
@@ -1177,10 +1183,11 @@ lyric_contains_probe(NSArray<HKLyricLine *> *lines, NSString *normProbe, double 
 	return false;
 }
 
+/* Only where the owner asked for it (NET_LYRICS_FILE): it sends the song's artist, album and current line to music.163.com. */
 static void
 maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album, double dur, double elapsed)
 {
-	if (access(NO_LYRICS_FILE, F_OK) == 0 || access(NO_NET_LYRICS_FILE, F_OK) == 0) { return; }
+	if (access(NO_LYRICS_FILE, F_OK) == 0 || access(NET_LYRICS_FILE, F_OK) != 0) { return; }
 	if (artist.length == 0 && album.length == 0) { return; }
 	NSString *ctxKey = net_lrc_ctx_key(artist, album, dur);
 	if ([ctxKey isEqualToString:g_net_lrc_ctx] && g_net_lrc != nil) { return; }
@@ -1234,7 +1241,8 @@ maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album,
 			bool bestEnh = false;
 			if (sd.length > 0) {
 				NSDictionary *json = [NSJSONSerialization JSONObjectWithData:sd options:0 error:nil];
-				NSArray *songs = [json isKindOfClass:[NSDictionary class]] ? json[@"result"][@"songs"] : nil;
+				NSDictionary *result = [json isKindOfClass:[NSDictionary class]] ? json[@"result"] : nil;
+				NSArray *songs = [result isKindOfClass:[NSDictionary class]] ? result[@"songs"] : nil;
 				if ([songs isKindOfClass:[NSArray class]] && songs.count > 0) {
 					NSString *normP = norm_match_str(qProbe);
 					NSString *normAlb = norm_match_str(qAlbum);
@@ -1247,7 +1255,7 @@ maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album,
 						double ddiff = (dur > 1.0 && sdur > 1.0) ? fabs(dur - sdur) : 0.0;
 						if (dur > 5.0 && sdur > 1.0 && ddiff > 15.0) { continue; }
 						double score = ddiff;
-						NSString *salb = norm_match_str([sg[@"album"][@"name"] isKindOfClass:[NSString class]] ? sg[@"album"][@"name"] : @"");
+						NSString *salb = norm_match_str(text_in(sg[@"album"], @"name") ?: @"");
 						if (normAlb.length > 0 && [salb isEqualToString:normAlb]) { score -= 4.0; }
 						[ranked addObject:@{ @"song": sg, @"score": @(score), @"ddiff": @(ddiff) }];
 					}
@@ -1266,8 +1274,8 @@ maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album,
 						if (ld.length == 0) { continue; }
 						NSDictionary *lj = [NSJSONSerialization JSONObjectWithData:ld options:0 error:nil];
 						if (![lj isKindOfClass:[NSDictionary class]]) { continue; }
-						NSString *yrc = [lj[@"yrc"][@"lyric"] isKindOfClass:[NSString class]] ? lj[@"yrc"][@"lyric"] : nil;
-						NSString *lrc = [lj[@"lrc"][@"lyric"] isKindOfClass:[NSString class]] ? lj[@"lrc"][@"lyric"] : nil;
+						NSString *yrc = text_in(lj[@"yrc"], @"lyric");
+						NSString *lrc = text_in(lj[@"lrc"], @"lyric");
 						bool enh = false;
 						NSArray<HKLyricLine *> *parsed = (yrc.length > 0) ? parse_netease_yrc(yrc, &enh) : nil;
 						NSString *rawSave = nil;
@@ -1287,23 +1295,16 @@ maybe_fetch_netease_lyrics(NSString *curLine, NSString *artist, NSString *album,
 			dispatch_async(dispatch_get_main_queue(), ^{
 				g_net_fetching = false;
 				if (bestLines.count > 0) {
-					id dNow = now_playing[@"kMRMediaRemoteNowPlayingInfoDuration"];
-					double durNow = [dNow respondsToSelector:@selector(doubleValue)] ? [dNow doubleValue] : 0;
-					NSString *curCtx = net_lrc_ctx_key(info_string(@"Artist") ?: @"", info_string(@"Album") ?: @"", durNow);
+					g_net_lrc_ctx = ctxKey;
+					g_net_lrc = bestLines;
+					g_last_lrc_idx = -1;
 					if (bestRaw.length > 0) {
 						mkdir(LYRICS_DIR, 0755); chown(LYRICS_DIR, 501, 501);
 						[bestRaw writeToFile:cachePath atomically:YES encoding:NSUTF8StringEncoding error:nil];
 						chown(cachePath.UTF8String, 501, 501); chmod(cachePath.UTF8String, 0644);
 					}
-					if ([curCtx isEqualToString:ctxKey]) {
-						g_net_lrc_ctx = ctxKey;
-						g_net_lrc = bestLines;
-						g_last_lrc_idx = -1;
-						say("lyrics: net-lrc HIT '%s' (%lu lines, enh=%d)", bestName.UTF8String ?: "?", (unsigned long)bestLines.count, bestEnh);
-						if (refresh) { refresh(); }
-					} else {
-						say("lyrics: net-lrc cached stale '%s' (song changed)", bestName.UTF8String ?: "?");
-					}
+					say("lyrics: net-lrc HIT '%s' (%lu lines, enh=%d)", bestName.UTF8String ?: "?", (unsigned long)bestLines.count, bestEnh);
+					if (refresh) { refresh(); }
 				} else {
 					say("lyrics: net-lrc miss (try %d, dur=%.0fs)", tries + 1, dur);
 				}
@@ -1426,7 +1427,7 @@ current_lyric_line(NSString *title, NSString *artist, double elapsed, HKLyricLin
 		double t = elapsed + lyric_offset_secs() + 0.12;
 		NSInteger idx = lrc_bsearch(lines, t);
 		if (idx < 0) {
-			/* Before first lyric line (intro): signal caller to show "歌手：xxx" (REAREye LyricParser) */
+			/* Before first lyric line (intro): signal caller to show "歌手：xxx" */
 			if (before_first_out && lines[0].time > 2.0) { *before_first_out = true; }
 			if (next_out) { *next_out = lines[0]; }
 			if (next2_out && lines.count > 1) { *next2_out = lines[1]; }
@@ -1472,7 +1473,7 @@ lerp_color(UIColor *a, UIColor *b, CGFloat t)
 }
 
 /* Multi-line text wrapper + smooth feathered LinearGradient sweep
- * (technique borrowed from killerprojecte/REAREye WordLyricRenderer.kt:
+ * (the idea: killerprojecte/REAREye:
  *  whole-row gradient sweep with 0.28*fontSize feather edge + subtle lit glow). */
 static NSArray<NSString *> *
 wrap_lyric_rows(NSString *text, UIFont *font, CGFloat maxW, NSUInteger maxRowsCap)
@@ -2129,7 +2130,8 @@ draw_power(CGContextRef ctx, Telemetry t, bool aod)
 	}
 
 	double watts = t.power_mw / 1000.0;
-	centred([NSString stringWithFormat:@"%.1f", watts], fit_font([NSString stringWithFormat:@"%.1f", watts], 136, UIFontWeightBold, 270), fg, SAFE_LEFT + 132, 160);
+	NSString *wattText = t.power_mw > 0 ? [NSString stringWithFormat:@"%.1f", watts] : @"--";
+	centred(wattText, fit_font(wattText, 136, UIFontWeightBold, 270), fg, SAFE_LEFT + 132, 160);
 	centred(@"W", [UIFont systemFontOfSize:42 weight:UIFontWeightSemibold], accent, SAFE_LEFT + 286, 186);
 	centred(eta_string(t, false), fit_font(eta_string(t, false), 22, UIFontWeightSemibold, 316), accent, SAFE_LEFT + 158, 232);
 
@@ -2138,9 +2140,14 @@ draw_power(CGContextRef ctx, Telemetry t, bool aod)
 	NSString *ibus = t.ibus_ma > 0 ? [NSString stringWithFormat:@"%.2fA", t.ibus_ma / 1000.0] : @"--";
 	NSString *peak = t.peak_mw > 0 ? [NSString stringWithFormat:L(@"Peak %.1fW", @"峰值 %.1fW"), t.peak_mw / 1000.0] : L(@"Peak --", @"峰值 --");
 	fill_card(CGRectMake(mx, 92, mw, 148), 20, cardBg, cardBd);
+	/* a kernel that doesn't report the charger's side: the battery's level in its place */
+	bool charger_known = t.vbus_mv > 0 || t.ibus_ma > 0 || t.peak_mw > 0;
+	if (!charger_known) { centred(t.level >= 0 ? [NSString stringWithFormat:@"%d%%", t.level] : @"--", [UIFont monospacedDigitSystemFontOfSize:64 weight:UIFontWeightBold], fg, mx + mw / 2, 166); }
+	else {
 	centred([NSString stringWithFormat:L(@"Voltage %@", @"电压 %@"), vbus], [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold], fg, mx + mw / 2, 128);
 	centred([NSString stringWithFormat:L(@"Current %@", @"电流 %@"), ibus], [UIFont monospacedDigitSystemFontOfSize:22 weight:UIFontWeightSemibold], fg, mx + mw / 2, 164);
 	centred(peak, [UIFont monospacedDigitSystemFontOfSize:20 weight:UIFontWeightMedium], accent, mx + mw / 2, 204);
+	}
 
 	CGFloat cardY = 264, cardH = 90, gap = 12, cw = (SAFE_W - 2 * gap) / 3;
 	NSString *labels[3] = { L(@"Cell voltage", @"电芯电压"), L(@"Charge current", @"充电电流"), L(@"Temperature", @"电池温度") };
@@ -2249,7 +2256,7 @@ draw_timer(CGContextRef ctx, bool aod)
 
 static int rear_fd = -1;
 static uint32_t *seen_px, *panel_px;
-static uint32_t *scratch_px, *pan_prev_rot, *pan_curr_rot, *pan_next_rot, *pan_stage_rot;
+static uint32_t *scratch_px, *pan_prev_rot, *pan_curr_rot, *pan_next_rot;
 static CGContextRef seen_ctx, scratch_ctx;
 
 static void
@@ -2303,33 +2310,52 @@ flush_panel(const uint32_t *rot)
 static void
 present_pan_direct(const uint32_t *curr_rot, const uint32_t *other_rot, int offset, bool next_on_right)
 {
-	/* Single atomic-order pwrite() from cached staging buffer eliminates 2-syscall split seam tearing! */
+	/* Direct 2-call offset pwrite() into /dev/hakios-rear: HALVES memory bandwidth vs staging buffer! */
 	if (offset <= 0) { flush_panel(curr_rot); return; }
 	if (offset >= SEEN_W) { flush_panel(other_rot); return; }
 	const size_t col_bytes = (size_t)PANEL_W * 4;
 	size_t keep = (size_t)(SEEN_W - offset);
-	if (pan_stage_rot) {
-		uint8_t *dst = (uint8_t *)pan_stage_rot;
-		if (next_on_right) {
-			size_t b0 = keep * col_bytes, b1 = (size_t)offset * col_bytes;
-			memcpy(dst, curr_rot + (size_t)offset * PANEL_W, b0);
-			memcpy(dst + b0, other_rot, b1);
-		} else {
-			size_t b0 = (size_t)offset * col_bytes, b1 = keep * col_bytes;
-			memcpy(dst, other_rot + keep * PANEL_W, b0);
-			memcpy(dst + b0, curr_rot, b1);
-		}
-		flush_panel(pan_stage_rot);
+	if (next_on_right) {
+		size_t b0 = keep * col_bytes, b1 = (size_t)offset * col_bytes;
+		pwrite(rear_fd, curr_rot + (size_t)offset * PANEL_W, b0, 0);
+		pwrite(rear_fd, other_rot, b1, (off_t)b0);
 	} else {
-		if (next_on_right) {
-			size_t b0 = keep * col_bytes, b1 = (size_t)offset * col_bytes;
-			pwrite(rear_fd, curr_rot + (size_t)offset * PANEL_W, b0, 0);
-			pwrite(rear_fd, other_rot, b1, (off_t)b0);
-		} else {
-			size_t b0 = (size_t)offset * col_bytes, b1 = keep * col_bytes;
-			pwrite(rear_fd, other_rot + keep * PANEL_W, b0, 0);
-			pwrite(rear_fd, curr_rot, b1, (off_t)b0);
-		}
+		size_t b0 = (size_t)offset * col_bytes, b1 = keep * col_bytes;
+		pwrite(rear_fd, other_rot + keep * PANEL_W, b0, 0);
+		pwrite(rear_fd, curr_rot, b1, (off_t)b0);
+	}
+}
+
+/* a notification, as the lock screen shows it: the app's icon and name, the title and two lines of text */
+static void
+draw_note(void)
+{
+	CGFloat x = SAFE_LEFT + 8, w = SAFE_W - 16, y = 150;
+	NSMutableParagraphStyle *cut = [NSMutableParagraphStyle new];
+	cut.lineBreakMode = NSLineBreakByTruncatingTail;
+
+	[(g_dark ? [UIColor blackColor] : th_bg()) setFill];
+	UIRectFill(CGRectMake(0, 0, SEEN_W, SEEN_H));
+	if (g_note_icon != nil) {
+		CGRect box = CGRectMake(x, y, 76, 76);
+		CGContextRef ctx = UIGraphicsGetCurrentContext();
+		CGContextSaveGState(ctx);
+		[[UIBezierPath bezierPathWithRoundedRect:box cornerRadius:17] addClip];
+		[g_note_icon drawInRect:box];
+		CGContextRestoreGState(ctx);
+	}
+	[g_note_app ?: L(@"Notification", @"通知") drawInRect:CGRectMake(x + (g_note_icon ? 96 : 0), y + 20, w - 96, 40)
+	    withAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:28 weight:UIFontWeightMedium], NSForegroundColorAttributeName: th_sub(), NSParagraphStyleAttributeName: cut }];
+	NSString *title = g_note_title.length > 0 ? g_note_title : g_note_text.length > 0 ? nil : L(@"Notification", @"通知");
+	y += 104;
+	if (title != nil) {
+		[title drawInRect:CGRectMake(x, y, w, 50) withAttributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:36 weight:UIFontWeightSemibold],
+		    NSForegroundColorAttributeName: th_fg(), NSParagraphStyleAttributeName: cut }];
+		y += 54;
+	}
+	if (g_note_text.length > 0) {
+		[g_note_text drawWithRect:CGRectMake(x, y, w, 120) options:NSStringDrawingUsesLineFragmentOrigin | NSStringDrawingTruncatesLastVisibleLine
+		    attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:30], NSForegroundColorAttributeName: th_fg() } context:nil];
 	}
 }
 
@@ -2338,7 +2364,8 @@ render_page_into(CGContextRef ctx, NSString *screen, Telemetry t, int minutes, b
 {
 	UIGraphicsPushContext(ctx);
 	bool on_blur = false;
-	if ([screen isEqualToString:@"music"]) {
+	if ([screen isEqualToString:@"note"]) { draw_note(); }
+	else if ([screen isEqualToString:@"music"]) {
 		on_blur = draw_music(ctx, minutes, aod);
 		if (!aod && g_chg_banner_until && [g_chg_banner_until timeIntervalSinceNow] > 0 && t.charging) {
 			UIColor *ba = (t.cp_mode == 4) ? th_accent_blue() : th_accent_green();
@@ -2489,33 +2516,48 @@ composite_dual_camera_shot(CGImageRef cleanFrame)
 	return res;
 }
 
-static void
-save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
+/* the camera area as above, on the phone's back: all of it, or its upper half */
+static UIImage *
+composite_phone_back(UIImage *area, bool whole)
 {
-	uint32_t *shotBuf = calloc((size_t)SEEN_W * SEEN_H, 4);
-	if (!shotBuf) { return; }
+	const int bodyW = 1096, bodyH = 2300, side = 70, W = bodyW + side * 2, H = whole ? bodyH + side * 2 : 1330;
+	uint32_t *buf = calloc((size_t)W * H, 4);
+	if (!buf) { return area; }
 	CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-	CGContextRef shotCtx = CGBitmapContextCreate(shotBuf, SEEN_W, SEEN_H, 8, SEEN_W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-	CGContextTranslateCTM(shotCtx, 0, SEEN_H); CGContextScaleCTM(shotCtx, 1, -1);
-	bool was_flash = g_flash_active; g_flash_active = false;
-	render_page_into(shotCtx, screen, t, minutes, aod, false);
-	CGImageRef cleanRef = CGBitmapContextCreateImage(shotCtx);
-	g_flash_active = was_flash;
-	CGContextRelease(shotCtx); CGColorSpaceRelease(rgb); free(shotBuf);
-	if (!cleanRef) { say("screenshot: CGBitmapContextCreateImage failed"); return; }
+	CGContextRef ctx = CGBitmapContextCreate(buf, W, H, 8, W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+	if (!ctx) { CGColorSpaceRelease(rgb); free(buf); return area; }
+	CGContextTranslateCTM(ctx, 0, H); CGContextScaleCTM(ctx, 1, -1);
+	UIGraphicsPushContext(ctx);
+	[[UIColor colorWithRed:0.90 green:0.91 blue:0.93 alpha:1] setFill]; UIRectFill(CGRectMake(0, 0, W, H));
+	/* (seen from behind, the buttons are on the left) */
+	[[UIColor colorWithRed:0.24 green:0.245 blue:0.26 alpha:1] setFill];
+	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(side - 9, side + 560, 18, 270) cornerRadius:6] fill];
+	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(side - 9, side + 900, 18, 150) cornerRadius:6] fill];
+	UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(side, side, bodyW, bodyH) cornerRadius:172];
+	CGContextSaveGState(ctx);
+	[body addClip];
+	CGFloat comps[8] = { 0.27, 0.28, 0.31, 1.0,  0.17, 0.175, 0.19, 1.0 }, locs[2] = { 0.0, 1.0 };
+	CGGradientRef back = CGGradientCreateWithColorComponents(rgb, comps, locs, 2);
+	CGContextDrawLinearGradient(ctx, back, CGPointMake(side, side), CGPointMake(side + bodyW, side + bodyH), 0);
+	CGGradientRelease(back);
+	body.lineWidth = 26; [[UIColor colorWithRed:0.42 green:0.43 blue:0.46 alpha:1] setStroke]; [body stroke];
+	CGContextRestoreGState(ctx);
+	[area drawInRect:CGRectMake(side + (bodyW - area.size.width) / 2, side + 44, area.size.width, area.size.height)];
+	UIGraphicsPopContext();
+	CGImageRef ref = CGBitmapContextCreateImage(ctx);
+	UIImage *res = ref ? [UIImage imageWithCGImage:ref] : area;
+	if (ref) { CGImageRelease(ref); }
+	CGContextRelease(ctx); CGColorSpaceRelease(rgb); free(buf);
+	return res;
+}
 
-	/* Shutter flash feedback immediately on panel */
-	g_flash_active = true;
-	render_page_into(seen_ctx, screen, t, minutes, aod, false);
-	rotate_into(seen_px, panel_px); flush_panel(panel_px);
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 110 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-		g_flash_active = false;
-		refresh();
-	});
-
+/* the picture (released here), with the phone around it if so chosen, to DCIM and Photos */
+static void
+save_rear_image(CGImageRef cleanRef)
+{
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		@autoreleasepool {
-			UIImage *img = composite_dual_camera_shot(cleanRef);
+			UIImage *img = g_opt.shot_case ? composite_phone_back(composite_dual_camera_shot(cleanRef), g_opt.shot_whole) : [UIImage imageWithCGImage:cleanRef];
 			CGImageRelease(cleanRef);
 
 			NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"yyyyMMdd_HHmmss";
@@ -2573,6 +2615,33 @@ save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
 }
 
 static void
+save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
+{
+	uint32_t *shotBuf = calloc((size_t)SEEN_W * SEEN_H, 4);
+	if (!shotBuf) { return; }
+	CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+	CGContextRef shotCtx = CGBitmapContextCreate(shotBuf, SEEN_W, SEEN_H, 8, SEEN_W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+	CGContextTranslateCTM(shotCtx, 0, SEEN_H); CGContextScaleCTM(shotCtx, 1, -1);
+	bool was_flash = g_flash_active; g_flash_active = false;
+	render_page_into(shotCtx, screen, t, minutes, aod, false);
+	CGImageRef cleanRef = CGBitmapContextCreateImage(shotCtx);
+	g_flash_active = was_flash;
+	CGContextRelease(shotCtx); CGColorSpaceRelease(rgb); free(shotBuf);
+	if (!cleanRef) { say("screenshot: CGBitmapContextCreateImage failed"); return; }
+
+	/* Shutter flash feedback immediately on panel */
+	g_flash_active = true;
+	render_page_into(seen_ctx, screen, t, minutes, aod, false);
+	rotate_into(seen_px, panel_px); flush_panel(panel_px);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 110 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		g_flash_active = false;
+		refresh();
+	});
+
+	save_rear_image(cleanRef);
+}
+
+static void
 apply_prefs(bool first)
 {
 	static struct timespec seen; struct stat st;
@@ -2586,6 +2655,25 @@ apply_prefs(bool first)
 		g_last_front_bright = MIN(g_pref_bright, DAY_FALLBACK_CAP);
 	}
 	g_user_power = !([on isKindOfClass:[NSNumber class]] && !on.boolValue);
+}
+
+static void
+apply_options(void)
+{
+	static struct timespec seen; struct stat st;
+	if (stat(OPTIONS.UTF8String, &st) != 0 || (st.st_mtimespec.tv_sec == seen.tv_sec && st.st_mtimespec.tv_nsec == seen.tv_nsec)) { return; }
+	seen = st.st_mtimespec;
+	NSDictionary *o = [NSDictionary dictionaryWithContentsOfFile:OPTIONS];
+	bool (^is)(NSString *, bool) = ^bool(NSString *key, bool otherwise) {
+		NSNumber *v = o[key];
+		return [v isKindOfClass:[NSNumber class]] ? v.boolValue : otherwise;
+	};
+	g_opt.music = is(@"music", true); g_opt.power = is(@"charging", true); g_opt.pomo = is(@"focus", true); g_opt.timer = is(@"timer", true);
+	g_opt.aod = is(@"alwaysOn", true); g_opt.smart = is(@"smart", false);
+	g_opt.shot = is(@"screenshot", true); g_opt.shot_case = is(@"screenshotCase", true); g_opt.shot_whole = is(@"screenshotWhole", false);
+	g_opt.camera = is(@"camera", false); g_opt.auto_bright = is(@"autoBrightness", true); g_opt.sunlight = is(@"sunlight", false);
+	say("options: pages %d%d%d%d always-on=%d smart=%d shot=%d%d%d auto=%d sun=%d", g_opt.music, g_opt.power, g_opt.pomo, g_opt.timer,
+	    g_opt.aod, g_opt.smart, g_opt.shot, g_opt.shot_case, g_opt.shot_whole, g_opt.auto_bright, g_opt.sunlight);
 }
 
 /* ---- touch, pre-rendered idle neighbor cache, coalesced direct 2-pwrite pan ---- */
@@ -2607,7 +2695,7 @@ static void note_activity(const char *reason) {
 	int to = idle_timeout_secs();
 	rear_awake_until = (to > 0) ? [now dateByAddingTimeInterval:to] : [NSDate distantFuture];
 	if (rear_auto_asleep) { rear_auto_asleep = false; say("wake: %s", reason); }
-	if (g_user_power && reason != NULL && strcmp(reason, "front off") != 0 && strcmp(reason, "boot") != 0) {
+	if (g_user_power && face_gate() != 0 && reason != NULL && strcmp(reason, "front off") != 0 && strcmp(reason, "boot") != 0) {
 		hw_wake_pulse();
 	}
 }
@@ -2623,11 +2711,11 @@ static bool is_in_place_aod(NSDate *now) {
 }
 static NSArray<NSString *> *pages_list(void) {
 	NSMutableArray<NSString *> *a = [NSMutableArray arrayWithObjects:@"clock", nil];
-	bool keep_music = has_song() && (playing || paused_here != nil || [chosen_screen isEqualToString:@"music"]);
+	bool keep_music = g_opt.music && ((has_song() && (playing || paused_here != nil)) || now_ms() < g_music_keep_until_ms || [chosen_screen isEqualToString:@"music"]);
 	if (keep_music) { [a addObject:@"music"]; }
-	[a addObject:@"power"];
-	[a addObject:@"pomo"];
-	if (timer_state == 2 || (timer_state == 3 && timer_left() > 0)) { [a addObject:@"timer"]; }
+	if (g_opt.power) { [a addObject:@"power"]; }
+	if (g_opt.pomo) { [a addObject:@"pomo"]; }
+	if (g_opt.timer && (timer_state == 2 || (timer_state == 3 && timer_left() > 0))) { [a addObject:@"timer"]; }
 	return a;
 }
 static void music_command(int command, const char *what, NSString *toast) {
@@ -2663,7 +2751,7 @@ schedule_idle_neighbor_cache(NSString *curScreen, bool aod)
 	if ((g_cache_prev_ok && g_cache_next_ok) || g_idle_cache_pending) { return; }
 	g_idle_cache_pending = true;
 	unsigned gen = ++g_idle_cache_gen;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 25 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 90 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 		if (gen != g_idle_cache_gen) { return; }
 		if (g_panning || g_snapping || rear_auto_asleep || is_in_place_aod([NSDate date])) { g_idle_cache_pending = false; return; }
 		Telemetry t = telemetry_now();
@@ -2673,7 +2761,7 @@ schedule_idle_neighbor_cache(NSString *curScreen, bool aod)
 			rotate_into(scratch_px, pan_prev_rot);
 			g_cache_prev_ok = true;
 			/* Render next neighbor in a second idle slice so main queue stays responsive */
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
 				if (gen != g_idle_cache_gen) { return; }
 				g_idle_cache_pending = false;
 				if (g_panning || g_snapping || rear_auto_asleep || is_in_place_aod([NSDate date])) { return; }
@@ -2756,33 +2844,10 @@ snap_finish(double start_dx, double target_dx, NSString *commit_page)
 			    shown_screen.UTF8String ?: "?", (commit_page ?: shown_screen).UTF8String ?: "?",
 			    g_pan_frames, g_pan_frames * 1000.0 / total_ms, avg_ms, g_last_prep_ms);
 			if (commit_page) {
-				NSString *old_curr = shown_screen;
-				bool went_next = [commit_page isEqualToString:g_pan_next_screen] && g_cache_next_ok;
-				bool went_prev = [commit_page isEqualToString:g_pan_prev_screen] && g_cache_prev_ok;
 				chosen_screen = commit_page;
 				shown_screen = commit_page;
 				if (g_power_splash_active) { g_splash_user_moved = true; }
-				if (went_next) {
-					/* Zero-copy reuse: old next -> curr, old curr -> prev */
-					uint32_t *old_prev_buf = pan_prev_rot;
-					pan_prev_rot = pan_curr_rot;
-					pan_curr_rot = pan_next_rot;
-					pan_next_rot = old_prev_buf;
-					g_cache_curr_page = commit_page;
-					g_pan_prev_screen = old_curr; g_cache_prev_ok = true;
-					g_cache_next_ok = false;
-				} else if (went_prev) {
-					/* Zero-copy reuse: old prev -> curr, old curr -> next */
-					uint32_t *old_next_buf = pan_next_rot;
-					pan_next_rot = pan_curr_rot;
-					pan_curr_rot = pan_prev_rot;
-					pan_prev_rot = old_next_buf;
-					g_cache_curr_page = commit_page;
-					g_pan_next_screen = old_curr; g_cache_next_ok = true;
-					g_cache_prev_ok = false;
-				} else {
-					g_cache_curr_page = nil; g_cache_prev_ok = g_cache_next_ok = false;
-				}
+				g_cache_curr_page = nil; g_cache_prev_ok = g_cache_next_ok = false;
 			}
 			refresh();
 		}
@@ -2796,25 +2861,26 @@ on_tap(int x, int y)
 	CGPoint pt = CGPointMake(x, y);
 	if ([shown_screen isEqualToString:@"clock"]) { return; }
 	if ([shown_screen isEqualToString:@"music"]) {
-		/* Keep user pinned on music page while a track exists; NO toast popups; bottom 3 zones control playback! */
-		if (!has_song()) { chosen_screen = nil; return; }
+		/* ALWAYS keep user pinned on music page; NO toast popups; bottom 3 zones control playback instantly! */
 		chosen_screen = @"music";
 		if (g_power_splash_active) { g_splash_user_moved = true; }
-		if (y < 442) { return; } /* upper lyric zone reserved for double-tap AOD */
+		if (y < 442 && has_song()) { return; } /* upper lyric zone reserved for double-tap AOD */
+		if (!has_song()) { music_command(2, "tap: play idle", nil); g_music_cmd_until_ms = now_ms() + 1500; return; }
 		if (CGRectContainsPoint(btn_prev(), pt)) {
-			g_music_keep_until_ms = now_ms() + 3000;
+			g_music_keep_until_ms = now_ms() + 8000;
 			g_music_cmd_until_ms = now_ms() + 2000;
 			music_command(5, "btn: prev", nil);
 			return;
 		}
 		if (CGRectContainsPoint(btn_next(), pt)) {
-			g_music_keep_until_ms = now_ms() + 3000;
+			g_music_keep_until_ms = now_ms() + 8000;
 			g_music_cmd_until_ms = now_ms() + 2000;
 			music_command(4, "btn: next", nil);
 			return;
 		}
 		if (CGRectContainsPoint(btn_play(), pt) || y >= 442) {
 			bool was = playing;
+			g_music_keep_until_ms = now_ms() + 8000;
 			music_command(2, was ? "tap: pause" : "tap: play", nil);
 			playing = !was;
 			g_music_cmd_until_ms = now_ms() + 1500;
@@ -2861,6 +2927,8 @@ on_tap(int x, int y)
 	}
 }
 
+#include "reard_camera.h"
+
 static void
 touch_record(struct rear_touch t)
 {
@@ -2870,6 +2938,7 @@ touch_record(struct rear_touch t)
 	static bool tracking, spoilt, horiz_pan, shot_fired;
 	static double sx, sy, lx, ly; static uint64_t t0, last_tap_ms;
 
+	if (rc_touch(t)) { return; }
 	if (tb.denom == 0) { mach_timebase_info(&tb); }
 	uint64_t ms = t.time * tb.numer / tb.denom / 1000000;
 	double x = t.x * (double)SEEN_W / 65535.0;
@@ -2882,7 +2951,7 @@ touch_record(struct rear_touch t)
 	}
 	int active_cnt = 0; double dy_sum = 0;
 	for (int i = 0; i < 4; i++) { if (f_on[i]) { active_cnt++; dy_sum += (f_ly[i] - f_sy[i]); } }
-	if (active_cnt >= 3 && !shot_fired && (dy_sum / active_cnt) >= 95.0) {
+	if (g_opt.shot && active_cnt >= 3 && !shot_fired && (dy_sum / active_cnt) >= 95.0) {
 		shot_fired = true; g_panning = false; horiz_pan = false;
 		Telemetry tel = telemetry_now();
 		int mins = (int)(((long)[[NSDate date] timeIntervalSince1970] / 60) % 25);
@@ -2890,82 +2959,53 @@ touch_record(struct rear_touch t)
 		return;
 	}
 
-	static uint64_t last_down_ms, last_wake_down_ms;
-	static double last_wake_x, last_wake_y, pan_anchor_dx;
-	static int suppress_wake_finger = -1;
+	static uint64_t last_down_ms;
+	static double last_wake_x, last_wake_y;
 	static uint64_t last_pan_draw_ms;
 	static int dtap_diag;
-	static uint64_t last_awake_tap_ms; static double last_awake_x, last_awake_y;
 
 	if (t.type == 1) {
-		/* Self-heal stuck finger bits & phantom screenshot slots after missed UP */
+		/* Self-heal stuck finger bits (missed UP event) AND allow rapid double-tap rollover
+		 * without poisoning the second tap! Only true horizontal drag blocks takeover. */
 		if (tracking) {
 			if (ms - last_down_ms > 1200) {
 				down_mask = 0; shot_fired = false; horiz_pan = false; g_panning = false;
-				for (int i = 0; i < 4; i++) { f_on[i] = false; }
 			} else if (horiz_pan || active_cnt >= 3) {
 				spoilt = true; g_panning = false; horiz_pan = false; return;
 			}
+			/* Rapid second-tap takeover before previous UP arrived */
 			tracking = false; spoilt = false;
 		}
 		last_down_ms = ms;
 		static int touch_said;
-		bool in_sleep_or_aod = rear_auto_asleep || is_in_place_aod([NSDate date]);
 		if (touch_said < 12) { touch_said++; say("touch: down #%d f=%u at %.0f,%.0f (screen=%s aod=%d sleep=%d)", touch_said, t.finger, x, y, shown_screen.UTF8String ?: "?", is_in_place_aod([NSDate date]), rear_auto_asleep); }
 		if (t.finger < 32) { down_mask |= 1u << t.finger; }
 		if (down_mask == (1u << t.finger)) { shot_fired = false; }
-		tracking = true; horiz_pan = false; g_pan_ready = false; pan_anchor_dx = 0;
-		spoilt = !g_user_power || (!in_sleep_or_aod && x < (CAMERA_W - 24)) || (in_sleep_or_aod && x < 120);
+		tracking = true; horiz_pan = false; g_pan_ready = false;
+		bool in_sleep_or_aod = rear_auto_asleep || is_in_place_aod([NSDate date]);
+		spoilt = !g_user_power || (!in_sleep_or_aod && x < (CAMERA_W - 24)) || (in_sleep_or_aod && x < 180);
 		if (spoilt && dtap_diag < 20) { dtap_diag++; say("touch: spoilt x=%.0f sleep_aod=%d pwr=%d", x, in_sleep_or_aod, g_user_power); }
 		finger = t.finger; sx = lx = x; sy = ly = y; t0 = ms;
 		g_snap_gen++; g_snapping = false; g_idle_cache_gen++; g_idle_cache_pending = false;
-
-		/* Native-feel instant wake on 2nd DOWN while asleep/AOD (saves 80-150 ms vs waiting for UP!) */
-		if (in_sleep_or_aod && !spoilt) {
-			uint64_t dgap = (last_wake_down_ms != 0 && ms >= last_wake_down_ms) ? (ms - last_wake_down_ms) : 0;
-			double ddist = hypot(x - last_wake_x, y - last_wake_y);
-			if (last_wake_down_ms != 0 && dgap >= 40 && dgap <= 680 && ddist <= 360) {
-				if (ms >= g_aod_toggle_cooldown_ms) {
-					NSDate *wn = [NSDate date];
-					last_wake_down_ms = 0; last_tap_ms = 0; last_awake_tap_ms = 0;
-					g_force_aod = false; g_aod_toggle_cooldown_ms = ms + 360;
-					suppress_wake_finger = (int)t.finger;
-					if (dtap_diag < 20) { dtap_diag++; say("dtap wake DOWN OK: gap=%llu dist=%.0f", (unsigned long long)dgap, ddist); }
-					if (is_front_on() && access(TOUCH_ALWAYS, F_OK) != 0) { rear_unlocked_until = [wn dateByAddingTimeInterval:UNLOCK_SECS]; }
-					note_activity("double-tap wake"); refresh();
-					return;
-				}
-				last_wake_down_ms = 0;
-			} else {
-				if (last_wake_down_ms != 0 && dtap_diag < 20) {
-					dtap_diag++;
-					say("dtap wake down-miss: gap=%llu dist=%.0f at %.0f,%.0f", (unsigned long long)dgap, ddist, x, y);
-				}
-				last_wake_down_ms = ms; last_wake_x = x; last_wake_y = y;
-			}
-		}
 		return;
 	}
 	if (t.type == 2) {
-		if (suppress_wake_finger == (int)t.finger) { return; }
 		if (!tracking || t.finger != finger || spoilt || shot_fired) { return; }
 		lx = x; ly = y; double dx = lx - sx, dy = ly - sy;
-		if (!horiz_pan && !rear_auto_asleep && !is_in_place_aod([NSDate date]) && fabs(dx) >= 10 && fabs(dx) > fabs(dy) * 1.15) {
+		if (!horiz_pan && !rear_auto_asleep && !is_in_place_aod([NSDate date]) && fabs(dx) >= 12 && fabs(dx) > fabs(dy) * 1.15) {
 			if (!g_pan_ready) {
 				prepare_pan_buffers();
 				g_pan_frames = 0; g_pan_write_us = 0; g_pan_t0_ms = now_ms();
 				last_pan_draw_ms = 0;
 			}
-			if (g_pan_ready) { horiz_pan = true; g_panning = true; pan_anchor_dx = dx; }
+			if (g_pan_ready) { horiz_pan = true; g_panning = true; }
 		}
 		if (horiz_pan && g_pan_ready) {
 			uint64_t pnow = now_ms();
-			/* 15 ms cadence (~66 Hz) with single staged pwrite eliminates WC flooding & seam tearing! */
-			if (last_pan_draw_ms == 0 || pnow - last_pan_draw_ms >= 15) {
+			if (last_pan_draw_ms == 0 || pnow - last_pan_draw_ms >= 7) {
 				last_pan_draw_ms = pnow;
-				double pdx = dx - pan_anchor_dx;
 				uint64_t wt0 = mach_absolute_time();
-				present_pan_direct(pan_curr_rot, pdx < 0 ? pan_next_rot : pan_prev_rot, MIN(SEEN_W, (int)lround(fabs(pdx))), pdx < 0);
+				present_pan_direct(pan_curr_rot, dx < 0 ? pan_next_rot : pan_prev_rot, MIN(SEEN_W, (int)lround(fabs(dx))), dx < 0);
 				g_pan_write_us += (mach_absolute_time() - wt0) * tb.numer / tb.denom / 1000ULL;
 				g_pan_frames++;
 			}
@@ -2974,7 +3014,6 @@ touch_record(struct rear_touch t)
 	}
 	if (t.type != 3) { return; }
 	if (t.finger < 32) { down_mask &= ~(1u << t.finger); }
-	if (suppress_wake_finger == (int)t.finger) { suppress_wake_finger = -1; tracking = false; return; }
 	if (!tracking || t.finger != finger) { return; }
 	lx = x; ly = y; tracking = false;
 	if (shot_fired) { g_panning = false; horiz_pan = false; g_pan_ready = false; return; }
@@ -2982,22 +3021,27 @@ touch_record(struct rear_touch t)
 
 	NSDate *now = [NSDate date]; double dx = lx - sx, dy = ly - sy; uint64_t held = ms - t0;
 
+	static uint64_t last_awake_tap_ms; static double last_awake_x, last_awake_y;
 	if (rear_auto_asleep || is_in_place_aod(now)) {
-		/* Fallback UP-based double-tap check in case DOWN was missed or slow */
-		if (fabs(dx) > 125 || fabs(dy) > 125 || held > 750) {
+		/* Wide blind-friendly double-tap wake: 720 ms window, 105 px drag tolerance, 180 px radius, 700 ms hold */
+		if (fabs(dx) > 105 || fabs(dy) > 105 || held > 700) {
 			if (dtap_diag < 20) { dtap_diag++; say("dtap wake skip: dx=%.0f dy=%.0f held=%llu", dx, dy, (unsigned long long)held); }
 			return;
 		}
 		uint64_t gap = (last_tap_ms != 0 && ms >= last_tap_ms) ? (ms - last_tap_ms) : 0;
 		double dist = hypot(sx - last_wake_x, sy - last_wake_y);
-		if (last_tap_ms != 0 && gap >= 30 && gap <= 850 && dist <= 360) {
+		if (last_tap_ms != 0 && gap >= 40 && gap <= 720 && dist <= 180) {
 			if (ms < g_aod_toggle_cooldown_ms) { last_tap_ms = 0; return; }
-			last_tap_ms = 0; last_wake_down_ms = 0; g_force_aod = false; last_awake_tap_ms = 0;
-			g_aod_toggle_cooldown_ms = ms + 360;
-			if (dtap_diag < 20) { dtap_diag++; say("dtap wake UP OK: gap=%llu dist=%.0f", (unsigned long long)gap, dist); }
+			last_tap_ms = 0; g_force_aod = false; last_awake_tap_ms = 0;
+			g_aod_toggle_cooldown_ms = ms + 320;
+			if (dtap_diag < 20) { dtap_diag++; say("dtap wake OK: gap=%llu dist=%.0f", (unsigned long long)gap, dist); }
 			if (is_front_on() && access(TOUCH_ALWAYS, F_OK) != 0) { rear_unlocked_until = [now dateByAddingTimeInterval:UNLOCK_SECS]; }
 			note_activity("double-tap wake"); refresh();
 		} else {
+			if (last_tap_ms != 0 && dtap_diag < 20) {
+				dtap_diag++;
+				say("dtap wake miss: gap=%llu dist=%.0f at %.0f,%.0f", (unsigned long long)gap, dist, sx, sy);
+			}
 			last_tap_ms = ms; last_wake_x = sx; last_wake_y = sy;
 		}
 		return;
@@ -3008,11 +3052,10 @@ touch_record(struct rear_touch t)
 	if (horiz_pan && g_pan_ready) {
 		last_awake_tap_ms = 0;
 		g_panning = false; horiz_pan = false; g_pan_ready = false;
-		double pdx = dx - pan_anchor_dx;
 		double vel = held > 0 ? dx / (double)held : 0;
-		if (pdx <= -95 || vel <= -0.36) { snap_finish(pdx, -SEEN_W, g_pan_next_screen); }
-		else if (pdx >= 95 || vel >= 0.36) { snap_finish(pdx, +SEEN_W, g_pan_prev_screen); }
-		else { snap_finish(pdx, 0, nil); }
+		if (dx <= -95 || vel <= -0.40) { snap_finish(dx, -SEEN_W, g_pan_next_screen); }
+		else if (dx >= 95 || vel >= 0.40) { snap_finish(dx, +SEEN_W, g_pan_prev_screen); }
+		else { snap_finish(dx, 0, nil); }
 		return;
 	}
 	g_panning = false; horiz_pan = false; g_pan_ready = false;
@@ -3074,39 +3117,28 @@ touch_start(void)
 			ssize_t n = read(fd, buf, sizeof(buf));
 			if (n < 0) { if (errno == EINTR) { continue; } return; }
 			ssize_t cnt = n / (ssize_t)sizeof(buf[0]);
-			/* Cross-batch coalescing: at most 1 pending MOVE per finger on the main queue! */
-			static pthread_mutex_t mv_mu = PTHREAD_MUTEX_INITIALIZER;
-			static bool mv_has[4], mv_queued[4];
-			static struct rear_touch mv_latest[4];
+			/* Coalesce consecutive MOVE events per finger inside each read batch to eliminate queue lag! */
+			bool has_move[4] = { false, false, false, false };
+			struct rear_touch last_move[4];
 			for (ssize_t i = 0; i < cnt; i++) {
 				struct rear_touch ev = buf[i];
 				if (ev.type == 2 && ev.finger < 4) {
-					int f = (int)ev.finger;
-					bool schedule = false;
-					pthread_mutex_lock(&mv_mu);
-					mv_latest[f] = ev; mv_has[f] = true;
-					if (!mv_queued[f]) { mv_queued[f] = true; schedule = true; }
-					pthread_mutex_unlock(&mv_mu);
-					if (schedule) {
-						dispatch_async(dispatch_get_main_queue(), ^{
-							struct rear_touch mv; bool go = false;
-							pthread_mutex_lock(&mv_mu);
-							mv_queued[f] = false;
-							if (mv_has[f]) { mv = mv_latest[f]; mv_has[f] = false; go = true; }
-							pthread_mutex_unlock(&mv_mu);
-							if (go) { touch_record(mv); }
-						});
-					}
+					has_move[ev.finger] = true;
+					last_move[ev.finger] = ev;
 				} else {
-					if (ev.finger < 4) {
-						int f = (int)ev.finger;
-						struct rear_touch mv; bool flush = false;
-						pthread_mutex_lock(&mv_mu);
-						if (mv_has[f]) { mv = mv_latest[f]; mv_has[f] = false; flush = true; }
-						pthread_mutex_unlock(&mv_mu);
-						if (flush) { dispatch_async(dispatch_get_main_queue(), ^{ touch_record(mv); }); }
+					/* Flush any pending latest MOVE before DOWN/UP to keep ordering exact */
+					if (ev.finger < 4 && has_move[ev.finger]) {
+						struct rear_touch mv = last_move[ev.finger];
+						has_move[ev.finger] = false;
+						dispatch_async(dispatch_get_main_queue(), ^{ touch_record(mv); });
 					}
 					dispatch_async(dispatch_get_main_queue(), ^{ touch_record(ev); });
+				}
+			}
+			for (int f = 0; f < 4; f++) {
+				if (has_move[f]) {
+					struct rear_touch mv = last_move[f];
+					dispatch_async(dispatch_get_main_queue(), ^{ touch_record(mv); });
 				}
 			}
 		}
@@ -3134,7 +3166,6 @@ main(void)
 		pan_prev_rot = calloc((size_t)PANEL_W * PANEL_H, 4);
 		pan_curr_rot = calloc((size_t)PANEL_W * PANEL_H, 4);
 		pan_next_rot = calloc((size_t)PANEL_W * PANEL_H, 4);
-		pan_stage_rot = calloc((size_t)PANEL_W * PANEL_H, 4);
 		CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
 		seen_ctx = CGBitmapContextCreate(seen_px, SEEN_W, SEEN_H, 8, SEEN_W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
 		scratch_ctx = CGBitmapContextCreate(scratch_px, SEEN_W, SEEN_H, 8, SEEN_W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
@@ -3143,7 +3174,7 @@ main(void)
 		CGContextTranslateCTM(scratch_ctx, 0, SEEN_H); CGContextScaleCTM(scratch_ctx, 1, -1);
 
 		apply_prefs(true); note_activity("boot");
-		say("reard v20 ready: 976x596 (staged 1-pwrite pan + zero-copy cache, S-curve brightness, async art blur, 2nd-DOWN wake)");
+		say("reard v18 ready: 976x596 (lyrics +1/3 74/78pt Option A fade, auto-pop music on play, pomo AOD wake hint, rollover-safe dtap)");
 
 		__block NSString *last_key = nil; __block int minutes = 0; __block uint64_t last_bright_ms = 0, last_hist_ms = 0, last_poll_ms = 0;
 		__block uint64_t timer_interval_ns = TICK_SLOW_NS; __block NSInteger last_pan_lrc_idx = -999; __block NSString *last_pan_screen = nil;
@@ -3156,6 +3187,8 @@ main(void)
 			g_in_refresh = true;
 			@try {
 			@autoreleasepool {
+				if (rc_update()) { return; }
+				if (rc_was_on) { rc_was_on = false; last_key = nil; chosen_screen = nil; note_activity("camera closed"); }
 				if (g_panning || g_snapping) { return; }
 				Telemetry t = telemetry_now(); NSDate *now = [NSDate date];
 				bool front_on = is_front_on(); refresh_theme(front_on, now);
@@ -3197,10 +3230,10 @@ main(void)
 					last_charging = t.charging; last_vbus_mv = t.vbus_mv;
 				}
 
-				apply_prefs(false);
+				apply_prefs(false); apply_options();
 				if (!g_user_power) { hw_set_power(false); last_key = nil; if (timer_interval_ns != TICK_SLOW_NS) { timer_interval_ns = TICK_SLOW_NS; dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, TICK_SLOW_NS), TICK_SLOW_NS, 100 * NSEC_PER_MSEC); } return; }
 
-				int gate_mode = sysctl_get("kern.hakios.rear_face_gate", 0);
+				int gate_mode = face_gate();
 				int ori = (gate_mode != 0) ? sysctl_get("hw.sensors.orientation", 0) : 0;
 				bool face_down = (gate_mode != 0 && ori == 6);
 				static bool g_was_face_down;
@@ -3211,14 +3244,18 @@ main(void)
 				g_was_face_down = face_down;
 
 				bool auto_timer = (timer_state == 3 && timer_left() > 0) || timer_state == 2;
-				bool keep_alive = face_down || front_on || (playing && !is_night_hour(now)) || pomo_running || (timer_state == 3 && timer_left() > 0);
+				bool noting = note_showing();
+				bool keep_alive = noting || face_down || (front_on && !g_opt.smart) || (playing && g_opt.music && !is_night_hour(now)) || pomo_running || (timer_state == 3 && timer_left() > 0);
 				int to = idle_timeout_secs();
 				if (!keep_alive && to > 0 && rear_awake_until && [now timeIntervalSinceDate:rear_awake_until] >= 0) {
 					if (!rear_auto_asleep) { rear_auto_asleep = true; say("sleep: idle %ds", to); }
 					hw_set_power(false); last_key = nil; if (timer_interval_ns != TICK_SLOW_NS) { timer_interval_ns = TICK_SLOW_NS; dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, TICK_SLOW_NS), TICK_SLOW_NS, 100 * NSEC_PER_MSEC); } return;
 				}
 
-				bool aod = is_in_place_aod(now);
+				bool aod = !noting && is_in_place_aod(now);
+				if (aod && !g_opt.aod && !face_down) {     /* no Always-On Display: dark instead of dimmed */
+					hw_set_power(false); last_key = nil; if (timer_interval_ns != TICK_SLOW_NS) { timer_interval_ns = TICK_SLOW_NS; dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, TICK_SLOW_NS), TICK_SLOW_NS, 100 * NSEC_PER_MSEC); } return;
+				}
 				bool waking = (g_hw_power != 1);
 				if (waking) { t = telemetry_now_cached(true); }
 				uint64_t ms = now_ms();
@@ -3231,15 +3268,10 @@ main(void)
 
 				/* Charger 10 s splash expiry: return to active task unless user manually swiped away */
 				if (playing || (paused_here && [now timeIntervalSinceDate:paused_here] > 600)) { paused_here = nil; }
-				if (!has_song()) {
-					paused_here = nil;
-					if (!playing) { g_music_keep_until_ms = 0; }
-					if ([chosen_screen isEqualToString:@"music"]) { chosen_screen = nil; }
-				}
-				bool active_music = (has_song() && playing);
-				bool active_timer = (timer_state == 3 && timer_left() > 0);
-				bool auto_music = (has_song() && (playing || paused_here != nil));
-				bool power_splash = power_splash_until && [power_splash_until timeIntervalSinceNow] > 0;
+				bool active_music = g_opt.music && ((has_song() && playing) || now_ms() < g_music_keep_until_ms);
+				bool active_timer = g_opt.timer && (timer_state == 3 && timer_left() > 0);
+				bool auto_music = g_opt.music && ((has_song() && (playing || paused_here != nil)) || now_ms() < g_music_keep_until_ms);
+				bool power_splash = g_opt.power && power_splash_until && [power_splash_until timeIntervalSinceNow] > 0;
 				static bool g_was_active_music;
 				if (active_music && !g_was_active_music && !(power_splash && !g_splash_user_moved)) {
 					/* Playback started: wake rear screen & pop Music page once! User can still swipe away afterward. */
@@ -3280,6 +3312,7 @@ main(void)
 				NSString *screen = (chosen_screen && [pages containsObject:chosen_screen]) ? chosen_screen : auto_screen;
 				if (chosen_screen && ![pages containsObject:chosen_screen]) { chosen_screen = nil; }
 				if (power_splash && !g_splash_user_moved) { screen = @"power"; }
+				else if (![pages containsObject:screen]) { screen = @"clock"; }
 				shown_screen = screen;
 
 				bool toast_on = toast_until && [toast_until timeIntervalSinceNow] > 0;
@@ -3299,7 +3332,7 @@ main(void)
 						sweep_q = (int)lround(MIN(1.0, g_title_sweep_acc_s / est) * (aod ? 48.0 : 72.0));
 					}
 					int phase = in_burst ? (int)(tnow / 40) : (in_aod_burst ? (int)(tnow / 66) : sweep_q);
-					detail = [NSString stringWithFormat:@"%@ %@ %d %d %d %d %d %d %d %d", g_title_cur ?: @"", g_title_prev ?: @"", phase, playing, (int)(g_blur_gen), g_cur_has_lyrics, (int)g_net_lrc.count, (int)g_cached_lrc.count, chg_ban, chg_ban ? t.power_mw / 500 : 0];
+					detail = [NSString stringWithFormat:@"%@ %@ %d %d %d %d %d %d", g_title_cur ?: @"", g_title_prev ?: @"", phase, playing, (int)(g_blur_gen), g_cur_has_lyrics, chg_ban, chg_ban ? t.power_mw / 500 : 0];
 				} else if ([screen isEqualToString:@"power"]) {
 					detail = [NSString stringWithFormat:@"%d %d %d %d %d %d %d", t.power_mw / 100, t.vbus_mv / 50, t.ibus_ma / 50, t.cp_mode, t.temp_c, t.avg_ma / 50, estimate_minutes(t)];
 				} else if ([screen isEqualToString:@"pomo"]) {
@@ -3307,10 +3340,11 @@ main(void)
 				} else if ([screen isEqualToString:@"timer"]) {
 					detail = [NSString stringWithFormat:@"%d %d", timer_state, (int)ceil(timer_left())];
 				}
+				if (noting) { detail = [NSString stringWithFormat:@"note %u", g_note_no]; }
 				NSString *key = [NSString stringWithFormat:@"%d %d %d %@ %ld %d %d %d %@ %@ %d",
 				    aod, g_dark, g_flash_active, screen, minute, t.level, t.charging, toast_on, toast_text ?: @"", detail, (int)pages.count];
 				uint64_t tms = now_ms();
-				bool on_music = [screen isEqualToString:@"music"];
+				bool on_music = !noting && [screen isEqualToString:@"music"];
 				bool in_burst = (!aod && on_music && tms < g_title_burst_until_ms);
 				bool in_aod_burst = (aod && on_music && playing && tms < g_aod_burst_until_ms);
 				bool music_live = (!aod && on_music && playing);
@@ -3335,7 +3369,8 @@ main(void)
 				static unsigned s_last_draw_blur;
 				static bool s_last_draw_ban, s_last_draw_toast, s_last_draw_flash;
 				bool cur_chg_ban = (!aod && [screen isEqualToString:@"music"] && g_chg_banner_until && [g_chg_banner_until timeIntervalSinceNow] > 0 && t.charging);
-				bool is_karaoke_tick = ([screen isEqualToString:@"music"] && playing &&
+				static bool s_last_draw_note;
+				bool is_karaoke_tick = !noting && !s_last_draw_note && ([screen isEqualToString:@"music"] && playing &&
 				    [screen isEqualToString:s_last_draw_screen] && (int)aod == s_last_draw_aod &&
 				    (int)g_dark == s_last_draw_dark &&
 				    g_blur_gen == s_last_draw_blur && cur_chg_ban == s_last_draw_ban &&
@@ -3343,20 +3378,17 @@ main(void)
 				    !toast_on && !g_flash_active &&
 				    (aod || (g_cur_has_lyrics && g_last_lrc_idx == last_pan_lrc_idx) || (!g_cur_has_lyrics && now_ms() >= g_title_burst_until_ms)));
 
-				render_page_into(seen_ctx, screen, t, minutes, aod, true);
+				render_page_into(seen_ctx, noting ? @"note" : screen, t, minutes, aod, true);
+				s_last_draw_note = noting;
 				if (is_karaoke_tick) {
 					/* Partial-column rotate & pwrite: skips 36% left camera columns on every lyric sweep frame! */
 					int cx0 = MUSIC_LEFT - 14, cx1 = MUSIC_LEFT + MUSIC_W + 14;
 					rotate_cols_into(seen_px, panel_px, cx0, cx1);
 					flush_panel_cols(panel_px, cx0, cx1);
-					if (!toast_on && !g_flash_active && [screen isEqualToString:g_cache_curr_page]) {
-						int sc0 = MAX(0, cx0), sc1 = MIN(SEEN_W, cx1);
-						if (sc1 > sc0) { memcpy(pan_curr_rot + (size_t)sc0 * PANEL_W, panel_px + (size_t)sc0 * PANEL_W, (size_t)(sc1 - sc0) * PANEL_W * 4); }
-					}
 				} else {
 					rotate_into(seen_px, panel_px);
 					flush_panel(panel_px);
-					if (!toast_on && !g_flash_active) {
+					if (!toast_on && !g_flash_active && !noting) {
 						memcpy(pan_curr_rot, panel_px, PANEL_BYTES);
 						g_cache_curr_page = screen;
 						last_pan_screen = screen;
@@ -3367,8 +3399,8 @@ main(void)
 					s_last_draw_toast = toast_on; s_last_draw_flash = g_flash_active;
 				}
 				static bool logged_first;
-				if (!logged_first) { logged_first = true; say("v20: first render ok (screen=%s dark=%d aod=%d)", screen.UTF8String ?: "?", g_dark, aod); }
-				schedule_idle_neighbor_cache(screen, aod);
+				if (!logged_first) { logged_first = true; say("v18: first render ok (screen=%s dark=%d aod=%d)", screen.UTF8String ?: "?", g_dark, aod); }
+				if (!noting) { schedule_idle_neighbor_cache(screen, aod); }
 			}
 			} @finally { g_in_refresh = false; }
 		};
@@ -3376,7 +3408,7 @@ main(void)
 		dispatch_source_set_event_handler(tick, ^{
 			@autoreleasepool {
 				uint64_t ms = now_ms();
-				uint64_t mr_gap = ((playing || g_net_fetching) && [shown_screen isEqualToString:@"music"] && !is_in_place_aod([NSDate date])) ? 250 : 1000;
+				uint64_t mr_gap = (playing && [shown_screen isEqualToString:@"music"] && !is_in_place_aod([NSDate date])) ? 250 : 1000;
 				if (playing && [shown_screen isEqualToString:@"music"] && !g_cur_has_lyrics) { (void)title_sweep_progress(); }
 				if (last_poll_ms == 0 || ms - last_poll_ms >= mr_gap) { last_poll_ms = ms; music_ask(); }
 				static uint64_t last_tm_ms;
@@ -3384,7 +3416,26 @@ main(void)
 				refresh();
 			}
 		});
-		dispatch_resume(tick); touch_start(); dispatch_main();
+		int note_token = 0;
+		notify_register_dispatch("com.ioshyper.rear.note", &note_token, dispatch_get_main_queue(), ^(int token) {
+			(void)token;
+			@autoreleasepool {
+				NSDictionary *n = [NSDictionary dictionaryWithContentsOfFile:NOTE_FILE];
+				unlink(NOTE_FILE.UTF8String);
+				if (n == nil || !g_user_power) { return; }
+				NSString *(^text)(NSString *) = ^NSString *(NSString *key) { return [n[key] isKindOfClass:[NSString class]] ? n[key] : nil; };
+				g_note_app = text(@"app"); g_note_title = text(@"title"); g_note_text = text(@"message"); g_note_icon = nil;
+				SEL icon = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:format:scale:");
+				if (text(@"bundle") != nil && [UIImage respondsToSelector:icon]) {
+					g_note_icon = ((id (*)(id, SEL, id, int, double))objc_msgSend)([UIImage class], icon, text(@"bundle"), 2, 3.0);
+				}
+				g_note_until = [NSDate dateWithTimeIntervalSinceNow:NOTE_SECS]; g_note_no++;
+				g_force_aod = false;
+				say("notification %u (icon %d, text %d)", g_note_no, g_note_icon != nil, g_note_text != nil);
+				note_activity("notification"); refresh();
+			}
+		});
+		dispatch_resume(tick); rc_start(); touch_start(); dispatch_main();
 	}
 	return 0;
 }
