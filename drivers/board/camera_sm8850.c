@@ -359,6 +359,25 @@ level_of(unsigned n)
 	return rd(pin(n) + 4) & 1;
 }
 
+/*
+ * (2026-12-26) Inside a transfer a line's level is one write of its configuration, everything else of it as i2c_start() left it.
+ * line() is two writes and a read, each ~1 us or more here, four times a bit: the wide's table took 2.0 s where its clock says 0.4.
+ */
+static uint32_t sda_cfg, scl_cfg;       /* the lines let go (i2c_start()) */
+static bool sda_high;                   /* as last driven: written again only when it changes */
+
+static void
+quick_line(unsigned n, uint32_t released, bool high)
+{
+	wr(pin(n), released | (high ? 0 : CFG_OUTPUT));
+}
+
+static uint32_t
+released_cfg(unsigned n)
+{
+	return CFG_PULL_UP | CFG_DRIVE(2) | (rd(pin(n)) & CFG_EGPIO_PRESENT ? CFG_EGPIO_PRESENT | CFG_EGPIO_ENABLE : 0);
+}
+
 static void
 i2c_start(void)
 {
@@ -387,7 +406,7 @@ i2c_stop(void)
 static bool
 i2c_bit(bool out)
 {
-	bool in;
+	bool in = false;
 
 	line_sda(out);
 	half_bit();

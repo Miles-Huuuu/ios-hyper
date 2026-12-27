@@ -2798,9 +2798,11 @@ hakios_pk_start(void)
 
 			if (wifi_awdl_waits()) {
 				pk_idle_polls = 0;
+				pk_busy_streak = 0;
 				sleep_us_val = 200;
 			} else if (!wifi_tx.bound) {
 				pk_idle_polls = 0;
+				pk_busy_streak = 0;
 				sleep_us_val = 5000;
 			} else if (wifi_rx.received != rx_before || wifi_tx.submitted != tx_before ||
 			    pk_has_tx_pending() || wifi_station.ba_pending || wifi_rsn.tx_action != 0) {
@@ -2816,6 +2818,7 @@ hakios_pk_start(void)
 			} else {
 				bool screen_off = (hakios_backlight_power != NULL && hakios_backlight_power() == 0);
 
+				pk_busy_streak = 0;
 				if (pk_idle_polls < 1000u) {
 					pk_idle_polls++;
 				}

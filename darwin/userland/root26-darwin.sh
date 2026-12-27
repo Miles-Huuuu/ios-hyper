@@ -73,7 +73,7 @@ pac_strip "$OBJ/jbsetup"
 "$LDID" -S"$RN/../components/tweaks/jbsetup.entitlements" "$OBJ/jbsetup"
 # the IPA installer's root daemon (components/installer/installerd.m, built in 11-24 -- was Enable Installer's helper on
 # 16.5): job com.ioshyper.installerd below; the Home Screen's "+" asks it through its socket (libhakios-installer)
-$DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
+$DYN -fobjc-arc -framework Foundation -framework Security -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
 pac_strip "$OBJ/installerd"
 "$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
 # (popsicle) the rear screen's painter (components/rear/reard.m; kernel drivers/board/rear.c): job com.ioshyper.reard
@@ -144,6 +144,22 @@ cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
 chmod 755 "$T/bin/hakios-usbmuxd"
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
+[ -f "$OBJ/redwood_nacd" ] && cp "$OBJ/redwood_nacd" "$T/bin/redwood_nacd" && chmod 755 "$T/bin/redwood_nacd"
+cat > "$T/bin/nacd-keepalive.sh" <<'NACDSH'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 4
+tries=0
+while [ $tries -lt 10 ]; do
+	echo "[nacd] starting (try $tries)" > /dev/console 2>/dev/null || true
+	/hakios/bin/redwood_nacd >> /var/nacd.log 2>&1
+	rc=$?
+	echo "[nacd] exited rc=$rc" > /dev/console 2>/dev/null || true
+	tries=$((tries + 1))
+	sleep 8
+done
+NACDSH
+chmod 755 "$T/bin/nacd-keepalive.sh"
 cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
 #!/var/jb/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -258,7 +274,6 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
 /hakios/lib/libhakios-opengl.dylib GeometryJump minecraftpe jetpack SystemCheck
-/hakios/lib/libhakios-followup.dylib SpringBoard Preferences appleaccountd accountsd akd
 CONF
 # (12-01) libhakios-followup: no "Update Apple Account Settings" follow-up (Settings' main list, its icon's badge), refused
 # in the daemons that may post it, filtered in Settings, cleared by SpringBoard (components/apple-id/src/followup.m)
@@ -382,7 +397,7 @@ rm -f "$ENT"
 # (popsicle, GPS) locationd too: mkjobs.py's 16.5 list denies it, and without its job mkimage26.py leaves its 40 MB
 # program out as well. On demand: locsim's first message (job com.ioshyper.locsim) starts it.
 # shellcheck disable=SC2086  # (JOBS is a list of labels)
-(cd "$US" && ALLOW="audio bluetooth locationd ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
+(cd "$US" && ALLOW="audio bluetooth locationd bird ${ALLOW:-}" ./mkjobs.py --rest "$S/rootfs" "$J" $JOBS)
 # the IPA installer's root daemon (components/installer/installerd.m): serves the Home Screen's "Install IPA"
 cat > "$J/com.ioshyper.installerd.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -771,6 +786,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-powerlog.dylib PerfPowerServices PerfPowerServicesExtended powerlogHelperd
 /hakios/lib/libhakios-sirittsd.dylib sirittsd
 /hakios/lib/libhakios-screentime.dylib ScreenTimeAgent UsageTrackingAgent
+/hakios/lib/libhakios-powerlog.dylib PerfPowerServices PerfPowerServicesExtended powerlogHelperd
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
 /hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
 /hakios/lib/libhakios-audiotune.dylib audiomxd
@@ -779,9 +795,10 @@ CONF
 # build has libhakios-icloud.dylib (it is not built from this repository); without it, the Apple account library as before
 if [ -f "$OBJ/libhakios-icloud.dylib" ] || [ -f "$T/lib/libhakios-icloud.dylib" ]; then
 	[ -f "$T/lib/libhakios-icloud.dylib" ] || cp "$OBJ/libhakios-icloud.dylib" "$T/lib/libhakios-icloud.dylib"
-	echo "/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> $T/etc/inject.conf
+	echo "/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> $T/etc/inject.conf
 else
 	echo "/hakios/lib/libhakios-appleaccount.dylib appleaccountd" >> $T/etc/inject.conf
+	echo "/hakios/lib/libhakios-followup.dylib SpringBoard Preferences appleaccountd accountsd akd" >> $T/etc/inject.conf
 fi
 # (libhakios-oslog in wifid: without its own log wifid dropped the network after 60 s, 12-08; libstdc++.6: the old GNU
 # C++ names PUBG Mobile binds, components/compat/stdcxx)
@@ -895,6 +912,9 @@ exec /hakios/bin/hakios-usbmuxd
 USBEOF
 chmod 755 "$T/bin/usb-autostart.sh"
 { echo "/var/jb/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+if [ -x "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ]; then
+	{ echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+fi
 # (AirDrop, 2026-12-18) wifip2pd, the daemon of AirDrop's Wi-Fi link (drivers/board/awdl0.c): Apple's own job, kept apart from
 # the system image's because without the radio it would end and be started again every 10 s. "jbsetup job" hands it to
 # launchd only with the boot-arg awdl=1
@@ -969,6 +989,24 @@ with open(sys.argv[2], 'wb') as f:
 PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.PerfPowerServices.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  Powerlog: com.apple.PerfPowerServices registered via jbsetup job (with libhakios-powerlog.dylib)"
+fi
+# bird (iCloud Drive daemon): userland/userland/mkjobs.py's legacy DENY list omitted it from jobs26 on non-darwin26
+# builds, causing Preferences / SpringBoard / Files lookups for com.apple.bird(.token) to fail with No such process.
+if [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.bird.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.bird.plist" "$T/LaunchDaemons/com.apple.bird.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job.pop('EnablePressuredExit', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.bird.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  iCloud Drive: com.apple.bird registered via jbsetup job"
 fi
 # Runtime Settings > Apps fix & ScreenTime fallback (works without reflashing the read-only DSU system volume):
 # com.apple.managedappdistributiond hangs at startup and blocks InstalledApps.settings'
@@ -1090,8 +1128,12 @@ if [ -f "$SEED" ]; then
 	chmod 0644 "$CONF" 2>/dev/null || true
 	echo "hakios: nac-bridge-init: armed temporary LAN NAC bridge for initial iCloud login" > /dev/console 2>/dev/null || true
 elif [ -f "$CONF" ]; then
-	rm -f "$CONF"
-	echo "hakios: nac-bridge-init: removed temporary nac_signer.conf (standalone mode)" > /dev/console 2>/dev/null || true
+	if grep -q "managed-by: redwood_nacd" "$CONF" 2>/dev/null; then
+		echo "hakios: nac-bridge-init: keeping redwood_nacd managed nac_signer.conf" > /dev/console 2>/dev/null || true
+	else
+		rm -f "$CONF"
+		echo "hakios: nac-bridge-init: removed temporary nac_signer.conf (standalone mode)" > /dev/console 2>/dev/null || true
+	fi
 fi
 NACSH
 chmod 755 "$T/bin/nac-bridge-init.sh"
@@ -1114,7 +1156,20 @@ done
 echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResourceBundles caches (accounts untouched)" > /dev/console 2>/dev/null || true
 SLRST
 chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+cat > "$T/bin/fpdec-scan.sh" <<'FPDECSH'
+#!/hakios/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 6
+mkdir -p /var/log
+if [ -c /dev/hakios_fp ] && [ -x /hakios/bin/redwood_fpdec ]; then
+	/hakios/bin/redwood_fpdec --scan-installed \
+		--apps-root /private/var/containers/Bundle/Application \
+		--cred-dir /private/var/hakios/fairplay \
+		--kernel-register --no-resign --json >> /var/log/redwood_fpdec.log 2>&1
+fi
+FPDECSH
+chmod 755 "$T/bin/fpdec-scan.sh"
+{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/hakios/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then

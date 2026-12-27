@@ -16,6 +16,13 @@ if [ -f "$RW/libapple_auth_arm64e.a" ] && [ -f "$RW/libmbed_arm64e.a" ]; then
 		-install_name /hakios/lib/libhakios-assistantd.dylib -framework CoreFoundation -framework Foundation \
 		-framework Security -lobjc -Wl,-dead_strip -Wl,-undefined,dynamic_lookup \
 		-o "$Q" "$SIRI/inject_assistantd.mm" "$RW/libapple_auth_arm64e.a" "$RW/libmbed_arm64e.a"
+elif [ -f "${EXT:-$XNUDEPS/external}/anisette-deps/arm64e/libapple_auth_adi_arm64e.a" ] && [ -f "${EXT:-$XNUDEPS/external}/anisette-deps/arm64e/libmbedcrypto_arm64e.a" ]; then
+	AA_DIR=${EXT:-$XNUDEPS/external}/anisette-deps
+	xnu-clang++ -arch arm64e -isysroot "$SDK" -mios-version-min=16.0 --ld-path="$DARWIN_LD" -O2 -std=c++20 -fobjc-arc \
+		-DAPPLE_AUTH_STATIC_DEFINE -I"$AA_DIR/apple-auth/include" -I"$AA_DIR/arm64e/aa_inc" -dynamiclib \
+		-install_name /hakios/lib/libhakios-assistantd.dylib -framework CoreFoundation -framework Foundation \
+		-framework Security -lobjc -Wl,-dead_strip -Wl,-undefined,dynamic_lookup \
+		-o "$Q" "$SIRI/inject_assistantd.mm" "$AA_DIR/arm64e/libapple_auth_adi_arm64e.a" "$AA_DIR/arm64e/libmbedcrypto_arm64e.a"
 else
 	echo "siri.sh: no external/redwood archives in $RW: Siri will not answer" >&2
 	$DYN -dynamiclib -install_name /hakios/lib/libhakios-assistantd.dylib -o "$Q" "$SIRI/inject_assistantd.c"
