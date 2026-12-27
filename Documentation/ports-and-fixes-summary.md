@@ -385,3 +385,15 @@
   - Confirmed `devcfg_a.img`: `fingerprint_cs` on **`TOP_QUP_1_SE_2`**.
   - Confirmed `synaptics_tcm2.ko` / `xiaomi_touch.ko` / `dmesg`: `mode:1001` (`syna_set_fod_downup`), `mode:1011` (`300`), `Touch_Fod_Enable`, `DRM_PANEL_EVENT_BLANK`/`UNBLANK`.
   - Remaining: `keymaster_a` (`sde12` > 8 MiB) / `vendor.keymint` check, `gfus_v1` + `libgf_hal.so` command protocol, `drivers/board/synaptics.c` FOD wiring. `k90-annibale` Ontario code remains isolated/staged only.
+
+### 27. `fp-goodix-pack` 4/4 audit + opt-in read-only `fod_probe=1` (`new44`, 2026-12-27)
+- **Completed 4/4 read-only root fingerprint audit (`popsicle` / SM8850, no vendor blobs/UIDs committed)**:
+  - `cali_data_0.so` / `.bak`: `198,048 B`, magic `0x0003056c`, per-unit encrypted/scrambled payload.
+  - `libgf_hal.so` (unstripped C++, `453 KB`) uses `QSEECom_start_app` / `QSEECom_send_cmd` / `QSEECom_send_modified_cmd` over `libQSEEComAPI.so` (`smcinvoke` / `CListenerCBO` / `IRegisterListenerCBO`).
+  - `keymaster_a.img` (`10 MiB`, `sde12`) runs SM8850 (`kaanapali`) **Rust `kmr-common` / `onekeymint` `v0.3.21_cr4589795`** (`gatekeeper::key::WrappingKeyOperations`, `hardware_auth_token_mac_input`, `get_hmac_key`), incompatible with SM8750 C `keymaster64`.
+  - Feasibility: full `goodix_us2` unlock requires (1) `smcinvoke`/`QSEECom` + TZ FS/RPMB listener, (2) `gfus_v1` TA (`.b01` 4.4 MB + `.b04` 7.1 MB) reversal, and (3) Rust `onekeymint` adapter. `k90-annibale` Ontario code remains isolated.
+- **First safe opt-in step (`new44`)**:
+  - Added `drivers/board/fp_goodix_us2.h` (hardware/FOD geometry constants + `popsicle_fp_in_us_target()`).
+  - Added default-OFF, strictly read-only `fod_probe=1` logging in `drivers/board/synaptics.c` (raw `1200x2608` coordinates vs `514,1894..678,2074`, capped at 64 lines, zero HW/TZ writes).
+  - Added `workbench/fp_goodix_us2_test.c` (`gcc -Wall -Wextra -Werror -fsanitize=address,undefined` -> `PASS`).
+  - Built `new44` `boot_b-avb.img` (`100,663,296 B`, SHA-256 `d9e4e56549c4830ca12abc0614c341468b97e9c87283771134f327d33b7a297f`, 12/12 markers `True`). Device testing pending.
