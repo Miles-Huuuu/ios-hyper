@@ -437,37 +437,90 @@ telemetry_now_impl(void)
 		CFTypeRef info = copy_info(); CFArrayRef list = info ? copy_list(info) : NULL;
 		for (CFIndex i = 0; list && i < CFArrayGetCount(list); i++) {
 			NSDictionary *d = (__bridge NSDictionary *)description(info, CFArrayGetValueAtIndex(list, i));
+			NSString *ptype = d[@"Type"];
+			bool is_internal = (ptype == nil || [ptype isEqualToString:@"InternalBattery"]);
 			NSNumber *now = d[@"Current Capacity"], *max = d[@"Max Capacity"];
 			if (now != nil) {
-				iops_soc = (max && max.intValue > 0) ? (now.intValue * 100 / max.intValue) : now.intValue;
-				iops_chg = [d[@"Is Charging"] boolValue];
-				break;
+				int soc = (max && max.intValue > 0)
+				    ? (int)(((int64_t)now.intValue * 100 + max.intValue / 2) / max.intValue)
+				    : now.intValue;
+				if (soc < 0) { soc = 0; }
+				if (soc > 100) { soc = 100; }
+				if (iops_soc < 0 || is_internal) {
+					iops_soc = soc;
+					iops_chg = [d[@"Is Charging"] boolValue];
+				}
+				if (is_internal) { break; }
 			}
 		}
 		if (list) { CFRelease(list); } if (info) { CFRelease(info); }
 	}
-	/* Prefer live kernel fuel-gauge SOC to avoid powerd/bat_shown_tenths lag */
-	if (sys_soc >= 0 && sys_soc <= 100) {
-		t.level = sys_soc;
+
+	t.vbus_mv = sysctl_get("kern.hakios.chg_vbus_mv", 0); t.ibus_ma = sysctl_get("kern.hakios.chg_ibus_ma", 0);
+	t.power_mw = sysctl_get("kern.hakios.chg_power_mw", 0); t.peak_mw = sysctl_get("kern.hakios.chg_peak_mw", 0);
+	t.cp_mode = sysctl_get("kern.hakios.chg_cp_mode", 0);
+	t.vbat_mv = sysctl_get("kern.hakios.chg_vbat_mv", 0);
+	if (t.vbat_mv <= 0) { t.vbat_mv = sysctl_get("kern.hakios.battery_voltage_mv", 0); }
+	t.ibat_ma = sysctl_get("kern.hakios.battery_current_ma", 0); t.avg_ma = sysctl_get("kern.hakios.battery_average_ma", 0);
+	t.temp_c = sysctl_get("kern.hakios.battery_temperature_c", 0); t.cycles = sysctl_get("kern.hakios.battery_cycles", 0);
+	int raw_full = sysctl_get("kern.hakios.battery_full_uah", 0);
+	int raw_design = sysctl_get("kern.hakios.battery_design_uah", 0);
+	int soh_pct = sysctl_get("kern.hakios.battery_soh_pct", 0);
+	t.minutes_left = sysctl_get("kern.hakios.battery_minutes", -1);
+
+	/* Normalize capacity fields into uAh (handles mAh [1000..25000] and 1/100 uAh [>25M] gauge quirks) */
+	if (raw_full > 25000000) { raw_full /= 100; }
+	else if (raw_full >= 1000 && raw_full <= 25000) { raw_full *= 1000; }
+	if (raw_design > 25000000) { raw_design /= 100; }
+	else if (raw_design >= 1000 && raw_design <= 25000) { raw_design *= 1000; }
+	if (soh_pct >= 1 && soh_pct <= 100) {
+		if (raw_design <= 0 && raw_full > 0) {
+			raw_design = (int)(((int64_t)raw_full * 100) / soh_pct);
+		}
+		if (raw_design > 0) {
+			int calc_soh = (raw_full > 0 && raw_full <= raw_design)
+			    ? (int)(((int64_t)raw_full * 100) / raw_design) : -1;
+			if (calc_soh != soh_pct) {
+				raw_full = (int)(((int64_t)raw_design * soh_pct + 99) / 100);
+			}
+		}
+	} else if (raw_design > 0 && raw_full > raw_design) {
+		raw_full = raw_design;
+	}
+	t.full_uah = raw_full;
+	t.design_uah = raw_design;
+
+	/* Reconcile kernel fuel-gauge SOC with IOPS (main-screen status bar) */
+	bool sys_valid = (sys_soc >= 0 && sys_soc <= 100) && !(sys_soc == 0 && (iops_soc > 0 || t.vbat_mv > 3200));
+	if (iops_soc >= 0 && sys_valid) {
+		/* Keep rear screen aligned with main screen unless live DSP gauge shows >3% powerd lag */
+		t.level = (from_dsp > 0 && abs(sys_soc - iops_soc) > 3) ? sys_soc : iops_soc;
 		t.charging = (sys_chg > 0) || iops_chg;
 	} else if (iops_soc >= 0) {
 		t.level = iops_soc;
 		t.charging = iops_chg;
+	} else if (sys_valid) {
+		t.level = sys_soc;
+		t.charging = (sys_chg > 0);
+	}
+	if (t.vbus_mv > 3500 || t.cp_mode == 10) { t.charging = true; }
+	/* Full-charge / discharge-tail clamping to prevent 99% stuck or 0% glitch while booted */
+	if (t.level >= 0) {
+		if (t.charging && t.level >= 98 &&
+		    (iops_soc == 100 || (from_dsp > 0 && sys_soc == 100) ||
+		     (t.vbat_mv >= 4430 && t.avg_ma >= 0 && t.avg_ma <= 150 && t.ibat_ma >= 0 && t.ibat_ma <= 150))) {
+			t.level = 100;
+		} else if (t.level == 0 && t.vbat_mv > 3200) {
+			t.level = 1;
+		}
+		if (t.level > 100) { t.level = 100; }
 	}
 	int sig = (sys_soc >= 0 && iops_soc >= 0 && sys_soc != iops_soc) ? (sys_soc * 1000 + iops_soc) : -1;
 	if (sig >= 0 && sig != last_mismatch_sig) {
 		last_mismatch_sig = sig;
-		say("bat sync: sysctl=%d iops=%d dsp=%d chg=%d", sys_soc, iops_soc, from_dsp, t.charging);
+		say("bat sync: sysctl=%d iops=%d dsp=%d lvl=%d soh=%d full=%d des=%d chg=%d",
+		    sys_soc, iops_soc, from_dsp, t.level, soh_pct, t.full_uah / 1000, t.design_uah / 1000, t.charging);
 	}
-
-	t.vbus_mv = sysctl_get("kern.hakios.chg_vbus_mv", 0); t.ibus_ma = sysctl_get("kern.hakios.chg_ibus_ma", 0);
-	t.power_mw = sysctl_get("kern.hakios.chg_power_mw", 0); t.peak_mw = sysctl_get("kern.hakios.chg_peak_mw", 0);
-	t.cp_mode = sysctl_get("kern.hakios.chg_cp_mode", 0); t.vbat_mv = sysctl_get("kern.hakios.chg_vbat_mv", sysctl_get("kern.hakios.battery_voltage_mv", 0));
-	t.ibat_ma = sysctl_get("kern.hakios.battery_current_ma", 0); t.avg_ma = sysctl_get("kern.hakios.battery_average_ma", 0);
-	t.temp_c = sysctl_get("kern.hakios.battery_temperature_c", 0); t.cycles = sysctl_get("kern.hakios.battery_cycles", 0);
-	t.full_uah = sysctl_get("kern.hakios.battery_full_uah", 0); t.design_uah = sysctl_get("kern.hakios.battery_design_uah", 0);
-	t.minutes_left = sysctl_get("kern.hakios.battery_minutes", -1);
-	if (t.vbus_mv > 3500 || t.cp_mode == 10) { t.charging = true; }
 	if (t.power_mw <= 0 && t.charging && t.vbat_mv > 0 && t.ibat_ma > 0) { t.power_mw = (int)(((int64_t)t.vbat_mv * t.ibat_ma) / 1000); }
 	return t;
 }
@@ -476,7 +529,7 @@ static Telemetry
 telemetry_now_cached(bool force)
 {
 	uint64_t ms = now_ms();
-	if (force || g_tel_cache_ms == 0 || ms - g_tel_cache_ms >= 850) {
+	if (force || g_tel_cache_ms == 0 || g_tel_cache.level < 0 || ms - g_tel_cache_ms >= 850) {
 		g_tel_cache = telemetry_now_impl();
 		g_tel_cache_ms = ms;
 	}
