@@ -8,8 +8,8 @@
  *   - ZERO NSTimer / dispatch_source_set_timer / idle CADisplayLink (0% idle CPU/GPU).
  *   - Opens /dev/redwood-edgeback, pushes config + live SpringBoard context (orientation,
  *     screen blank, lockscreen, Control Center/CoverSheet, Home screen, blacklist, keyboard),
- *     and renders 120Hz spring-driven iOS 26 Liquid Glass curved notch (default), HyperOS
- *     classic dark notch, or AOSP Material You pill.
+ *     and renders 120Hz spring-driven HyperOS's dark wave (default), an iOS 26 Liquid
+ *     Glass curved notch, or AOSP Material You pill.
  */
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -475,7 +475,7 @@ eb_reader_thread_main(void *arg)
         _devFd = -1;
         _prefEnabled = NO;      /* opt-in */
         _prefEdgeMode = 1;
-        _prefVisualStyle = 2;
+        _prefVisualStyle = 0;
         _prefSensitivity = 1;
         _prefDragDistance = 1;
         _prefHapticStrength = 2;
@@ -524,7 +524,7 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
 {
     BOOL enabled = NO;
     NSInteger edgeMode = 1;
-    NSInteger visualStyle = 2;
+    NSInteger visualStyle = 0;
     NSInteger sensitivity = 1;
     NSInteger dragDist = 1;
     NSInteger haptic = 2;
@@ -550,7 +550,7 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     if ((val = eb_pref_value(@"bottomExclusion", dict)) != nil) botExcl = [val integerValue];
 
     if (edgeMode < 0 || edgeMode > 2) edgeMode = 1;
-    if (visualStyle < 0 || visualStyle > 2) visualStyle = 2;
+    if (visualStyle < 0 || visualStyle > 2) visualStyle = 0;
     if (sensitivity < 0 || sensitivity > 2) sensitivity = 1;
     if (dragDist < 0 || dragDist > 2) dragDist = 1;
     if (haptic < 0 || haptic > 3) haptic = 2;
@@ -1418,7 +1418,8 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
     }
     double yPx = 0.38 * bounds.size.height;
     double maxDepth = (self.prefVisualStyle == 1) ? 44.0 : ((self.prefVisualStyle == 2) ? 36.0 : 34.0);
-    double depth = rw_eb_rubberband_depth(self.armThresholdPt, self.armThresholdPt, maxDepth);
+    double depth = (self.prefVisualStyle == 0) ? RW_EB_HYPER_ARM_PT
+        : rw_eb_rubberband_depth(self.armThresholdPt, self.armThresholdPt, maxDepth);
 
     self.gestureActive = YES;
     self.gestureSideRight = (self.prefEdgeMode != 2);
@@ -1566,7 +1567,11 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
         double pullPt = (double)ev->pull_pt_x10 / 10.0;
         double yPx = ((double)ev->ui_y_permille / 1000.0) * bounds.size.height;
         double maxDepth = (self.prefVisualStyle == 1) ? 44.0 : ((self.prefVisualStyle == 2) ? 36.0 : 34.0);
-        double depth = rw_eb_rubberband_depth(pullPt, self.armThresholdPt, maxDepth);
+        double depth = (self.prefVisualStyle == 0) ? rw_eb_hyper_depth(pullPt, self.armThresholdPt)
+            : rw_eb_rubberband_depth(pullPt, self.armThresholdPt, maxDepth);
+        if (self.prefVisualStyle == 0 && self.gestureActive && ev->kind != RW_EB_EVT_START) {
+            yPx = _ySpring.pos;     /* (the wave stays where the finger came down) */
+        }
 
         switch (ev->kind) {
             case RW_EB_EVT_START:
@@ -1812,15 +1817,19 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
         }
     } else {
         [self hideGlassNotchLayers];
-        /* HyperOS / RedMagicOS classic dark curved edge notch */
+        /* HyperOS's own wave */
         struct rw_eb_notch_geom ng;
-        rw_eb_notch_bezier(b.size.width, b.size.height, self.gestureSideRight,
-                           _ySpring.pos, d, progNorm, pop, &ng);
+        rw_eb_hyper_notch(b.size.width, b.size.height, self.gestureSideRight, _ySpring.pos, d, &ng);
 
-        CGPathRef p = eb_create_notch_cgpath(&ng, 0.0, 0.0, true);
+        CGPathRef p = eb_create_notch_cgpath(&ng, 0.0, 0.0, false);     /* (open: no line along the screen's edge) */
         self.bgLayer.path = p;
-        self.bgLayer.shadowPath = p;
+        self.bgLayer.shadowPath = NULL;
         CGPathRelease(p);
+        self.bgLayer.shadowOpacity = 0.0f;
+        self.bgLayer.lineWidth = 1.0 / MAX(1.0, self.window.screen.scale);
+        self.bgLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.30].CGColor;
+        self.bgLayer.fillColor = [UIColor colorWithWhite:0.0 alpha:0.80].CGColor;
+        self.bgLayer.opacity = 1.0f;
 
         CGMutablePathRef arr = CGPathCreateMutable();
         CGPathMoveToPoint(arr, NULL, ng.arrow_top.x, ng.arrow_top.y);
@@ -1828,19 +1837,8 @@ eb_create_notch_cgpath(const struct rw_eb_notch_geom *ng, double dx, double dy, 
         CGPathAddLineToPoint(arr, NULL, ng.arrow_bot.x, ng.arrow_bot.y);
         self.arrowLayer.path = arr;
         CGPathRelease(arr);
-
-        float bgAlpha = (float)rw_eb_clamp_d(d / 10.0, 0.0, 1.0);
-        self.bgLayer.opacity = bgAlpha;
+        self.arrowLayer.strokeColor = [UIColor colorWithWhite:0.92 alpha:1.0].CGColor;
         self.arrowLayer.opacity = (float)ng.arrow_alpha;
-        if (darkMode) {
-            self.bgLayer.fillColor = (pop > 0.5)
-                ? [UIColor colorWithWhite:0.26 alpha:0.92].CGColor
-                : [UIColor colorWithWhite:0.20 alpha:0.84].CGColor;
-        } else {
-            self.bgLayer.fillColor = (pop > 0.5)
-                ? [UIColor colorWithWhite:0.06 alpha:0.90].CGColor
-                : [UIColor colorWithWhite:0.08 alpha:0.78].CGColor;
-        }
     }
 
     [CATransaction commit];
