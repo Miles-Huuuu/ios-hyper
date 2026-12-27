@@ -171,6 +171,10 @@ tags yet, so the current work is one section.
   brightness by the room's light, and a screenshot with a three-finger swipe down. Texts are English, or Chinese on a phone set to Chinese.
   Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
   /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
+- Rear screen: the panel lights only when the phone lies face down. A face-up active wake (front screen, double tap, music, charger, focus
+  timer) sleeps after a grace of 10 seconds by default; face down stays lit and enters AOD. `kern.hakios.rear_face_gate` (0 off, 1 strict,
+  2 block face up only) and `kern.hakios.rear_face_timeout` (0 always on, 5..3600 s) control it, with a 400 ms orientation debounce.
+  A Rear Display row below HyperOS in Settings picks the auto-sleep timeout. Needs `sensors=2` for the orientation.
 - Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
   nx789j-hakios-ios26).
 - Metal: PUBG Mobile, Call of Duty: Mobile and Genshin Impact draw again: depth and stencil in two textures, a pass that reads its own
