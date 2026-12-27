@@ -1420,7 +1420,7 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 		s = [UISwitch new];
 		s.on = edge_back_on();
 		[s addTarget:self action:@selector(edgeBackSwitched:) forControlEvents:UIControlEventValueChanged];
-		cell.textLabel.text = _zh ? @"边缘返回" : @"Edge Back";
+		cell.textLabel.text = _zh ? @"返回手势" : @"Back gesture";
 		cell.accessoryView = s;
 		cell.selectionStyle = UITableViewCellSelectionStyleNone;
 		break;
