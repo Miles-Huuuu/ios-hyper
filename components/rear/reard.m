@@ -406,14 +406,14 @@ static UIColor *th_accent_purple(void){ return g_dark ? PURPLE : [UIColor colorW
 typedef struct {
 	int level; bool charging;
 	int vbus_mv, ibus_ma, power_mw, peak_mw, cp_mode;
-	int vbat_mv, ibat_ma, avg_ma, temp_c, cycles, full_uah, design_uah, minutes_left;
+	int vbat_mv, ibat_ma, avg_ma, temp_c, cycles, full_uah, design_uah, minutes_left, soh_pct;
 } Telemetry;
 
 static int pwr_hist[HIST_LEN];
 static int pwr_hist_idx, pwr_hist_count;
 static void pwr_hist_push(int mw) { pwr_hist[pwr_hist_idx] = MAX(0, mw); pwr_hist_idx = (pwr_hist_idx + 1) % HIST_LEN; if (pwr_hist_count < HIST_LEN) { pwr_hist_count++; } }
 
-static Telemetry g_tel_cache;
+static Telemetry g_tel_cache = { .level = -1 };
 static uint64_t g_tel_cache_ms;
 
 static Telemetry
@@ -473,42 +473,55 @@ telemetry_now_impl(void)
 	else if (raw_full >= 1000 && raw_full <= 25000) { raw_full *= 1000; }
 	if (raw_design > 25000000) { raw_design /= 100; }
 	else if (raw_design >= 1000 && raw_design <= 25000) { raw_design *= 1000; }
+	/* Keep the kernel fuel gauge's real full/design capacity (do NOT overwrite FCC from SOH:
+	 * that hides real cell ageing and disagrees with the main screen's Capacity readout).
+	 * Only clamp when the gauge reports an implausible value, using 64-bit math. */
+	t.soh_pct = (soh_pct >= 1 && soh_pct <= 100) ? soh_pct : 0;
 	if (soh_pct >= 1 && soh_pct <= 100) {
 		if (raw_design <= 0 && raw_full > 0) {
-			raw_design = (int)(((int64_t)raw_full * 100) / soh_pct);
+			raw_design = (int)(((int64_t)raw_full * 100 + soh_pct / 2) / soh_pct);
 		}
-		if (raw_design > 0) {
-			int calc_soh = (raw_full > 0 && raw_full <= raw_design)
-			    ? (int)(((int64_t)raw_full * 100) / raw_design) : -1;
-			if (calc_soh != soh_pct) {
-				raw_full = (int)(((int64_t)raw_design * soh_pct + 99) / 100);
-			}
+		if (raw_design > 0 && (raw_full <= 0 || raw_full > raw_design + raw_design / 10)) {
+			raw_full = (int)(((int64_t)raw_design * soh_pct + 99) / 100);
 		}
-	} else if (raw_design > 0 && raw_full > raw_design) {
+	} else if (raw_design > 0 && raw_full > raw_design + raw_design / 10) {
 		raw_full = raw_design;
 	}
 	t.full_uah = raw_full;
 	t.design_uah = raw_design;
 
-	/* Reconcile kernel fuel-gauge SOC with IOPS (main-screen status bar) */
+	/* Reconcile kernel fuel-gauge SOC with IOPS (main-screen status bar) with hysteresis */
 	bool sys_valid = (sys_soc >= 0 && sys_soc <= 100) && !(sys_soc == 0 && (iops_soc > 0 || t.vbat_mv > 3200));
+	static int soc_choice = -1; /* 0=IOPS (main screen), 1=kernel DSP SOC */
 	if (iops_soc >= 0 && sys_valid) {
-		/* Keep rear screen aligned with main screen unless live DSP gauge shows >3% powerd lag */
-		t.level = (from_dsp > 0 && abs(sys_soc - iops_soc) > 3) ? sys_soc : iops_soc;
+		int diff = abs(sys_soc - iops_soc);
+		if (soc_choice < 0) {
+			soc_choice = (from_dsp > 0 && diff > 3) ? 1 : 0;
+		} else if (from_dsp > 0 && diff >= 4) {
+			soc_choice = 1;
+		} else if (diff <= 1) {
+			soc_choice = 0;
+		}
+		/* Keep rear screen aligned with main screen unless live DSP gauge shows a sustained >3% lag */
+		t.level = (soc_choice == 1) ? sys_soc : iops_soc;
 		t.charging = (sys_chg > 0) || iops_chg;
 	} else if (iops_soc >= 0) {
+		soc_choice = 0;
 		t.level = iops_soc;
 		t.charging = iops_chg;
 	} else if (sys_valid) {
+		soc_choice = 1;
 		t.level = sys_soc;
 		t.charging = (sys_chg > 0);
 	}
 	if (t.vbus_mv > 3500 || t.cp_mode == 10) { t.charging = true; }
-	/* Full-charge / discharge-tail clamping to prevent 99% stuck or 0% glitch while booted */
+	/* Full-charge / discharge-tail clamping to prevent 99% stuck or 0% glitch while booted.
+	 * avg_ma (60 s average) is positive while charging; ibat_ma (QTI fuel gauge) may be
+	 * signed either way, so compare magnitudes to avoid a sign-convention trap. */
 	if (t.level >= 0) {
 		if (t.charging && t.level >= 98 &&
 		    (iops_soc == 100 || (from_dsp > 0 && sys_soc == 100) ||
-		     (t.vbat_mv >= 4430 && t.avg_ma >= 0 && t.avg_ma <= 150 && t.ibat_ma >= 0 && t.ibat_ma <= 150))) {
+		     (t.vbat_mv >= 4430 && abs(t.avg_ma) <= 150 && abs(t.ibat_ma) <= 150))) {
 			t.level = 100;
 		} else if (t.level == 0 && t.vbat_mv > 3200) {
 			t.level = 1;
@@ -519,9 +532,11 @@ telemetry_now_impl(void)
 	if (sig >= 0 && sig != last_mismatch_sig) {
 		last_mismatch_sig = sig;
 		say("bat sync: sysctl=%d iops=%d dsp=%d lvl=%d soh=%d full=%d des=%d chg=%d",
-		    sys_soc, iops_soc, from_dsp, t.level, soh_pct, t.full_uah / 1000, t.design_uah / 1000, t.charging);
+		    sys_soc, iops_soc, from_dsp, t.level, t.soh_pct, t.full_uah / 1000, t.design_uah / 1000, t.charging);
 	}
-	if (t.power_mw <= 0 && t.charging && t.vbat_mv > 0 && t.ibat_ma > 0) { t.power_mw = (int)(((int64_t)t.vbat_mv * t.ibat_ma) / 1000); }
+	if (t.power_mw <= 0 && t.charging && t.vbat_mv > 0 && t.ibat_ma != 0) {
+		t.power_mw = (int)(((int64_t)t.vbat_mv * abs(t.ibat_ma)) / 1000);
+	}
 	return t;
 }
 
@@ -2152,7 +2167,7 @@ draw_power(CGContextRef ctx, Telemetry t, bool aod)
 	}
 
 	if (!t.charging) {
-		int health = (t.full_uah > 0 && t.design_uah > 0) ? (int)((int64_t)t.full_uah * 100 / t.design_uah) : 0;
+		int health = (t.soh_pct > 0) ? t.soh_pct : ((t.full_uah > 0 && t.design_uah > 0) ? (int)((int64_t)t.full_uah * 100 / t.design_uah) : 0);
 		centred(t.level >= 0 ? [NSString stringWithFormat:@"%d", t.level] : @"--", fit_font(@"100", 142, UIFontWeightBold, 260), fg, SAFE_LEFT + 130, 166);
 		centred(@"%", [UIFont systemFontOfSize:44 weight:UIFontWeightSemibold], accent, SAFE_LEFT + 276, 190);
 		CGFloat mx = SAFE_LEFT + 320, mw = SAFE_RIGHT - mx;

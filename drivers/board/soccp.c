@@ -126,11 +126,12 @@ soccp_is_pc_usb_host(uint32_t chg_type, uint32_t pd_type)
 		return true;
 	}
 	/*
-	 * When PD is absent (pd_type == 0), MCA chg_type 0 (detecting/unknown),
-	 * 1 (SDP), and 2 (CDP) may be a computer USB host port / shared laptop hub.
-	 * Keep ICL at 500 mA until DCP (>= 3) or PD (pd_type != 0) is confirmed.
+	 * Only an explicitly detected SDP (chg_type == 1) without PD is treated as a
+	 * computer USB host port. Never include 0 (detecting/unknown right after plug)
+	 * or 2 (CDP / floating D+- on non-standard 5V wall bricks), or wall chargers
+	 * and PD/PPS handshakes would be stuck at 500 mA.
 	 */
-	if (pd_type == 0u && chg_type <= 2u) {
+	if (pd_type == 0u && chg_type == 1u) {
 		return true;
 	}
 	return false;
@@ -946,7 +947,9 @@ soccp_fastchg_parse_args(void)
 	PE_parse_boot_argn("fastchg_pps_ma", &fastchg_pps_ma, sizeof(fastchg_pps_ma));
 	PE_parse_boot_argn("fastchg_wls", &fastchg_wls, sizeof(fastchg_wls));
 	PE_parse_boot_argn("fastchg_wls_ma", &fastchg_wls_ma, sizeof(fastchg_wls_ma));
-	if (fastchg_wls_ma > 1500) {
+	if (fastchg_wls_ma < 500) {
+		fastchg_wls_ma = 500;
+	} else if (fastchg_wls_ma > 1500) {
 		fastchg_wls_ma = 1500;
 	}
 	if (fastchg_cp_ma > 5000) {
@@ -1086,7 +1089,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	if (plugged) {
 		int bmv = 0, bma = 0, btc = 0;
 		bool bq_ok = hakios_bq_live(&bmv, &bma, &btc);
-		int mode = wls_seen ? 10 : (cp_active ? (cp_is_4to1 ? 4 : 2) : (qc12_active || qc_requested ? 9 : 0));
+		int mode = (wls_seen && online == 0) ? 10 : (cp_active ? (cp_is_4to1 ? 4 : 2) : (qc12_active || qc_requested ? 9 : 0));
 		int pw_mw = (bq_ok && bmv > 0 && bma > 0)
 		    ? (int)(((int64_t)bmv * (int64_t)bma) / 1000)
 		    : (int)(((int64_t)vbus_mv * (int64_t)ibus_ma) / 1000);
@@ -1102,16 +1105,25 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		} else if (pw_mw > chg_live_peak_mw) {
 			chg_live_peak_mw = pw_mw;
 		}
-		/* Wireless charging soft-stepped ICL: JEITA + VBUS guard */
-		if (fastchg_wls && wls_seen) {
+		/* Wireless charging soft-stepped ICL: JEITA + VBUS guard (pure wireless only) */
+		if (online != 0) {
+			wls_icl_cur = 0; /* wired path took over (USB plugged on wireless, or wireless removed) */
+		}
+		if (fastchg_wls && wls_seen && online == 0) {
 			uint32_t cur_icl = 0;
 			(void)mca_read_u32(MCA_PROP_WLS_ICL, &cur_icl);
-			/* Initialize on first detection */
 			if (wls_icl_cur == 0) {
 				wls_icl_cur = (cur_icl > 0 && cur_icl <= 500) ? 500 : cur_icl;
+				if (wls_icl_cur == 0) {
+					(void)mca_write_u8(MCA_PROP_WLS_SUSPEND, 0);
+					(void)mca_write_u32(MCA_PROP_WLS_ICL, 500);
+					wls_icl_cur = 500;
+				}
 			}
-			/* Safety guards: rollback if VBUS drops, battery too high, or temp too high */
+			/* Hysteresis: rollback at <=8500 mV / >=4380 mV / >=42 C,
+			 * step up only at >=8800 mV / <=4350 mV / <=40 C to avoid oscillation. */
 			bool should_rollback = (vbus_mv < 8500) || (bq_ok && (bmv >= 4380 || btc >= 42));
+			bool safe_step_up = (vbus_mv >= 8800) && (!bq_ok || (bmv <= 4350 && btc <= 40));
 			if (should_rollback) {
 				if (wls_icl_cur > 500) {
 					wls_icl_cur = 500;
@@ -1119,8 +1131,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 					(void)mca_write_u32(MCA_PROP_WLS_ICL, 500);
 					say("soccp: wls rollback to 500mA (vbus=%u bmv=%d btc=%d)\n", vbus_mv, bmv, btc);
 				}
-			} else if (wls_icl_cur < fastchg_wls_ma) {
-				/* Soft step up: 500 -> 700 -> 900 -> 1000 mA (or custom fastchg_wls_ma) */
+			} else if (safe_step_up && wls_icl_cur < fastchg_wls_ma) {
+				/* Soft step up: 500 -> 700 -> 900 -> fastchg_wls_ma */
 				uint32_t next_step = 0;
 				if (wls_icl_cur < 700) next_step = 700;
 				else if (wls_icl_cur < 900) next_step = 900;
@@ -1133,7 +1145,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				}
 			}
 		}
-	} else if (!wls_seen) {
+	} else {
+		/* Clear live charging telemetry on unplug; wireless probe below restores cp_mode=10 if still charging */
 		chg_live_vbus_mv = 0;
 		chg_live_ibus_ma = 0;
 		chg_live_power_mw = 0;
@@ -1653,10 +1666,14 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		}
 
 		bool pc_changed = (pc_usb != last_pc_usb);
-		bool need_icl = !(wls_seen && online == 0) && ok_icl && want_icl_ma > 0 &&
+		bool pc_force_write = (edge || round == 0 || pc_changed);
+		if (pc_changed || !online) {
+			icl_writes = 0;
+		}
+		bool need_icl = !wls_only && want_icl_ma > 0 &&
 		    (pc_usb
-		        ? (edge || round == 0 || pc_changed || icl_ma > want_icl_ma + 50u)
-		        : (edge || round == 0 || pc_changed || (icl_ma < 2500 && icl_writes < 3)));
+		        ? (pc_force_write || (ok_icl && icl_ma > want_icl_ma + 50u))
+		        : (ok_icl && (pc_force_write || (icl_ma < 2500 && icl_writes < 3))));
 		bool need_fcc = want_fcc_ma > 0 &&
 		    (edge || round == 0 || want_fcc_ma != last_fcc_ma);
 
@@ -1679,6 +1696,22 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			say("soccp: fastchg: %s icl=%d(->%u was %u) fcc=%d(->%u rb=%u[%d] v=%d t=%d type=%u pd=%u)\n",
 			    pc_usb ? "pc-usb-limit" : "unlock",
 			    w_icl, want_icl_ma, icl_ma, w_fcc, want_fcc_ma, fcc_rb, ok_frb, b_mv, b_tc, chg_type, pd_type);
+		}
+		if (pc_changed && pc_usb) {
+			/* USB-C laptop may have negotiated PD/CP before the USB data role was detected:
+			 * fall back to 5V and stop the charge pump so it cannot bypass the 500 mA ICL. */
+			if (cp_active) {
+				(void)hakios_cp_enable(false);
+				cp_active = false;
+				chg_hist_add("r=%u pc_usb cp_off", round);
+			}
+			if (hv_requested) {
+				(void)mca_write_u32(MCA_PROP_PD_SET_FIXED_VOLT, 5000);
+				hv_requested = false;
+				chg_hist_add("r=%u pc_usb pd5v", round);
+			}
+			qc12_active = false;
+			qc_requested = false;
 		}
 		last_pc_usb = pc_usb;
 	}
@@ -2036,8 +2069,9 @@ soccp_input_limit(uint32_t usb_icl, uint32_t usb_volt, bool ext_now)
 		return;
 	}
 	bool usb_host = soccp_usb_host_connected();
-	if (!usb_host && __atomic_load_n(&soccp_wls_active, __ATOMIC_ACQUIRE) != 0u) {
-		/* Pure wireless charging: never write USB_INPUT_CURR_LIMIT over WLS_ICL soft-stepping */
+	if (__atomic_load_n(&soccp_wls_active, __ATOMIC_ACQUIRE) != 0u) {
+		/* Pure wireless charging: never write USB_INPUT_CURR_LIMIT over WLS_ICL soft-stepping,
+		 * regardless of stale Type-C mux/MTP state. */
 		return;
 	}
 	bool pc_usb = usb_host ||
