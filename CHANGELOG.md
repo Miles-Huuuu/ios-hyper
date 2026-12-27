@@ -208,6 +208,7 @@ tags yet, so the current work is one section.
 - Every program can use the GPU, not just a list of them, but three that work better without it
 - Weather no longer aborts at the astronomy card: its extended-range CAMetalLayer formats (552..555) become
   BGRA8Unorm / BGRA8Unorm_sRGB, which QuartzCore accepts here (`libhakios-weather-xr.dylib`, injected into Weather)
+- Settings: the Tweaks row is hidden when iOS was started without tweaks (`notweaks=1`): its switches would do nothing then
 
 ## 2026-12-24
 

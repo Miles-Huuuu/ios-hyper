@@ -1043,6 +1043,16 @@ hyperos_icon(void)
 	}];
 }
 
+// started without tweaks (boot-arg notweaks=1)? Their switches would do nothing then: no row for them
+static BOOL
+tweaks_off(void)
+{
+	char args[1024] = " ";
+	size_t size = sizeof(args) - 2;
+
+	return sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) == 0 && strstr(args, " notweaks=1") != NULL;
+}
+
 static NSString *
 rear_title(void)
 {
@@ -1105,12 +1115,14 @@ make_card(void)
 	card.layer.cornerRadius = ROW_RADIUS;
 	card.layer.cornerCurve = @"continuous";                      // (kCACornerCurveContinuous, without QuartzCore)
 	card.clipsToBounds = YES;
-	card.rows = @[
-		make_row(@"Tweaks", row_icon(), @selector(open:)),
-		make_row(@"HyperOS", hyperos_icon(), @selector(switchToHyperOS:)),
-		make_row(rear_title(), rear_icon(), @selector(openRear:)),
-		make_row(@"GitHub", port_icon(), @selector(openPort:)),
-	];
+	NSMutableArray<UIButton *> *rows = [NSMutableArray array];
+	if (!tweaks_off()) {
+		[rows addObject:make_row(@"Tweaks", row_icon(), @selector(open:))];
+	}
+	[rows addObject:make_row(@"HyperOS", hyperos_icon(), @selector(switchToHyperOS:))];
+	[rows addObject:make_row(rear_title(), rear_icon(), @selector(openRear:))];
+	[rows addObject:make_row(@"GitHub", port_icon(), @selector(openPort:))];
+	card.rows = rows;
 	for (UIButton *row in card.rows) {
 		[card addSubview:row];
 	}
