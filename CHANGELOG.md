@@ -205,6 +205,9 @@ tags yet, so the current work is one section.
 - Every installed app can use OpenGL, not just a few games. OpenGL also takes the camera's picture formats now (not tested in a
   camera app yet)
 - New GitHub icon in Settings
+- Weather no longer aborts at the astronomy card: its extended-range CAMetalLayer formats (552..555) become
+  BGRA8Unorm / BGRA8Unorm_sRGB, which QuartzCore accepts here (`libhakios-weather-xr.dylib`, injected into Weather)
+- The rear display's settings page folds into collapsible groups, with a switch for looking up lyrics online
 
 ## 2026-12-24
 
