@@ -108,7 +108,7 @@ rc_draw_idle_text(CGContextRef ctx)
 	static NSAttributedString *text; static CGFloat wide;
 	if (text == nil) {
 		text = [[NSAttributedString alloc] initWithString:L(@"Swipe right to switch to rear display camera", @"向右滑动切换至背屏相机")
-		    attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:33], NSForegroundColorAttributeName: [UIColor colorWithWhite:0.8 alpha:1] }];
+		    attributes:@{ NSFontAttributeName: [UIFont systemFontOfSize:41], NSForegroundColorAttributeName: [UIColor colorWithWhite:0.8 alpha:1] }];
 		wide = text.size.width;
 	}
 	const CGFloat x0 = 446, x1 = 806, gap = 110;
@@ -194,7 +194,7 @@ rc_draw_over(void)
 	rc_over_key = key;
 
 	CGContextRef ctx = rc_over_ctx;
-	UIColor *glass = [UIColor colorWithWhite:0.12 alpha:0.42], *white = UIColor.whiteColor, *yellow = [UIColor colorWithRed:1 green:0.79 blue:0.16 alpha:1];
+	UIColor *glass = [UIColor colorWithWhite:1 alpha:0.17], *white = UIColor.whiteColor, *yellow = [UIColor colorWithRed:1 green:0.79 blue:0.16 alpha:1];
 	bool video = rc->mode == RC_MODE_VIDEO;
 	memset(rc_over_px, 0, (size_t)SEEN_W * SEEN_H * 4);
 	UIGraphicsPushContext(ctx);
@@ -215,6 +215,9 @@ rc_draw_over(void)
 		UIFont *f = [UIFont systemFontOfSize:27 weight:UIFontWeightMedium];
 		if (at != NSNotFound) {
 			CGFloat x = RC_CARD_CX, half = [rc_mode_name(rc->mode) sizeWithAttributes:@{ NSFontAttributeName: f }].width / 2;
+			CGFloat card = video ? RC_VIDEO_W : RC_PHOTO_W;
+			CGContextSaveGState(ctx);
+			CGContextClipToRect(ctx, CGRectMake(RC_CARD_CX - card / 2, 500, card, 80));
 			CGContextSetShadowWithColor(ctx, CGSizeZero, 5, [UIColor colorWithWhite:0 alpha:0.55].CGColor);
 			centred(rc_mode_name(rc->mode), f, yellow, x, 540);
 			CGFloat left = x - half, right = x + half;
@@ -226,23 +229,26 @@ rc_draw_over(void)
 				CGFloat w = [rc_mode_name(modes[at + 1].unsignedIntValue) sizeWithAttributes:@{ NSFontAttributeName: f }].width;
 				centred(rc_mode_name(modes[at + 1].unsignedIntValue), f, white, right + 32 + w / 2, 540);
 			}
-			CGContextSetShadowWithColor(ctx, CGSizeZero, 0, NULL);
+			CGContextRestoreGState(ctx);
 		}
 
 		/* what was taken last */
 		UIImage *last = rc_shots.lastObject.image;
-		rc_disc(ctx, RC_SIDE_X, 90, 43, glass);
 		if (last != nil) {
+			rc_disc(ctx, RC_SIDE_X, 90, 43, glass);
 			CGContextSaveGState(ctx);
 			CGContextAddEllipseInRect(ctx, CGRectMake(RC_SIDE_X - 39, 51, 78, 78)); CGContextClip(ctx);
 			CGFloat s = 78 / MIN(last.size.width, last.size.height);
 			[last drawInRect:CGRectMake(RC_SIDE_X - last.size.width * s / 2, 90 - last.size.height * s / 2, last.size.width * s, last.size.height * s)];
 			CGContextRestoreGState(ctx);
 		} else {
-			[white setStroke];
-			UIBezierPath *b = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(RC_SIDE_X - 19, 74, 38, 32) cornerRadius:7]; b.lineWidth = 3.5; [b stroke];
-			rc_line(ctx, white, 3.5, (CGPoint[]){ { RC_SIDE_X - 17, 101 }, { RC_SIDE_X - 5, 89 }, { RC_SIDE_X + 3, 97 }, { RC_SIDE_X + 9, 91 }, { RC_SIDE_X + 17, 99 } }, 5);
-			rc_disc(ctx, RC_SIDE_X + 8, 83, 3, white);
+			CGContextSetStrokeColorWithColor(ctx, white.CGColor); CGContextSetLineWidth(ctx, 3.5);
+			CGContextStrokeEllipseInRect(ctx, CGRectMake(RC_SIDE_X - 41, 49, 82, 82));
+			CGContextSaveGState(ctx);
+			CGContextAddEllipseInRect(ctx, CGRectMake(RC_SIDE_X - 41, 49, 82, 82)); CGContextClip(ctx);
+			rc_line(ctx, white, 3.5, (CGPoint[]){ { RC_SIDE_X - 38, 113 }, { RC_SIDE_X - 20, 95 }, { RC_SIDE_X - 5, 110 }, { RC_SIDE_X + 18, 88 }, { RC_SIDE_X + 40, 110 } }, 5);
+			CGContextRestoreGState(ctx);
+			rc_disc(ctx, RC_SIDE_X + 14, 72, 5, white);
 		}
 
 		/* the timer, where HyperOS has its beauty button */
@@ -262,11 +268,11 @@ rc_draw_over(void)
 
 	/* the shutter */
 	CGContextSetStrokeColorWithColor(ctx, white.CGColor); CGContextSetLineWidth(ctx, 4.5);
-	CGContextStrokeEllipseInRect(ctx, CGRectMake(RC_SIDE_X - 61, 443, 122, 122));
+	CGContextStrokeEllipseInRect(ctx, CGRectMake(RC_SIDE_X - 61.5, 442.5, 123, 123));
 	if (secs >= 0) {
 		[RED setFill]; [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(RC_SIDE_X - 22, 482, 44, 44) cornerRadius:10] fill];
 	} else {
-		rc_disc(ctx, RC_SIDE_X, 504, 52, video ? RED : white);
+		rc_disc(ctx, RC_SIDE_X, 504, 56, video ? [UIColor colorWithRed:0.89 green:0.11 blue:0.1 alpha:1] : white);
 	}
 	if (count > 0) {
 		CGContextSetShadowWithColor(ctx, CGSizeZero, 14, [UIColor colorWithWhite:0 alpha:0.6].CGColor);

@@ -214,6 +214,7 @@ tags yet, so the current work is one section.
 - Weather no longer aborts at the astronomy card: its extended-range CAMetalLayer formats (552..555) become
   BGRA8Unorm / BGRA8Unorm_sRGB, which QuartzCore accepts here (`libhakios-weather-xr.dylib`, injected into Weather)
 - Settings: the Tweaks row is hidden when iOS was started without tweaks (`notweaks=1`): its switches would do nothing then
+- Xiaomi 17 Pro Max: the Camera app on the rear display, with a live picture, zoom, timer and shutter (Settings > Xiaomi > Camera, off unless turned on)
 
 ## 2026-12-24
 
