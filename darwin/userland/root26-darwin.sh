@@ -73,7 +73,7 @@ pac_strip "$OBJ/jbsetup"
 "$LDID" -S"$RN/../components/tweaks/jbsetup.entitlements" "$OBJ/jbsetup"
 # the IPA installer's root daemon (components/installer/installerd.m, built in 11-24 -- was Enable Installer's helper on
 # 16.5): job com.ioshyper.installerd below; the Home Screen's "+" asks it through its socket (libhakios-installer)
-$DYN -fobjc-arc -framework Foundation -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
+$DYN -fobjc-arc -framework Foundation -framework Security -lz -o "$OBJ/installerd" "$RN/../components/installer/installerd.m"
 pac_strip "$OBJ/installerd"
 "$LDID" -S"$RN/../components/installer/installerd.entitlements" "$OBJ/installerd"
 # (popsicle) the rear screen's painter (components/rear/reard.m; kernel drivers/board/rear.c): job com.ioshyper.reard
