@@ -192,6 +192,8 @@ tags yet, so the current work is one section.
 - iOS starts with all 8 cores by default. If it ever hangs, hold the side button for 15 seconds; build with `CORES=7` to leave one
   core to the loader, which resets a hang by itself and keeps the live log over USB
 - Siri has iOS 27's Apple Intelligence look by default (`siri_look=0` turns it off)
+- The App Store opens its pages much faster: it no longer waits 3 seconds, twice before the first page, for Apple's test groups,
+  which nothing answers here, and its signer is made ready as soon as the Wi-Fi is up
 
 ## 2026-12-24
 
