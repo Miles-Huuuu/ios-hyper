@@ -658,6 +658,31 @@ rc_tap(double x, double y)
 	}
 }
 
+/* three fingers down the screen: a screenshot, as on the other pages */
+static bool
+rc_three_fingers(struct rear_touch t, double y)
+{
+	static bool on[4], fired; static double from[4], at[4];
+	if (t.finger < 4) {
+		if (t.type == 1) { on[t.finger] = true; from[t.finger] = at[t.finger] = y; }
+		else if (t.type == 2) { at[t.finger] = y; }
+		else if (t.type == 3) { on[t.finger] = false; }
+	}
+	int n = 0; double moved = 0;
+	for (int i = 0; i < 4; i++) { if (on[i]) { n++; moved += at[i] - from[i]; } }
+	if (n == 0) { bool was = fired; fired = false; return was; }
+	if (fired || !g_opt.shot || n < 3 || moved / n < 95) { return fired; }
+	fired = true;
+	CGImageRef image = CGBitmapContextCreateImage(seen_ctx);
+	if (image != NULL) {
+		say("rear camera: screenshot");
+		save_rear_image(image);
+		memset(panel_px, 0xff, PANEL_BYTES); flush_panel(panel_px);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 110 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ rc_show(); });
+	}
+	return true;
+}
+
 /* true: the finger was the camera's */
 static bool
 rc_touch(struct rear_touch t)
@@ -665,6 +690,7 @@ rc_touch(struct rear_touch t)
 	static bool on; static uint32_t finger; static double x0, y0, x1, y1;
 	if (rc_screen == RC_OFF) { on = false; return false; }
 	double x = t.x * (double)SEEN_W / 65535.0, y = t.y * (double)SEEN_H / 65535.0;
+	if (rc_three_fingers(t, y)) { on = false; return true; }
 	if (t.type == 1) { if (!on || t.finger == finger) { on = true; finger = t.finger; x0 = x1 = x; y0 = y1 = y; } return true; }
 	if (!on || t.finger != finger) { return true; }
 	x1 = x; y1 = y;

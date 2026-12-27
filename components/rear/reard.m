@@ -2551,30 +2551,10 @@ composite_phone_back(UIImage *area, bool whole)
 	return res;
 }
 
+/* the picture (released here), with the phone around it if so chosen, to DCIM and Photos */
 static void
-save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
+save_rear_image(CGImageRef cleanRef)
 {
-	uint32_t *shotBuf = calloc((size_t)SEEN_W * SEEN_H, 4);
-	if (!shotBuf) { return; }
-	CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-	CGContextRef shotCtx = CGBitmapContextCreate(shotBuf, SEEN_W, SEEN_H, 8, SEEN_W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
-	CGContextTranslateCTM(shotCtx, 0, SEEN_H); CGContextScaleCTM(shotCtx, 1, -1);
-	bool was_flash = g_flash_active; g_flash_active = false;
-	render_page_into(shotCtx, screen, t, minutes, aod, false);
-	CGImageRef cleanRef = CGBitmapContextCreateImage(shotCtx);
-	g_flash_active = was_flash;
-	CGContextRelease(shotCtx); CGColorSpaceRelease(rgb); free(shotBuf);
-	if (!cleanRef) { say("screenshot: CGBitmapContextCreateImage failed"); return; }
-
-	/* Shutter flash feedback immediately on panel */
-	g_flash_active = true;
-	render_page_into(seen_ctx, screen, t, minutes, aod, false);
-	rotate_into(seen_px, panel_px); flush_panel(panel_px);
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 110 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-		g_flash_active = false;
-		refresh();
-	});
-
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		@autoreleasepool {
 			UIImage *img = g_opt.shot_case ? composite_phone_back(composite_dual_camera_shot(cleanRef), g_opt.shot_whole) : [UIImage imageWithCGImage:cleanRef];
@@ -2632,6 +2612,33 @@ save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
 			}
 		}
 	});
+}
+
+static void
+save_rear_screenshot(NSString *screen, Telemetry t, int minutes, bool aod)
+{
+	uint32_t *shotBuf = calloc((size_t)SEEN_W * SEEN_H, 4);
+	if (!shotBuf) { return; }
+	CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+	CGContextRef shotCtx = CGBitmapContextCreate(shotBuf, SEEN_W, SEEN_H, 8, SEEN_W * 4, rgb, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+	CGContextTranslateCTM(shotCtx, 0, SEEN_H); CGContextScaleCTM(shotCtx, 1, -1);
+	bool was_flash = g_flash_active; g_flash_active = false;
+	render_page_into(shotCtx, screen, t, minutes, aod, false);
+	CGImageRef cleanRef = CGBitmapContextCreateImage(shotCtx);
+	g_flash_active = was_flash;
+	CGContextRelease(shotCtx); CGColorSpaceRelease(rgb); free(shotBuf);
+	if (!cleanRef) { say("screenshot: CGBitmapContextCreateImage failed"); return; }
+
+	/* Shutter flash feedback immediately on panel */
+	g_flash_active = true;
+	render_page_into(seen_ctx, screen, t, minutes, aod, false);
+	rotate_into(seen_px, panel_px); flush_panel(panel_px);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 110 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+		g_flash_active = false;
+		refresh();
+	});
+
+	save_rear_image(cleanRef);
 }
 
 static void
