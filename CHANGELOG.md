@@ -196,6 +196,11 @@ tags yet, so the current work is one section.
   which nothing answers here, and its signer is made ready as soon as the Wi-Fi is up
 - An app that uses the GPU no longer ends at an HDR picture (Files did, when it was given the GPU): iOS turns such pictures into
   normal ones on the CPU
+- Files: Recently Deleted opens straight on its list, without Apple's "Content Unavailable" message showing for a moment first
+- Files shows document icons on their page, with the zipper, the "?" and the file type, in Recently Deleted too
+- Every installed app can use OpenGL, not just a few games. OpenGL also takes the camera's picture formats now (not tested in a
+  camera app yet)
+- New GitHub icon in Settings
 
 ## 2026-12-24
 
