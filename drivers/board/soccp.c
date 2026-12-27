@@ -797,7 +797,8 @@ static bool cp4_blocked;
 static unsigned btc_hot_cnt;
 static uint32_t fastchg_pps_mv;
 static uint32_t fastchg_pps_ma = 3000;
-static uint32_t fastchg_wls;
+static uint32_t fastchg_wls = 1; /* default 1: JEITA/VBUS-guarded soft-stepped wireless ICL (<=1000 mA EPP default) */
+static uint32_t fastchg_wls_ma = 1000;
 static bool fastchg_args_parsed;
 
 /* Read-only live charging telemetry for rear-screen power gauge (reard) */
@@ -916,6 +917,10 @@ soccp_fastchg_parse_args(void)
 	PE_parse_boot_argn("fastchg_pps_mv", &fastchg_pps_mv, sizeof(fastchg_pps_mv));
 	PE_parse_boot_argn("fastchg_pps_ma", &fastchg_pps_ma, sizeof(fastchg_pps_ma));
 	PE_parse_boot_argn("fastchg_wls", &fastchg_wls, sizeof(fastchg_wls));
+	PE_parse_boot_argn("fastchg_wls_ma", &fastchg_wls_ma, sizeof(fastchg_wls_ma));
+	if (fastchg_wls_ma > 1500) {
+		fastchg_wls_ma = 1500;
+	}
 	if (fastchg_cp_ma > 5000) {
 		fastchg_cp_ma = 5000;
 	}
@@ -1001,6 +1006,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	static unsigned wls_clr_cnt;
 	static unsigned wls_last_log_cnt;
 	static unsigned wls_miss_cnt;
+	static uint32_t wls_icl_cur;
 	static uint32_t peak_mw;
 	static unsigned last_hist_dump_sec;
 	static bool cp_active;
@@ -1051,7 +1057,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	if (plugged) {
 		int bmv = 0, bma = 0, btc = 0;
 		bool bq_ok = hakios_bq_live(&bmv, &bma, &btc);
-		int mode = cp_active ? (cp_is_4to1 ? 4 : 2) : (qc12_active || qc_requested ? 9 : 0);
+		int mode = wls_seen ? 10 : (cp_active ? (cp_is_4to1 ? 4 : 2) : (qc12_active || qc_requested ? 9 : 0));
 		int pw_mw = (bq_ok && bmv > 0 && bma > 0)
 		    ? (int)(((int64_t)bmv * (int64_t)bma) / 1000)
 		    : (int)(((int64_t)vbus_mv * (int64_t)ibus_ma) / 1000);
@@ -1066,6 +1072,37 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			chg_live_peak_mw = (int)peak_mw;
 		} else if (pw_mw > chg_live_peak_mw) {
 			chg_live_peak_mw = pw_mw;
+		}
+		/* Wireless charging soft-stepped ICL: JEITA + VBUS guard */
+		if (fastchg_wls && wls_seen) {
+			uint32_t cur_icl = 0;
+			(void)mca_read_u32(MCA_PROP_WLS_ICL, &cur_icl);
+			/* Initialize on first detection */
+			if (wls_icl_cur == 0) {
+				wls_icl_cur = (cur_icl > 0 && cur_icl <= 500) ? 500 : cur_icl;
+			}
+			/* Safety guards: rollback if VBUS drops, battery too high, or temp too high */
+			bool should_rollback = (vbus_mv < 8500) || (bq_ok && (bmv >= 4380 || btc >= 42));
+			if (should_rollback) {
+				if (wls_icl_cur > 500) {
+					wls_icl_cur = 500;
+					(void)mca_write_u8(MCA_PROP_WLS_SUSPEND, 0);
+					(void)mca_write_u32(MCA_PROP_WLS_ICL, 500);
+					say("soccp: wls rollback to 500mA (vbus=%u bmv=%d btc=%d)\n", vbus_mv, bmv, btc);
+				}
+			} else if (wls_icl_cur < fastchg_wls_ma) {
+				/* Soft step up: 500 -> 700 -> 900 -> 1000 mA (or custom fastchg_wls_ma) */
+				uint32_t next_step = 0;
+				if (wls_icl_cur < 700) next_step = 700;
+				else if (wls_icl_cur < 900) next_step = 900;
+				else if (wls_icl_cur < fastchg_wls_ma) next_step = fastchg_wls_ma;
+				if (next_step > 0 && next_step <= fastchg_wls_ma) {
+					wls_icl_cur = next_step;
+					(void)mca_write_u8(MCA_PROP_WLS_SUSPEND, 0);
+					(void)mca_write_u32(MCA_PROP_WLS_ICL, wls_icl_cur);
+					say("soccp: wls step up to %umA (target=%u)\n", wls_icl_cur, fastchg_wls_ma);
+				}
+			}
 		}
 	} else if (!wls_seen) {
 		chg_live_vbus_mv = 0;
@@ -1105,6 +1142,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			qc12_tried = false;
 			qc12_active = false;
 			qc12_defer_logged = false;
+			wls_icl_cur = 0; /* reset on unplug; re-initialized from live WLS_ICL on next plug */
 			wls_clr_cnt = 0;
 			wls_last_log_cnt = 0;
 			wls_miss_cnt = 0;
@@ -1158,15 +1196,6 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				chg_hist_add("r=%u wdrop=%d %s", round, w_ok, w_ok ? wsnap : "noack");
 			}
 		}
-		/* Note: never infer wireless charging from wls_curr/wls_icl alone (idle reads 500/500 on USB/battery) */
-		if (fastchg_wls) {
-			(void)mca_read_u32(MCA_PROP_WLS_ICL, &wls_icl);
-			if (wls_icl > 0 && wls_icl < 1500) {
-				(void)mca_write_u8(MCA_PROP_WLS_SUSPEND, 0);
-				(void)mca_write_u32(MCA_PROP_WLS_ICL, 1500);
-				say("soccp: fastchg: fastchg_wls=1 set wls_icl 1500 (was %u)\n", wls_icl);
-			}
-		}
 		return;
 	}
 
@@ -1206,7 +1235,11 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		wls_clr_cnt = 0;
 		wls_last_log_cnt = 0;
 		wls_miss_cnt = 0;
-		hakios_chg_on_plug();
+		wls_icl_cur = 0;
+		/* Wireless plug-in must NOT trigger the sc8585 hard reset (REG_RST -> NOT CONFIRMED) */
+		if (online != 0 || pd_type != 0) {
+			hakios_chg_on_plug();
+		}
 		(void)mca_write_u8(MCA_PROP_INPUT_SUSPEND, 0);
 		(void)mca_write_u8(MCA_PROP_CHG_ENABLE, 1);
 		icl_writes = 0;
@@ -1580,7 +1613,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			want_fcc_ma = 3000;
 		}
 
-		bool need_icl = ok_icl && want_icl_ma > 0 &&
+		bool need_icl = !(wls_seen && online == 0) && ok_icl && want_icl_ma > 0 &&
 		    (edge || round == 0 || (icl_ma < 2500 && icl_writes < 3));
 		bool need_fcc = want_fcc_ma > 0 &&
 		    (edge || round == 0 || want_fcc_ma != last_fcc_ma);
@@ -1684,7 +1717,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				}
 			}
 		}
-	} else if (fastchg_qc && !qc_blocked && !edge && pd_type != 11 && vbus_mv >= 4000 && vbus_mv < 7500) {
+	} else if (fastchg_qc && !qc_blocked && !edge && !wls_seen && online != 0 && pd_type != 11 && vbus_mv >= 4000 && vbus_mv < 7500) {
 		/* Xiaomi USB-A 45W (MDY-10-EX) / QC / HVDCP 9V attempt via MCA_PROP_QC_VOLT (0x2013) */
 		int b_mv = 0, b_ma = 0, b_tc = 0;
 		bool gate_on = hakios_chg_ovpgate_on();
