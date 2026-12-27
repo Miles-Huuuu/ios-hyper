@@ -87,6 +87,9 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib
 # second one names two functions that only Settings has, so they are looked up when it loads
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirilook.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook.dylib" "$RN/../components/siri/siri_look.m"
 $DYN -fobjc-arc -dynamiclib -Wl,-undefined,dynamic_lookup -install_name /hakios/lib/libhakios-sirilook-settings.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook-settings.dylib" "$RN/../components/siri/siri_look_settings.m"
+# the card of AirPods opened beside the phone, and Settings > General > iPhone Storage
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-airpods.dylib -framework Foundation -lobjc -o "$O/libhakios-airpods.dylib" "$RN/../components/bluetooth/airpods_card.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-storagepage.dylib -framework Foundation -lobjc -o "$O/libhakios-storagepage.dylib" "$RN/../components/storage/storage_page.m"
 # the device passcode, built in (components/passcode/passcode.m, 11-24 -- was the tweak Enable Passcode 1.5): iOS 27's
 # LocalAuthentication passcode path answered from /var/mobile/Library/Preferences/com.hakios.passcode.plist
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-passcode.dylib -framework Foundation -lobjc -o "$O/libhakios-passcode.dylib" "$RN/../components/passcode/passcode.m"

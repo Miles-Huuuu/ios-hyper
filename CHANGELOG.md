@@ -201,6 +201,9 @@ tags yet, so the current work is one section.
 - Every installed app can use OpenGL, not just a few games. OpenGL also takes the camera's picture formats now (not tested in a
   camera app yet)
 - New GitHub icon in Settings
+- The card for AirPods opened beside the phone (without the pictures, unless Apple's files for them are on the phone)
+- Settings > General > iPhone Storage lists the installed apps and their sizes
+- Every program can use the GPU, not just a list of them, but three that work better without it
 
 ## 2026-12-24
 
