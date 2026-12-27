@@ -1126,6 +1126,44 @@ eb_gesture_enabled(void)
     return sysctlbyname("hw.nx789j_edgeback_enable", &on, &size, NULL, 0) == 0 && on != 0;
 }
 
+/*
+ * (2026-12-27) iOS's own way back stays out while this is on. Its edge swipe never sees a finger (the kernel takes both edges)
+ * and must keep working: it is what the kernel's swipe goes to. The swipe from anywhere in the page is the same class of
+ * recogniser with touches from further in, and those are refused.
+ */
+#define RW_EB_EDGE_PT 22.0
+
+static BOOL (*orig_backShouldReceive)(id, SEL, UITouch *, UIEvent *) = NULL;
+
+static BOOL
+hook_backShouldReceive(UIGestureRecognizer *self, SEL _cmd, UITouch *touch, UIEvent *event)
+{
+    UIWindow *w = touch.window;
+
+    if (w != nil && [touch locationInView:w].x > RW_EB_EDGE_PT && eb_gesture_enabled() &&
+        w.effectiveUserInterfaceLayoutDirection == UIUserInterfaceLayoutDirectionLeftToRight) {
+        return NO;
+    }
+    return orig_backShouldReceive(self, _cmd, touch, event);
+}
+
+static void
+eb_keep_own_back_out(void)
+{
+    Class cls = objc_getClass("_UIParallaxTransitionPanGestureRecognizer");
+    SEL sel = sel_registerName("_shouldReceiveTouch:withEvent:");
+    Method m = cls != Nil ? class_getInstanceMethod(cls, sel) : NULL;
+
+    if (m == NULL) {
+        return;
+    }
+    orig_backShouldReceive = (BOOL (*)(id, SEL, UITouch *, UIEvent *))method_getImplementation(m);
+    /* (the class's own method, or one of its parent's: then only this class gets the new one) */
+    if (!class_addMethod(cls, sel, (IMP)hook_backShouldReceive, method_getTypeEncoding(m))) {
+        method_setImplementation(m, (IMP)hook_backShouldReceive);
+    }
+}
+
 __attribute__((constructor))
 static void
 rw_edgeback_app_entry(void)
@@ -1156,6 +1194,7 @@ rw_edgeback_app_entry(void)
         if (!eb_gesture_enabled()) {
             return;
         }
+        eb_keep_own_back_out();
         eb_install_wkwebview_init_guard();
         if (__atomic_load_n(&g_wkInitGuardInstalled, __ATOMIC_ACQUIRE) == 0) {
             __atomic_store_n(&g_wkInAddImageReg, 1, __ATOMIC_RELEASE);

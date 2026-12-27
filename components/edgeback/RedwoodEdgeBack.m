@@ -474,7 +474,7 @@ eb_reader_thread_main(void *arg)
     if (self) {
         _devFd = -1;
         _prefEnabled = NO;      /* opt-in */
-        _prefEdgeMode = 1;
+        _prefEdgeMode = 0;
         _prefVisualStyle = 0;
         _prefSensitivity = 1;
         _prefDragDistance = 1;
@@ -523,7 +523,7 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
 - (void)loadPreferences
 {
     BOOL enabled = NO;
-    NSInteger edgeMode = 1;
+    NSInteger edgeMode = 0;
     NSInteger visualStyle = 0;
     NSInteger sensitivity = 1;
     NSInteger dragDist = 1;
@@ -549,7 +549,7 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     if ((val = eb_pref_value(@"backToHomeAtRoot", dict)) != nil) backToHome = [val boolValue];
     if ((val = eb_pref_value(@"bottomExclusion", dict)) != nil) botExcl = [val integerValue];
 
-    if (edgeMode < 0 || edgeMode > 2) edgeMode = 1;
+    if (edgeMode < 0 || edgeMode > 2) edgeMode = 0;
     if (visualStyle < 0 || visualStyle > 2) visualStyle = 0;
     if (sensitivity < 0 || sensitivity > 2) sensitivity = 1;
     if (dragDist < 0 || dragDist > 2) dragDist = 1;

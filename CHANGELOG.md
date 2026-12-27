@@ -175,7 +175,7 @@ tags yet, so the current work is one section.
   (as before unless changed; `kern.hakios.rear_face_gate`, `rear_face_timeout`), looking up lyrics online, and Edge Back
 - Settings > Xiaomi > Rear Display, after HyperOS's own pages: which pages it has, notifications while the phone is locked (off unless
   turned on), Always-On Display, Smart Display, screenshots with the phone's back around them, brightness by hand, Sunlight Mode
-- Edge Back looks as HyperOS's own
+- Edge Back looks as HyperOS's own, works from both edges, and takes the place of iOS's own back swipes while it is on
 - Edge Back, off unless turned on: a swipe in from the screen's right edge goes back. From chashaochang's NX789J port, brought here
   by jiuyan660
 - Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
