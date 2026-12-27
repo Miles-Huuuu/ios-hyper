@@ -88,6 +88,7 @@ struct ramfs_node {
 	gid_t               rn_gid;
 	uint32_t            rn_bsdflags;
 	uint32_t            rn_dpclass;         /* data protection class: a label only, nothing is encrypted */
+	uint32_t            rn_gencount;        /* ATTR_CMN_GEN_COUNT (va_write_gencount): bumped on content modify */
 	uint32_t            rn_nlink;
 	uint32_t            rn_state;
 	vnode_t             rn_vp;
@@ -220,6 +221,7 @@ ramfs_node_alloc(struct ramfs_mount *rm, enum vtype type, struct vnode_attr *vap
 	 * wallpaper store is never made. The class is kept and told, nothing is encrypted.
 	 */
 	node->rn_dpclass = PROTECTION_CLASS_D;
+	node->rn_gencount = 1;
 	node->rn_atime = node->rn_mtime = node->rn_ctime = node->rn_btime = now;
 	TAILQ_INIT(&node->rn_entries);
 	TAILQ_INIT(&node->rn_xattrs);
@@ -576,6 +578,9 @@ ramfs_touch(struct ramfs_node *node, bool modified)
 	ramfs_mark(node);                       /* (a flash mount commits it) */
 	if (modified) {
 		node->rn_mtime = now;
+		if (++node->rn_gencount == 0) {
+			node->rn_gencount = 1;
+		}
 	}
 }
 
@@ -1436,6 +1441,9 @@ ramfs_getattr(struct vnop_getattr_args *ap)
 	VATTR_RETURN(vap, va_fsid, vfs_statfs(vnode_mount(vp))->f_fsid.val[0]);
 	VATTR_RETURN(vap, va_filerev, 0);
 	VATTR_RETURN(vap, va_gen, 0);
+	VATTR_RETURN(vap, va_write_gencount, node->rn_gencount);
+	VATTR_RETURN(vap, va_document_id, 0);
+	VATTR_RETURN(vap, va_extflags, 0);
 	VATTR_RETURN(vap, va_dataprotect_class, node->rn_dpclass);
 	if (node->rn_type == VDIR && node->rn_parent != NULL) {
 		VATTR_RETURN(vap, va_parentid, node->rn_parent->rn_ino);
