@@ -11,7 +11,7 @@
  * None of eagl.c's hand-written entries are here: they bend OpenGL ES to CoreAnimation's habits, not a game's.
  *
  * What an application asks of EAGLContext besides the table, done here:
- *   -initWithAPI: (and the sharegroup / properties forms)   a Mesa OpenGL ES 2 or 3 context
+ *   -initWithAPI: (and the sharegroup / properties forms)   a Mesa OpenGL ES 1, 2 or 3 context
  *   -API, -getMacroContextPrivate, -setParameter:to:, -sharegroup, -dealloc
  *   -renderbufferStorage:fromDrawable:   the renderbuffer bound gets storage the size of the CAEAGLLayer (times its
  *                                        contentsScale, times boot-arg gl_scale=N tenths: default 10 = the layer's
@@ -116,6 +116,7 @@ struct eagl {
 	id group;                       /* (12-08) its EAGLSharegroup: -sharegroup, and what -initWithAPI:sharegroup: names */
 	unsigned long api;
 	uint64_t frames;
+	uint64_t serial;                /* no two contexts of a run have the same (see thread_serial) */
 	GLint viewport[4], scissor[4];  /* as the application last set them (its full-size numbers) */
 	bool have_viewport, have_scissor;
 	GLuint freed_fb[32];            /* (1.24) framebuffer names the application deleted, kept (emptied) to be given again */
@@ -127,13 +128,27 @@ struct eagl {
 };
 
 static __thread struct eagl *thread_current;    /* the context Mesa has as this thread's */
+/*
+ * (2026-12-27) ... and which one it was (0: none): a context freed on another thread leaves its address here, and the next context may be
+ * given the same address. Taken for the old one it was never made this thread's, and Mesa died with none (SceneKit's
+ * snapshot in System Check, SIGSEGV in libOSMesa).
+ */
+static __thread uint64_t thread_serial;
+static uint64_t last_serial;
+
+static __attribute__((noinline)) void
+enter_slow(struct eagl *e)
+{
+	hakios_gl_make_current(e->gl);
+	thread_current = e;
+	thread_serial = e->serial;
+}
 
 static void
 enter(struct eagl *e)
 {
-	if (e != NULL && thread_current != e) {
-		hakios_gl_make_current(e->gl);
-		thread_current = e;
+	if (e != NULL && thread_serial != e->serial) {
+		enter_slow(e);
 	}
 }
 
@@ -1054,8 +1069,8 @@ make_context(id self, unsigned long api, id sharegroup)
 	struct eagl *e;
 	unsigned place;
 
-	if (api < 2 || api > 3) {
-		say("an OpenGL ES %lu context asked for: only 2 and 3 are here\n", api);
+	if (api < 1 || api > 3) {
+		say("an OpenGL ES %lu context asked for: only 1, 2 and 3 are here\n", api);
 		return nil;
 	}
 	if ((e = calloc(1, sizeof(*e))) == NULL) {
@@ -1138,6 +1153,7 @@ make_context(id self, unsigned long api, id sharegroup)
 	}
 	e->object = self;
 	e->api = api;
+	e->serial = __atomic_add_fetch(&last_serial, 1, __ATOMIC_RELAXED);
 	e->table[0] = e;
 	eagl_fill_table(e->table);
 	/* the object's _private -> our head, so that iOS's OpenGLES finds this table (see struct eagl) */
@@ -1154,6 +1170,7 @@ make_context(id self, unsigned long api, id sharegroup)
 		}
 	}
 	thread_current = NULL;
+	thread_serial = 0;
 	enter(e);
 	say("an OpenGL ES %lu context: %s; %s\n", api, (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
 	return self;
@@ -2732,6 +2749,7 @@ my_dealloc(id self, SEL selector)
 		if (thread_current == e) {
 			hakios_gl_make_current(NULL);
 			thread_current = NULL;
+			thread_serial = 0;
 		}
 		hakios_gl_destroy(e->gl);
 		free(e);
