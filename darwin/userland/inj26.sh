@@ -243,6 +243,13 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-powerlog.dylib \
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
 	-o "$O/libhakios-sirittsd.dylib" "$RN/../components/siri/inject_sirittsd.m"
+# Edge Back, the swipe from the screen's right edge (components/edgeback; Settings > Xiaomi, off unless turned on)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib -I"$RN/../include" -I"$RN/../components/edgeback" \
+	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
+	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dylib -I"$RN/../components/edgeback" \
+	-framework Foundation -framework UIKit -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here
