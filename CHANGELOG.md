@@ -171,8 +171,10 @@ tags yet, so the current work is one section.
   brightness by the room's light, and a screenshot with a three-finger swipe down. Texts are English, or Chinese on a phone set to Chinese.
   Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
   /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
-- Rear screen: a Rear Display row in Settings picks how long it stays on, whether it stays on only while the phone lies face down
-  (off unless chosen; `kern.hakios.rear_face_gate`, `rear_face_timeout`), and whether lyrics are looked up online
+- Settings: a Xiaomi page in place of the HyperOS row: switch to HyperOS, how long the rear screen stays on and in which position
+  (as before unless changed; `kern.hakios.rear_face_gate`, `rear_face_timeout`), looking up lyrics online, and Edge Back
+- Edge Back, off unless turned on: a swipe in from the screen's right edge goes back. From chashaochang's NX789J port, brought here
+  by jiuyan660
 - Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
   nx789j-hakios-ios26).
 - Metal: PUBG Mobile, Call of Duty: Mobile and Genshin Impact draw again: depth and stencil in two textures, a pass that reads its own
