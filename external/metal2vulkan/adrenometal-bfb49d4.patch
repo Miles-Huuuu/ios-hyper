@@ -1325,7 +1325,7 @@ index b0e429394..c40a7b4ab 100644
   if(error)*error=nil;return YES;
  }
  - (BOOL)serializeToURL:(NSURL *)url error:(NSError **)error {
-@@ -6103,6 +6928,51 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
+@@ -6103,6 +6928,64 @@ static bool pipelineArchives(NSArray *list,std::vector<NmbBinaryArchive *> &arch
  @interface NBDeviceMethods : NSObject
  @end
  static void fillBaseLimits(id device);
@@ -1374,23 +1374,43 @@ index b0e429394..c40a7b4ab 100644
 + if(!workers->take(job))job();
 +}
 +
++@interface HakiosNoCopyDealloc : NSObject {
++@public
++ void (^block)(void *, NSUInteger);
++ void *pointer;
++ NSUInteger length;
++}
++@end
++@implementation HakiosNoCopyDealloc
++- (void)dealloc {
++ if(block)block(pointer,length);
++}
++@end
++
  @implementation NBDeviceMethods
  - (NSString *)name {return gName;}
  // MPSCore reads the GPU core count of every Apple GPU family (no count: no MPS device, and its image cache is nil); the Adreno's
-@@ -6297,7 +7167,17 @@ static void fillBaseLimits(id device);
+@@ -6297,7 +7180,24 @@ static void fillBaseLimits(id device);
   NmbBuffer *handle=nmb_buffer_new_no_copy_releasing(gDevice,pointer,length,options,context?releaseBlock:nullptr,context);
   if(!handle) {
    if(context)(void)(__bridge_transfer id)context;
 -  NBLOG(@"native-metal: no-copy buffer refused: %@",lastError());return nil;
 +  NSString *why=lastError();
-+  // (hakios) a few pages the caller never takes back (no deallocator) are a constant table: RenderBox's 16 KB of
-+  // RB::Shader::Tables, which it uses without a look at nil (Settings > Notifications > Tracking Notifications drew its
-+  // icon so and crashed). The driver takes no host memory outside the poster programs, so the GPU gets a copy. Anything
-+  // larger, or with a deallocator, may be written later and is still refused.
-+  if(!deallocator && pointer && length && length<=65536 && (handle=nmb_buffer_new(gDevice,length,options,pointer))) {
++  // (hakios) The driver does not import arbitrary host pages outside HM_HOST_IMPORT (tu_host=1 froze 16.5).
++  // Both RenderBox's 16 KB constant table (no deallocator) and QuartzCore's CA::OGL::MetalContext::copy_image_to_texture
++  // (with deallocator, e.g. 80 KB - 6.4 MB glyph/image uploads) use newBufferWithBytesNoCopy:. Allocate a regular
++  // shared GPU buffer with a copy of pointer (up to 64 MiB), and invoke deallocator(pointer, length) on buffer dealloc.
++  if(pointer && length && length<=(64u<<20) && (handle=nmb_buffer_new(gDevice,length,options,pointer))) {
 +   static std::atomic<unsigned> copied;
-+   if(copied.fetch_add(1)<4)fprintf(stderr,"metal2vulkan: %s no-copy buffer of %lu bytes refused: a copy instead\n",getprogname(),(unsigned long)length);
-+   NBBuffer *copy=[NBBuffer new];copy.handle=handle;copy.options=options;return (id<MTLBuffer>)copy;
++   if(copied.fetch_add(1)<8)fprintf(stderr,"metal2vulkan: %s no-copy buffer of %lu bytes (%s deallocator) refused: a copy instead\n",getprogname(),(unsigned long)length,deallocator?"with":"no");
++   NBBuffer *copy=[NBBuffer new];copy.handle=handle;copy.options=options;
++   if(deallocator) {
++    static char kDeallocKey;
++    HakiosNoCopyDealloc *holder=[HakiosNoCopyDealloc new];
++    holder->block=[deallocator copy];holder->pointer=pointer;holder->length=length;
++    objc_setAssociatedObject(copy,&kDeallocKey,holder,OBJC_ASSOCIATION_RETAIN_NONATOMIC);
++   }
++   return (id<MTLBuffer>)copy;
 +  }
 +  NBLOG(@"native-metal: no-copy buffer refused: %@",why);return nil;
   }
