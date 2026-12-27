@@ -2289,7 +2289,7 @@ hm_m2v_missing(const char *class, const char *selector)
 /* (2026-12-25, #27) ScreenshotServicesService: a screenshot's preview and its Markup page. Without a device it aborted as soon as
  * the screenshot was taken (PencilKit's PKMetalResourceHandler: no function "paint_kernel", setComputeFunction: with nil). The
  * other one is Markup in Photos and Files. */
-/* (2026-12-26) IntelligentLight: draws the light around the screen while Siri listens (siri_look=1). */
+/* (2026-12-26) IntelligentLight: draws the light around the screen while Siri listens (components/siri/siri_look.m). */
 #define HM_SHOWN        "cameracaptured,com.apple.photos.ImageConversionService,PosterBoard,faceunlockd,Preferences,AppStore,Maps,com.apple.MapKit.SnapshotService,com.apple.WebKit.GPU,MediaRemoteUI,Weather,"\
         "ScreenshotServicesService,MarkupPrivateExtension,SpringBoard,Siri,SystemVoiceAssistant,IntelligentLight,Camera," HM_POSTERS
 

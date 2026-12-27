@@ -187,6 +187,12 @@ tags yet, so the current work is one section.
 - Wi-Fi: 160 MHz channels, 5 GHz channels 36 to 64, 5 GHz first when both bands share one name, less polling when idle (by jiuyan660, #36)
 - AirPods and Bluetooth headsets control playback: play, pause, next and previous song (by lakemonth, #35)
 
+## 2026-12-27
+
+- iOS starts with all 8 cores by default. If it ever hangs, hold the side button for 15 seconds; build with `CORES=7` to leave one
+  core to the loader, which resets a hang by itself and keeps the live log over USB
+- Siri has iOS 27's Apple Intelligence look by default (`siri_look=0` turns it off)
+
 ## 2026-12-24
 
 - Apps installed from the Home Screen no longer get damaged files ("Could not sign", or an app that does not open): install such apps again
