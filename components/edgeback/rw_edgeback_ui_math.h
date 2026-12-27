@@ -169,8 +169,8 @@ struct rw_eb_notch_geom {
 
 /*
  * Computes HyperOS / RedMagicOS symmetrical cubic-Bezier curved edge notch and chevron.
- * When is_right is true, bulge grows leftward (-X) from bounds_w and chevron points left (<).
- * When is_right is false, bulge grows rightward (+X) from 0 and chevron points right (>).
+ * When is_right is true, the bulge grows leftward (-X) from bounds_w; when false, rightward (+X) from 0. The chevron points
+ * left (<), the way back, from both sides.
  */
 static inline void
 rw_eb_notch_bezier(double bounds_w, double bounds_h, bool is_right, double y_center,
@@ -213,7 +213,7 @@ rw_eb_notch_bezier(double bounds_w, double bounds_h, bool is_right, double y_cen
 
 	/* Vector chevron inside notch; expands subtly when armed */
 	chev_x = x_edge + dir * d * 0.52;
-	chev_dir = is_right ? -1.0 : 1.0;
+	chev_dir = -1.0;                /* (left from either side: both edges go back) */
 	arm_w = 5.2 * (0.72 + 0.28 * rw_eb_clamp_d(p, 0.0, 1.0)) * (1.0 + 0.16 * pop);
 	arm_h = 6.2 * (0.75 + 0.25 * rw_eb_clamp_d(p, 0.0, 1.0)) * (1.0 + 0.16 * pop);
 
@@ -265,9 +265,9 @@ rw_eb_hyper_notch(double bounds_w, double bounds_h, bool is_right, double y_cent
 	out->c1a = up[4], out->c1b = up[5], out->p2 = up[6];
 	out->c2a = down[5], out->c2b = down[4], out->p3 = down[3];
 	out->c3a = down[2], out->c3b = down[1], out->p4 = down[0];
-	out->arrow_top = (struct rw_eb_pt){ mid - dir * 1.85, yc - 5.4 };
-	out->arrow_tip = (struct rw_eb_pt){ mid + dir * 1.85, yc };
-	out->arrow_bot = (struct rw_eb_pt){ mid - dir * 1.85, yc + 5.4 };
+	out->arrow_top = (struct rw_eb_pt){ mid + 1.85, yc - 5.4 };
+	out->arrow_tip = (struct rw_eb_pt){ mid - 1.85, yc };
+	out->arrow_bot = (struct rw_eb_pt){ mid + 1.85, yc + 5.4 };
 	out->arrow_alpha = rw_eb_clamp_d((d - (RW_EB_HYPER_ARM_PT - 1.0)) / 1.0, 0.0, 1.0);
 }
 
@@ -297,7 +297,6 @@ rw_eb_pill_calc(double bounds_w, double bounds_h, bool is_right, double y_center
 	double x = is_right ? (bounds_w - inset - w) : inset;
 	double yc = rw_eb_clamp_d(y_center, 64.0, bounds_h - 64.0);
 	double cx = x + w * 0.5;
-	double dir = is_right ? -1.0 : 1.0;
 	double arm_w = 5.4 * (1.0 + 0.14 * pop);
 	double arm_h = 6.2 * (1.0 + 0.14 * pop);
 
@@ -312,9 +311,9 @@ rw_eb_pill_calc(double bounds_w, double bounds_h, bool is_right, double y_center
 	out->w = w;
 	out->h = h;
 	out->corner_radius = h * 0.5;
-	out->arrow_top = (struct rw_eb_pt){ cx - dir * (arm_w * 0.5), yc - arm_h };
-	out->arrow_tip = (struct rw_eb_pt){ cx + dir * (arm_w * 0.5), yc };
-	out->arrow_bot = (struct rw_eb_pt){ cx - dir * (arm_w * 0.5), yc + arm_h };
+	out->arrow_top = (struct rw_eb_pt){ cx + (arm_w * 0.5), yc - arm_h };
+	out->arrow_tip = (struct rw_eb_pt){ cx - (arm_w * 0.5), yc };
+	out->arrow_bot = (struct rw_eb_pt){ cx + (arm_w * 0.5), yc + arm_h };
 	out->alpha = rw_eb_clamp_d(vis * 1.15, 0.0, 1.0);
 }
 
