@@ -448,6 +448,7 @@ owner_of(UIView *v)
 static __weak UINavigationController *modal_nav;                 // only if no navigation controller was found
 
 #define REAR_TIMEOUT_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.timeout"
+#define REAR_NO_NET_LYRICS_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.no-net-lyrics"
 #define REAR_TIMEOUT_DEFAULT 10
 
 static int
@@ -488,6 +489,26 @@ rear_save_timeout(int secs)
 	say(@"rear settings: timeout saved = %ds", v);
 }
 
+static BOOL
+rear_read_net_lyrics_enabled(void)
+{
+	return ![[NSFileManager defaultManager] fileExistsAtPath:REAR_NO_NET_LYRICS_FILE];
+}
+
+static void
+rear_save_net_lyrics_enabled(BOOL enabled)
+{
+	NSFileManager *fm = [NSFileManager defaultManager];
+	if (enabled) {
+		[fm removeItemAtPath:REAR_NO_NET_LYRICS_FILE error:nil];
+	} else {
+		NSString *dir = [REAR_NO_NET_LYRICS_FILE stringByDeletingLastPathComponent];
+		[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+		[@"1\n" writeToFile:REAR_NO_NET_LYRICS_FILE atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	}
+	say(@"rear settings: net lyrics = %@", enabled ? @"on" : @"off");
+}
+
 @interface HKRearDisplaySettingsViewController : UITableViewController
 @end
 
@@ -495,6 +516,10 @@ rear_save_timeout(int secs)
 	NSArray<NSNumber *> *_presets;
 	int _timeoutSecs;
 	int _gateMode;
+	BOOL _netLyrics;
+	BOOL _expandTimeout;
+	BOOL _expandGate;
+	BOOL _expandLyrics;
 	BOOL _zh;
 }
 
@@ -506,6 +531,10 @@ rear_save_timeout(int secs)
 		_zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
 		_timeoutSecs = rear_read_timeout();
 		_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 1);
+		_netLyrics = rear_read_net_lyrics_enabled();
+		_expandTimeout = NO;
+		_expandGate = NO;
+		_expandLyrics = NO;
 	}
 	return self;
 }
@@ -515,56 +544,153 @@ rear_save_timeout(int secs)
 	[super viewWillAppear:animated];
 	_timeoutSecs = rear_read_timeout();
 	_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 1);
+	_netLyrics = rear_read_net_lyrics_enabled();
 	[self.tableView reloadData];
+}
+
+- (NSString *)timeoutSummary
+{
+	if (_timeoutSecs == 0) {
+		return _zh ? @"常亮" : @"Never";
+	}
+	return [NSString stringWithFormat:_zh ? @"%d 秒" : @"%ds", _timeoutSecs];
+}
+
+- (NSString *)gateSummary
+{
+	if (_gateMode == 1) {
+		return _zh ? @"严格模式" : @"Strict";
+	}
+	if (_gateMode == 2) {
+		return _zh ? @"仅正面息屏" : @"Block Face Up";
+	}
+	return _zh ? @"已关闭" : @"Disabled";
+}
+
+- (UIView *)chevronViewExpanded:(BOOL)expanded
+{
+	UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
+	UIImage *img = [UIImage systemImageNamed:(expanded ? @"chevron.down" : @"chevron.right") withConfiguration:cfg];
+	if (img == nil) {
+		return nil;
+	}
+	UIImageView *iv = [[UIImageView alloc] initWithImage:img];
+	iv.tintColor = UIColor.tertiaryLabelColor;
+	[iv sizeToFit];
+	return iv;
+}
+
+- (void)onNetLyricsSwitch:(UISwitch *)sender
+{
+	_netLyrics = sender.isOn;
+	rear_save_net_lyrics_enabled(_netLyrics);
+	UITableViewCell *hdr = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:2]];
+	if (hdr != nil) {
+		hdr.detailTextLabel.text = _netLyrics ? (_zh ? @"开启" : @"On") : (_zh ? @"关闭" : @"Off");
+	}
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
 {
 	(void)tableView;
-	return 2;
+	return 3;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
 	(void)tableView;
 	if (section == 0) {
-		return (NSInteger)_presets.count + 1;   /* presets + custom input row */
+		return _expandTimeout ? (1 + (NSInteger)_presets.count + 1) : 1; /* header + presets + custom input */
 	}
-	return 3;                                       /* gate mode: 1 strict, 2 block face-up, 0 off */
+	if (section == 1) {
+		return _expandGate ? (1 + 3) : 1;                               /* header + 3 gate modes (1, 2, 0) */
+	}
+	return _expandLyrics ? 2 : 1;                                           /* header + online lyrics switch */
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
 	(void)tableView;
-	if (section == 0) {
-		return _zh ? @"自动息屏时间" : @"Auto-Off Timeout";
-	}
-	return _zh ? @"朝向门控模式" : @"Orientation Gate";
+	(void)section;
+	return nil;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	(void)tableView;
 	if (section == 0) {
+		if (!_expandTimeout) { return nil; }
 		return _zh ? @"正面朝上时，主动亮屏/双击/音乐/充电/定时触发背屏点亮，按此时间自动息屏；反面朝上则正常亮起并进入 AOD 模式。设为常亮（0）不自动息屏。"
 		           : @"When face-up, active wakes (front on, double-tap, music, charger, timer) turn off after this timeout; when face-down, the rear display lights normally and enters AOD. Set 0 for always-on.";
 	}
-	return _zh ? @"默认严格模式：仅反面朝上常亮，正面朝上等其他朝向受自动息屏时间限制。"
-	           : @"Default strict mode: stays on when face-down; face-up and other orientations follow the auto-off timeout.";
+	if (section == 1) {
+		if (!_expandGate) { return nil; }
+		return _zh ? @"默认严格模式：仅反面朝上常亮，正面朝上等其他朝向受自动息屏时间限制。"
+		           : @"Default strict mode: stays on when face-down; face-up and other orientations follow the auto-off timeout.";
+	}
+	if (!_expandLyrics) { return nil; }
+	return _zh ? @"默认开启：播放音乐时自动联网提取并显示歌词；关闭后仅使用本地歌词文件。"
+	           : @"On by default: looks up synced lyrics online while playing music. Turn off to use local lyric files only.";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"HKRearCell"];
+	if (indexPath.row == 0) {
+		UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"HKRearHeaderCell"];
+		if (cell == nil) {
+			cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"HKRearHeaderCell"];
+		}
+		BOOL expanded = NO;
+		if (indexPath.section == 0) {
+			cell.textLabel.text = _zh ? @"自动息屏时间" : @"Auto-Off Timeout";
+			cell.detailTextLabel.text = [self timeoutSummary];
+			expanded = _expandTimeout;
+		} else if (indexPath.section == 1) {
+			cell.textLabel.text = _zh ? @"朝向" : @"Orientation";
+			cell.detailTextLabel.text = [self gateSummary];
+			expanded = _expandGate;
+		} else {
+			cell.textLabel.text = _zh ? @"提取歌词" : @"Fetch Lyrics Online";
+			cell.detailTextLabel.text = _netLyrics ? (_zh ? @"开启" : @"On") : (_zh ? @"关闭" : @"Off");
+			expanded = _expandLyrics;
+		}
+		UIView *chev = [self chevronViewExpanded:expanded];
+		cell.accessoryView = chev;
+		cell.accessoryType = (chev != nil) ? UITableViewCellAccessoryNone : UITableViewCellAccessoryDisclosureIndicator;
+		cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+		return cell;
+	}
+
+	if (indexPath.section == 2) {
+		UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"HKRearSwitchCell"];
+		if (cell == nil) {
+			cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"HKRearSwitchCell"];
+			UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
+			[sw addTarget:self action:@selector(onNetLyricsSwitch:) forControlEvents:UIControlEventValueChanged];
+			cell.accessoryView = sw;
+		}
+		cell.textLabel.text = _zh ? @"在线提取歌词" : @"Fetch Lyrics Online";
+		cell.selectionStyle = UITableViewCellSelectionStyleNone;
+		cell.accessoryType = UITableViewCellAccessoryNone;
+		if ([cell.accessoryView isKindOfClass:[UISwitch class]]) {
+			((UISwitch *)cell.accessoryView).on = _netLyrics;
+		}
+		return cell;
+	}
+
+	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"HKRearOptionCell"];
 	if (cell == nil) {
-		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"HKRearCell"];
+		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"HKRearOptionCell"];
 	}
 	cell.detailTextLabel.text = nil;
+	cell.accessoryView = nil;
 	cell.accessoryType = UITableViewCellAccessoryNone;
+	cell.selectionStyle = UITableViewCellSelectionStyleDefault;
 
 	if (indexPath.section == 0) {
-		if (indexPath.row < (NSInteger)_presets.count) {
-			int val = _presets[(NSUInteger)indexPath.row].intValue;
+		NSInteger optIdx = indexPath.row - 1;
+		if (optIdx < (NSInteger)_presets.count) {
+			int val = _presets[(NSUInteger)optIdx].intValue;
 			if (val == 0) {
 				cell.textLabel.text = _zh ? @"常亮（不自动息屏）" : @"Never (Always On)";
 			} else if (val == REAR_TIMEOUT_DEFAULT) {
@@ -581,7 +707,7 @@ rear_save_timeout(int secs)
 		}
 	} else {
 		static const int modes[3] = { 1, 2, 0 };
-		int m = modes[indexPath.row];
+		int m = modes[indexPath.row - 1];
 		if (m == 1) {
 			cell.textLabel.text = _zh ? @"严格模式（仅反面朝上常亮，默认）" : @"Strict (Face Down Only, Default)";
 		} else if (m == 2) {
@@ -597,9 +723,21 @@ rear_save_timeout(int secs)
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	if (indexPath.row == 0) {
+		if (indexPath.section == 0) {
+			_expandTimeout = !_expandTimeout;
+		} else if (indexPath.section == 1) {
+			_expandGate = !_expandGate;
+		} else {
+			_expandLyrics = !_expandLyrics;
+		}
+		[tableView reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)indexPath.section] withRowAnimation:UITableViewRowAnimationAutomatic];
+		return;
+	}
 	if (indexPath.section == 0) {
-		if (indexPath.row < (NSInteger)_presets.count) {
-			int val = _presets[(NSUInteger)indexPath.row].intValue;
+		NSInteger optIdx = indexPath.row - 1;
+		if (optIdx < (NSInteger)_presets.count) {
+			int val = _presets[(NSUInteger)optIdx].intValue;
 			_timeoutSecs = val;
 			rear_save_timeout(val);
 			[tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
@@ -628,9 +766,9 @@ rear_save_timeout(int secs)
 			}]];
 			[self presentViewController:ac animated:YES completion:nil];
 		}
-	} else {
+	} else if (indexPath.section == 1) {
 		static const int modes[3] = { 1, 2, 0 };
-		int m = modes[indexPath.row];
+		int m = modes[indexPath.row - 1];
 		_gateMode = m;
 		rear_sysctl_set("kern.hakios.rear_face_gate", m);
 		say(@"rear settings: face_gate = %d", m);
