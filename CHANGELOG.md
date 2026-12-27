@@ -171,10 +171,8 @@ tags yet, so the current work is one section.
   brightness by the room's light, and a screenshot with a three-finger swipe down. Texts are English, or Chinese on a phone set to Chinese.
   Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
   /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
-- Rear screen: the panel lights only when the phone lies face down. A face-up active wake (front screen, double tap, music, charger, focus
-  timer) sleeps after a grace of 10 seconds by default; face down stays lit and enters AOD. `kern.hakios.rear_face_gate` (0 off, 1 strict,
-  2 block face up only) and `kern.hakios.rear_face_timeout` (0 always on, 5..3600 s) control it, with a 400 ms orientation debounce.
-  A Rear Display row below HyperOS in Settings picks the auto-sleep timeout. Needs `sensors=2` for the orientation.
+- Rear screen: a Rear Display row in Settings picks how long it stays on, whether it stays on only while the phone lies face down
+  (off unless chosen; `kern.hakios.rear_face_gate`, `rear_face_timeout`), and whether lyrics are looked up online
 - Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
   nx789j-hakios-ios26).
 - Metal: PUBG Mobile, Call of Duty: Mobile and Genshin Impact draw again: depth and stencil in two textures, a pass that reads its own
@@ -210,7 +208,6 @@ tags yet, so the current work is one section.
 - Every program can use the GPU, not just a list of them, but three that work better without it
 - Weather no longer aborts at the astronomy card: its extended-range CAMetalLayer formats (552..555) become
   BGRA8Unorm / BGRA8Unorm_sRGB, which QuartzCore accepts here (`libhakios-weather-xr.dylib`, injected into Weather)
-- The rear display's settings page folds into collapsible groups, with a switch for looking up lyrics online
 
 ## 2026-12-24
 

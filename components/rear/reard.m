@@ -72,7 +72,9 @@
 
 #define HIST_LEN        48
 #define AOD_IDLE_SECS   30.0
-#define DEFAULT_TIMEOUT 10
+#define DEFAULT_TIMEOUT 180
+#define GATE_FILE       "/var/mobile/Library/Preferences/com.ioshyper.rear.face-gate"     /* 0, 1 or 2: Settings > Rear Display */
+#define GATE_TIMEOUT    10              /* the time with the gate on, when none was chosen */
 #define UNLOCK_SECS     10.0
 #define SPLASH_SECS     10.0
 
@@ -331,6 +333,21 @@ update_brightness_smooth(int target, bool snap)
 	dispatch_resume(g_bright_timer);
 }
 
+/* what Settings > Rear Display was set to, told to the kernel (which forgets it at a restart); no file: the boot line's */
+static int
+face_gate(void)
+{
+	static struct timespec seen;
+	struct stat st;
+
+	if (stat(GATE_FILE, &st) == 0 && (st.st_mtimespec.tv_sec != seen.tv_sec || st.st_mtimespec.tv_nsec != seen.tv_nsec)) {
+		NSString *txt = [NSString stringWithContentsOfFile:@GATE_FILE encoding:NSUTF8StringEncoding error:nil];
+		seen = st.st_mtimespec;
+		if (txt.length > 0) { set_sysctl("kern.hakios.rear_face_gate", MAX(0, MIN(2, txt.intValue))); }
+	}
+	return sysctl_get("kern.hakios.rear_face_gate", 0);
+}
+
 static int
 idle_timeout_secs(void)
 {
@@ -339,7 +356,7 @@ idle_timeout_secs(void)
 	static int synced = -1;
 	struct stat st;
 	if (stat(TIMEOUT_FILE, &st) != 0) {
-		cached = DEFAULT_TIMEOUT;
+		cached = face_gate() != 0 ? GATE_TIMEOUT : DEFAULT_TIMEOUT;
 		seen.tv_sec = 0; seen.tv_nsec = 0;
 	} else if (st.st_mtimespec.tv_sec != seen.tv_sec || st.st_mtimespec.tv_nsec != seen.tv_nsec) {
 		seen = st.st_mtimespec;
@@ -2566,7 +2583,7 @@ static void note_activity(const char *reason) {
 	int to = idle_timeout_secs();
 	rear_awake_until = (to > 0) ? [now dateByAddingTimeInterval:to] : [NSDate distantFuture];
 	if (rear_auto_asleep) { rear_auto_asleep = false; say("wake: %s", reason); }
-	if (g_user_power && reason != NULL && strcmp(reason, "front off") != 0 && strcmp(reason, "boot") != 0) {
+	if (g_user_power && face_gate() != 0 && reason != NULL && strcmp(reason, "front off") != 0 && strcmp(reason, "boot") != 0) {
 		hw_wake_pulse();
 	}
 }
@@ -3099,7 +3116,7 @@ main(void)
 				apply_prefs(false);
 				if (!g_user_power) { hw_set_power(false); last_key = nil; if (timer_interval_ns != TICK_SLOW_NS) { timer_interval_ns = TICK_SLOW_NS; dispatch_source_set_timer(tick, dispatch_time(DISPATCH_TIME_NOW, TICK_SLOW_NS), TICK_SLOW_NS, 100 * NSEC_PER_MSEC); } return; }
 
-				int gate_mode = sysctl_get("kern.hakios.rear_face_gate", 0);
+				int gate_mode = face_gate();
 				int ori = (gate_mode != 0) ? sysctl_get("hw.sensors.orientation", 0) : 0;
 				bool face_down = (gate_mode != 0 && ori == 6);
 				static bool g_was_face_down;

@@ -449,7 +449,9 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 
 #define REAR_TIMEOUT_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.timeout"
 #define REAR_NET_LYRICS_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics"
-#define REAR_TIMEOUT_DEFAULT 10
+#define REAR_GATE_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.face-gate"
+#define REAR_TIMEOUT_DEFAULT 180
+#define REAR_TIMEOUT_GATED 10
 
 static int
 rear_sysctl_get(const char *name, int fallback)
@@ -473,8 +475,7 @@ rear_read_timeout(void)
 		int v = txt.intValue;
 		return (v <= 0) ? 0 : (v < 5 ? 5 : (v > 3600 ? 3600 : v));
 	}
-	int k = rear_sysctl_get("kern.hakios.rear_face_timeout", REAR_TIMEOUT_DEFAULT);
-	return (k <= 0) ? 0 : (k < 5 ? 5 : (k > 3600 ? 3600 : k));
+	return rear_sysctl_get("kern.hakios.rear_face_gate", 0) != 0 ? REAR_TIMEOUT_GATED : REAR_TIMEOUT_DEFAULT;       /* reard's own */
 }
 
 static void
@@ -530,7 +531,7 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 		_presets = @[ @5, @10, @15, @30, @60, @180, @0 ];
 		_zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
 		_timeoutSecs = rear_read_timeout();
-		_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 1);
+		_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 0);
 		_netLyrics = rear_read_net_lyrics_enabled();
 		_expandTimeout = NO;
 		_expandGate = NO;
@@ -543,7 +544,7 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 {
 	[super viewWillAppear:animated];
 	_timeoutSecs = rear_read_timeout();
-	_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 1);
+	_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 0);
 	_netLyrics = rear_read_net_lyrics_enabled();
 	[self.tableView reloadData];
 }
@@ -559,12 +560,12 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 - (NSString *)gateSummary
 {
 	if (_gateMode == 1) {
-		return _zh ? @"严格模式" : @"Strict";
+		return _zh ? @"仅反面朝上" : @"Face Down";
 	}
 	if (_gateMode == 2) {
-		return _zh ? @"仅正面息屏" : @"Block Face Up";
+		return _zh ? @"正面朝上时息屏" : @"Off When Face Up";
 	}
-	return _zh ? @"已关闭" : @"Disabled";
+	return _zh ? @"任意朝向" : @"Always";
 }
 
 - (UIView *)chevronViewExpanded:(BOOL)expanded
@@ -620,17 +621,17 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 	(void)tableView;
 	if (section == 0) {
 		if (!_expandTimeout) { return nil; }
-		return _zh ? @"正面朝上时，主动亮屏/双击/音乐/充电/定时触发背屏点亮，按此时间自动息屏；反面朝上则正常亮起并进入 AOD 模式。设为常亮（0）不自动息屏。"
-		           : @"When face-up, active wakes (front on, double-tap, music, charger, timer) turn off after this timeout; when face-down, the rear display lights normally and enters AOD. Set 0 for always-on.";
+		return _zh ? @"背屏闲置这么久后自动息屏。"
+		           : @"How long the rear display stays on when nothing happens on it.";
 	}
 	if (section == 1) {
 		if (!_expandGate) { return nil; }
-		return _zh ? @"默认严格模式：仅反面朝上常亮，正面朝上等其他朝向受自动息屏时间限制。"
-		           : @"Default strict mode: stays on when face-down; face-up and other orientations follow the auto-off timeout.";
+		return _zh ? @"“仅反面朝上常亮”：其他朝向时，即使在播放音乐或计时，背屏也会按上面的时间息屏。"
+		           : @"With Only When Face Down, the rear display turns off after the time above in any other position, even with music playing or a timer running.";
 	}
 	if (!_expandLyrics) { return nil; }
-	return _zh ? @"默认开启：播放音乐时自动联网提取并显示歌词；关闭后仅使用本地歌词文件。"
-	           : @"On by default: looks up synced lyrics online while playing music. Turn off to use local lyric files only.";
+	return _zh ? @"默认关闭。开启后，会把当前歌曲的歌手、专辑和歌词行发送到 music.163.com 查找歌词。"
+	           : @"Off by default. When on, the artist, album and current line of the song are sent to music.163.com to look up its lyrics.";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
@@ -642,11 +643,11 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 		}
 		BOOL expanded = NO;
 		if (indexPath.section == 0) {
-			cell.textLabel.text = _zh ? @"自动息屏时间" : @"Auto-Off Timeout";
+			cell.textLabel.text = _zh ? @"自动息屏时间" : @"Turn Off After";
 			cell.detailTextLabel.text = [self timeoutSummary];
 			expanded = _expandTimeout;
 		} else if (indexPath.section == 1) {
-			cell.textLabel.text = _zh ? @"朝向" : @"Orientation";
+			cell.textLabel.text = _zh ? @"亮屏朝向" : @"Stay On";
 			cell.detailTextLabel.text = [self gateSummary];
 			expanded = _expandGate;
 		} else {
@@ -694,7 +695,7 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 			if (val == 0) {
 				cell.textLabel.text = _zh ? @"常亮（不自动息屏）" : @"Never (Always On)";
 			} else if (val == REAR_TIMEOUT_DEFAULT) {
-				cell.textLabel.text = _zh ? @"10 秒（默认）" : @"10 Seconds (Default)";
+				cell.textLabel.text = _zh ? @"180 秒（默认）" : @"180 Seconds (Default)";
 			} else {
 				cell.textLabel.text = [NSString stringWithFormat:_zh ? @"%d 秒" : @"%d Seconds", val];
 			}
@@ -706,14 +707,14 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 			cell.accessoryType = isCustom ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryDisclosureIndicator;
 		}
 	} else {
-		static const int modes[3] = { 1, 2, 0 };
+		static const int modes[3] = { 0, 1, 2 };
 		int m = modes[indexPath.row - 1];
 		if (m == 1) {
-			cell.textLabel.text = _zh ? @"严格模式（仅反面朝上常亮，默认）" : @"Strict (Face Down Only, Default)";
+			cell.textLabel.text = _zh ? @"仅反面朝上常亮" : @"Only When Face Down";
 		} else if (m == 2) {
-			cell.textLabel.text = _zh ? @"仅正面朝上息屏" : @"Block Face Up Only";
+			cell.textLabel.text = _zh ? @"正面朝上时息屏" : @"Off When Face Up";
 		} else {
-			cell.textLabel.text = _zh ? @"关闭朝向门控" : @"Disabled";
+			cell.textLabel.text = _zh ? @"任意朝向（默认）" : @"Always (Default)";
 		}
 		cell.accessoryType = (_gateMode == m) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
 	}
@@ -743,7 +744,7 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 			[tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
 		} else {
 			UIAlertController *ac = [UIAlertController
-			    alertControllerWithTitle:_zh ? @"自定义自动息屏时间" : @"Custom Auto-Off Timeout"
+			    alertControllerWithTitle:_zh ? @"自定义自动息屏时间" : @"Turn Off After"
 			                     message:_zh ? @"请输入 5–3600 秒（输入 0 表示常亮）" : @"Enter 5–3600 seconds (0 for always-on)"
 			              preferredStyle:UIAlertControllerStyleAlert];
 			[ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
@@ -767,10 +768,14 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 			[self presentViewController:ac animated:YES completion:nil];
 		}
 	} else if (indexPath.section == 1) {
-		static const int modes[3] = { 1, 2, 0 };
+		static const int modes[3] = { 0, 1, 2 };
 		int m = modes[indexPath.row - 1];
 		_gateMode = m;
 		rear_sysctl_set("kern.hakios.rear_face_gate", m);
+		/* (kept: reard tells the kernel again after a restart) */
+		[[NSString stringWithFormat:@"%d\n", m] writeToFile:REAR_GATE_FILE atomically:YES encoding:NSUTF8StringEncoding error:nil];
+		_timeoutSecs = rear_read_timeout();
+		[tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
 		say(@"rear settings: face_gate = %d", m);
 		[tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
 	}
