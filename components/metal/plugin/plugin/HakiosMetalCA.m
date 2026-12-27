@@ -2972,6 +2972,66 @@ hmd_install(void)
  * to all (01777) is closed again; a stage someone else left in it is not this user's or root's, and the loader
  * (compiler.cpp: stageCacheLoad) passes over it and compiles the stage again.
  */
+/*
+ * (2026-12-27, #8, #39) OpenGL ES for every installed app. The layer over Mesa (components/opengl) went only into the games that
+ * inject.conf names; in any other app EAGLContext had no renderer behind it: QQ's camera ("Failed to compile vertex shader", a
+ * black preview). An app that draws has this plug-in in it, so the layer is opened from here, and only when the app makes its first
+ * OpenGL context: one that makes none carries nothing. gl_apps=0: off.
+ */
+#define HM_GL_CORE      "/hakios/lib/libhakios-openglcore.dylib"
+static IMP hm_gl_before[3];
+static const char *const hm_gl_inits[3] = { "initWithAPI:", "initWithAPI:sharegroup:", "initWithAPI:properties:" };
+
+static id
+hm_gl_init(id self, SEL sel, unsigned long api, id extra)
+{
+	static dispatch_once_t once;
+	IMP now;
+
+	dispatch_once(&once, ^{
+		void *core = dlopen(HM_GL_CORE, RTLD_NOW | RTLD_GLOBAL);       /* (its constructor puts its own methods in) */
+
+		hm_print("OpenGL: the app's first context: %s\n", core != NULL ? "the layer is open" : dlerror());
+	});
+	now = class_getMethodImplementation(objc_getClass("EAGLContext"), sel);
+	for (int i = 0; now == (IMP)hm_gl_init && i < 3; i++) {
+		if (sel == sel_registerName(hm_gl_inits[i]) && hm_gl_before[i] != NULL) {
+			now = hm_gl_before[i];  /* the layer did not open: as before */
+		}
+	}
+	return now == (IMP)hm_gl_init ? nil : ((id (*)(id, SEL, unsigned long, id))now)(self, sel, api, extra);
+}
+
+static void
+hm_gl_wait(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	static bool done;
+	Class cls = objc_getClass("EAGLContext");
+
+	pthread_mutex_lock(&lock);
+	if (!done && cls != Nil) {
+		done = true;
+		for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+			const char *image = _dyld_get_image_name(i);
+
+			if (image != NULL && strstr(image, "libhakios-openglcore") != NULL) {
+				cls = Nil;      /* a game inject.conf names: there already */
+				break;
+			}
+		}
+		for (int i = 0; cls != Nil && i < 3; i++) {
+			Method m = class_getInstanceMethod(cls, sel_registerName(hm_gl_inits[i]));
+
+			if (m != NULL) {
+				hm_gl_before[i] = method_getImplementation(m);
+				class_replaceMethod(cls, method_getName(m), (IMP)hm_gl_init, method_getTypeEncoding(m));
+			}
+		}
+	}
+	pthread_mutex_unlock(&lock);
+}
+
 static bool
 hm_own_cache_dir(const char *dir)
 {
@@ -3000,6 +3060,13 @@ hm_own_cache_dir(const char *dir)
 			HM_ONCE("%s is not shown the device: the window server is%s%s (metal_all=1: every process; "
 			    "metal_procs=NAME,NAME: those too)\n", name ? name : "?", HM_SHOWN[0] ? ", and " : "", HM_SHOWN);
 			return nil;     /* (not released: before -init, _MTLDevice's -dealloc reads what -init never set) */
+		}
+		if (hm_owner_app() && !hm_boot_arg_set("gl_apps=0")) {
+			static dispatch_once_t gl;
+
+			dispatch_once(&gl, ^{
+				hm_gl_wait();   /* (not from an objc_addLoadImageFunc: that holds the runtime's lock, which objc_getClass takes) */
+			});
 		}
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
