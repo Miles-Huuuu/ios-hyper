@@ -394,15 +394,21 @@ eb_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int fflag, __unused struc
 	}
 	case RW_EB_IOC_RETURN_HOME: {
 		struct rw_edgeback_synth_req req;
+		uint32_t before_started, started_delta, log_flags;
 		if ((fflag & FWRITE) == 0) {
 			return EPERM;
 		}
 		memcpy(&req, data, sizeof(req));
 		lck_mtx_lock(&eb_lock);
+		before_started = g_eb.stats.synth_started;
+		log_flags = g_eb.ctx.flags;
 		rw_eb_request_home_swipe(&g_eb, &req, mach_absolute_time(), &act);
+		started_delta = g_eb.stats.synth_started - before_started;
 		eb_inject_actions_locked(&act, NULL);
 		have_act = true;
 		lck_mtx_unlock(&eb_lock);
+		printf("edgeback: return_home orient=%u ctx_flags=%#x synth_started=%u\n",
+		    req.orientation, log_flags, started_delta);
 		break;
 	}
 	default:

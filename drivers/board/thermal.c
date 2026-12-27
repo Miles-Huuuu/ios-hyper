@@ -259,7 +259,7 @@ static uint32_t period_ms = PERIOD_MS;          /* boot-arg th_period_ms (100 to
 static int poke;
 
 #define TH_GUARD_MOST           9
-#define TH_GUARD_PARK           2
+#define TH_GUARD_PARK           3 /* 2026-12-27: park prime cores at step 3 (was 2) to avoid transient 82-83C stutters; 45s hold & critical redlines unchanged */
 /*
  * trip, clear, critical: tenths of a degree. (perf 2026-12-10, owner's item 3) 85 / 77 C, were 80 / 70: in the robot benchmark
  * the hottest sensor sat at 76-80 C, so a step taken at 80 was never given back (70 never came) and the GPU ran the whole

@@ -22,6 +22,7 @@
 #import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 #import <pthread.h>
 #import <stdarg.h>
 #import <stdbool.h>
@@ -915,6 +916,9 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
         __strong typeof(self) s = weakSelf;
         if (!s) return;
         s.consumedCommitSeq = s.pendingCommitSeq;
+        os_log(OS_LOG_DEFAULT, "[eb-sb] app_handled seq=%llu bid=%{public}@",
+               (unsigned long long)s.pendingCommitSeq,
+               s.pendingCommitBid ? s.pendingCommitBid : @"?");
     });
 
     notify_register_dispatch(kAppAtRootNotify, &_appAtRootToken, dispatch_get_main_queue(), ^(int token) {
@@ -924,13 +928,25 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
         [s syncContextNow];
         if (!s.prefEnabled || !s.prefBackToHomeAtRoot ||
             s.ctxScreenOff || s.ctxLocked || s.ctxControlCenterOpen) {
+            os_log(OS_LOG_DEFAULT,
+                   "[eb-sb] app_at_root blocked: en=%d b2h=%d off=%d lk=%d cc=%d",
+                   s.prefEnabled ? 1 : 0, s.prefBackToHomeAtRoot ? 1 : 0,
+                   s.ctxScreenOff ? 1 : 0, s.ctxLocked ? 1 : 0, s.ctxControlCenterOpen ? 1 : 0);
             return;
         }
         if (s.pendingCommitSeq == 0ULL || s.pendingCommitSeq == s.consumedCommitSeq) {
+            os_log(OS_LOG_DEFAULT,
+                   "[eb-sb] app_at_root blocked: pending=%llu consumed=%llu",
+                   (unsigned long long)s.pendingCommitSeq,
+                   (unsigned long long)s.consumedCommitSeq);
             return;
         }
         uint64_t dtNs = eb_now_ns() - s.pendingCommitNs;
         if (dtNs > 900000000ULL) {
+            os_log(OS_LOG_DEFAULT,
+                   "[eb-sb] app_at_root blocked: dt=%llums > 900ms seq=%llu",
+                   (unsigned long long)(dtNs / 1000000ULL),
+                   (unsigned long long)s.pendingCommitSeq);
             return;
         }
         id frontApp = nil;
@@ -940,9 +956,16 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
             frontApp = ((id (*)(id, SEL))objc_msgSend)(app, frontSel);
         }
         if (frontApp == nil) {
+            os_log(OS_LOG_DEFAULT,
+                   "[eb-sb] app_at_root blocked: frontApp=nil seq=%llu",
+                   (unsigned long long)s.pendingCommitSeq);
             return;
         }
         s.consumedCommitSeq = s.pendingCommitSeq;
+        os_log(OS_LOG_DEFAULT, "[eb-sb] root->home seq=%llu bid=%{public}@ dt=%llums",
+               (unsigned long long)s.pendingCommitSeq,
+               s.pendingCommitBid ? s.pendingCommitBid : @"?",
+               (unsigned long long)(dtNs / 1000000ULL));
         eb_log("[edgeback] root->home bid=%s dt=%llums\n",
                s.pendingCommitBid ? [s.pendingCommitBid UTF8String] : "?",
                (unsigned long long)(dtNs / 1000000ULL));
@@ -997,18 +1020,23 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
 
 - (void)notifyForegroundAppCommit:(const char *)reason
 {
-    (void)reason;
     if (!self.prefEnabled ||
         self.ctxScreenOff || self.ctxLocked || self.ctxControlCenterOpen) {
+        os_log(OS_LOG_DEFAULT,
+               "[eb-sb] commit skipped(%s): en=%d off=%d lk=%d cc=%d",
+               reason ? reason : "?", self.prefEnabled ? 1 : 0,
+               self.ctxScreenOff ? 1 : 0, self.ctxLocked ? 1 : 0, self.ctxControlCenterOpen ? 1 : 0);
         return;
     }
     UIApplication *app = [UIApplication sharedApplication];
     SEL frontSel = sel_registerName("_accessibilityFrontMostApplication");
     if (app == nil || ![app respondsToSelector:frontSel]) {
+        os_log(OS_LOG_DEFAULT, "[eb-sb] commit skipped(%s): no frontSel", reason ? reason : "?");
         return;
     }
     id frontApp = ((id (*)(id, SEL))objc_msgSend)(app, frontSel);
     if (frontApp == nil) {
+        os_log(OS_LOG_DEFAULT, "[eb-sb] commit skipped(%s): frontApp=nil", reason ? reason : "?");
         return;
     }
     NSString *bid = nil;
@@ -1027,12 +1055,16 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
         notify_set_state(self.commitToken, self.commitSeq);
     }
     notify_post(kCommitNotify);
+    os_log(OS_LOG_DEFAULT, "[eb-sb] commit seq=%llu bid=%{public}@ reason=%{public}s b2h=%d",
+           (unsigned long long)self.commitSeq, bid ? bid : @"?",
+           reason ? reason : "?", self.prefBackToHomeAtRoot ? 1 : 0);
 }
 
 - (void)triggerReturnToHome
 {
     int fd = self.devFd;
     if (fd < 0) {
+        os_log(OS_LOG_DEFAULT, "[eb-sb] return_home aborted: devFd=%d", fd);
         eb_log("[edgeback] root->home aborted: devFd < 0\n");
         return;
     }
@@ -1040,8 +1072,12 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     memset(&req, 0, sizeof(req));
     req.orientation = self.lastPushedOrient;
     req.ui_y_permille = 0u;
-    if (ioctl(fd, RW_EB_IOC_RETURN_HOME, &req) != 0) {
-        eb_log("[edgeback] RW_EB_IOC_RETURN_HOME failed errno=%d\n", errno);
+    int rc = ioctl(fd, RW_EB_IOC_RETURN_HOME, &req);
+    int err = (rc != 0) ? errno : 0;
+    os_log(OS_LOG_DEFAULT, "[eb-sb] return_home ioctl rc=%d errno=%d orient=%u bid=%{public}@",
+           rc, err, req.orientation, self.pendingCommitBid ? self.pendingCommitBid : @"?");
+    if (rc != 0) {
+        eb_log("[edgeback] RW_EB_IOC_RETURN_HOME failed errno=%d\n", err);
     }
 }
 

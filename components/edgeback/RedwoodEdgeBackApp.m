@@ -14,6 +14,7 @@
 #import <notify.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/log.h>
 #include <pthread.h>
 #include <stdarg.h>
 #import <stdbool.h>
@@ -1036,8 +1037,16 @@ eb_handle_commit_on_main(void)
         eb_capture_snapshot(curWin, &after, &targets);
 
         enum rw_eb_app_back_action act = rw_eb_decide_root_action(&before, &after);
+        NSString *topCls = targets.topVCName;
+        os_log(OS_LOG_DEFAULT,
+               "[eb-app] commit pid=%d act=%d topVC=%{public}@ nav=%u->%u modal=%u->%u popNav=%u hasModal=%u(lk=%u) eng=%u trans=%u pan=%u->%u",
+               getpid(), (int)act, topCls ? topCls : @"?",
+               before.nav_depth_sum, after.nav_depth_sum,
+               before.modal_depth, after.modal_depth,
+               after.has_poppable_nav, after.has_modal, after.modal_locked,
+               after.has_engine_vc, after.in_transition,
+               before.custom_pan_seq, after.custom_pan_seq);
         if (g_debugTrace) {
-            NSString *topCls = targets.topVCName;
             uint32_t dropDelta = __atomic_load_n(&g_synthDroppedTouches, __ATOMIC_RELAXED) - dropBefore;
             uint32_t grDelta = __atomic_load_n(&g_synthSuppressedGR, __ATOMIC_RELAXED) - grBefore;
             uint32_t delDelta = __atomic_load_n(&g_synthDroppedDelayed, __ATOMIC_RELAXED) - delBefore;
@@ -1148,6 +1157,8 @@ rw_edgeback_app_entry(void)
             _dyld_register_func_for_add_image(eb_wk_image_added);
             __atomic_store_n(&g_wkInAddImageReg, 0, __ATOMIC_RELEASE);
         }
+        os_log(OS_LOG_DEFAULT, "[eb-app] loaded pid=%d bid=%{public}@ container=%d",
+               getpid(), bid ? bid : @"?", isContainerApp ? 1 : 0);
         if (g_debugTrace) {
             eb_app_trace("[edgeback-app] loaded pid=%d bid=%s container=%d\n",
                          getpid(), bid ? [bid UTF8String] : "?", isContainerApp ? 1 : 0);

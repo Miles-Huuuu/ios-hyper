@@ -17,7 +17,9 @@
  * iOS built on it (frxncyyy/ios-denniz, piece 0721), both Apple Public Source License 2.0, as is this file.
  *
  * bt_quirks=BITS: what is answered or changed (board/bt_hci.h, default BT_Q_DEFAULT).
- * bt_scan_filter=0|1: the controller's own duplicate filter in an LE scan switched on here (BT_Q_LE_SCAN; default 0, every report).
+ * bt_scan_filter=0|1: the controller's own duplicate filter in an LE scan switched on here (BT_Q_LE_SCAN; default 1, filter duplicates; 0 = every report).
+ * bt_scan_clamp=0|1: clamp 0x2041 LE extended scan duty cycle to <=10% (300ms/30ms) while A2DP/ACL TX >10 KB/s (default 1).
+ * bt_flush_min=SLOTS: minimum non-zero 0x0c28 ACL automatic flush timeout in 0.625ms slots (default 280 = 175ms; 0 = observe only).
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
@@ -114,6 +116,48 @@ say_rate(const uint8_t *p, unsigned n)
 		bytes = 0;
 		packets = largest = 0;
 	}
+}
+
+/* A2DP / high-rate ACL TX activity tracker (used to clamp 0x2041 BLE scan duty cycle <= 10%) */
+static uint64_t acl_win_began, acl_win_bytes, acl_active_at;
+static uint32_t bt_scan_clamp_on = 1;
+static uint32_t bt_flush_min_slots = BT_FLUSH_TIMEOUT_MIN_DEF;
+static unsigned said_scan_clamp, said_flush_timeout;
+
+static void
+acl_tx_account(const uint8_t *p, unsigned n)
+{
+	uint64_t now, ns;
+
+	if (n < 1 || p[0] != BT_H4_ACL) {
+		return;
+	}
+	now = mach_absolute_time();
+	if (acl_win_began == 0) {
+		acl_win_began = now;
+	}
+	acl_win_bytes += n;
+	absolutetime_to_nanoseconds(now - acl_win_began, &ns);
+	if (acl_win_bytes >= 20000ULL ||
+	    (ns >= 500ULL * NSEC_PER_MSEC && acl_win_bytes * NSEC_PER_SEC / ns > 10000ULL)) {
+		acl_active_at = now;
+	}
+	if (ns >= 2ULL * NSEC_PER_SEC) {
+		acl_win_began = now;
+		acl_win_bytes = 0;
+	}
+}
+
+static bool
+acl_tx_is_active(void)
+{
+	uint64_t ns;
+
+	if (acl_active_at == 0) {
+		return false;
+	}
+	absolutetime_to_nanoseconds(mach_absolute_time() - acl_active_at, &ns);
+	return ns < 4ULL * NSEC_PER_SEC;
 }
 
 static LCK_GRP_DECLARE(bt_host_lck_grp, "board-bt");
@@ -1141,6 +1185,29 @@ carry(__unused void *parameter, __unused wait_result_t result)
 					continue;
 				}
 			}
+			if (bt_scan_clamp_on != 0 && acl_tx_is_active()) {
+				uint16_t orig_int = 0, orig_win = 0;
+
+				if (bt_clamp_le_ext_scan_params(to_controller, (unsigned)n,
+				    BT_A2DP_SCAN_INTERVAL_MIN, BT_A2DP_SCAN_WINDOW_MAX, &orig_int, &orig_win) &&
+				    said_scan_clamp++ < 60) {
+					uint16_t clamped_int = orig_int < BT_A2DP_SCAN_INTERVAL_MIN ? BT_A2DP_SCAN_INTERVAL_MIN : orig_int;
+					uint16_t clamped_win = orig_win > BT_A2DP_SCAN_WINDOW_MAX ? BT_A2DP_SCAN_WINDOW_MAX : orig_win;
+
+					say("bt: a2dp active: clamped 0x2041 LE scan interval %u->%u window %u->%u slots\n",
+					    orig_int, clamped_int, orig_win, clamped_win);
+				}
+			}
+			{
+				uint16_t fh = 0, fo = 0, fn = 0;
+
+				if (bt_clamp_flush_timeout(to_controller, (unsigned)n,
+				    (uint16_t)(bt_flush_min_slots > 0x07ffu ? 0x07ffu : bt_flush_min_slots),
+				    &fh, &fo, &fn) && said_flush_timeout++ < 60) {
+					say("bt: 0x0c28 flush timeout handle=%#x orig=%u -> %u slots (bt_flush_min=%u)\n",
+					    fh, fo, fn, bt_flush_min_slots);
+				}
+			}
 			if (quirks & BT_Q_LE_SCAN) {
 				unsigned command_length;
 
@@ -1169,6 +1236,7 @@ carry(__unused void *parameter, __unused wait_result_t result)
 			check_out(to_controller, (unsigned)n);
 			if (controller->send(to_controller, (unsigned)n) == 0) {
 				sent++;
+				acl_tx_account(to_controller, (unsigned)n);
 				say_rate(to_controller, (unsigned)n);
 			} else {
 				lck_mtx_lock(&bt_host_lock);
@@ -1327,10 +1395,15 @@ board_bt_start(const struct board_bt_controller *given)
 	}
 	bt_adv_addr_reset(&adv_addr);
 	{
-		uint32_t filter = 0;
+		uint32_t filter = 1;
 
 		(void)PE_parse_boot_argn("bt_scan_filter", &filter, sizeof(filter));
 		bt_scan_reset(&scan, filter != 0 ? 1 : 0);
+		(void)PE_parse_boot_argn("bt_scan_clamp", &bt_scan_clamp_on, sizeof(bt_scan_clamp_on));
+		(void)PE_parse_boot_argn("bt_flush_min", &bt_flush_min_slots, sizeof(bt_flush_min_slots));
+		if (bt_flush_min_slots > 0x07ffu) {
+			bt_flush_min_slots = 0x07ffu;
+		}
 	}
 	if ((error = nodes_make()) != 0) {
 		return error;
@@ -1363,6 +1436,7 @@ board_bt_start(const struct board_bt_controller *given)
 	}
 	thread_deallocate(thread);
 	say("bt: %s is Darwin's: service \"bluetooth\", /dev/btwake, the Skywalk pipe and com.apple.uart.sk.bluetooth made "
-	    "(bt_quirks=%#x)\n", controller->name, quirks);
+	    "(bt_quirks=%#x bt_scan_filter=%u bt_scan_clamp=%u bt_flush_min=%u)\n",
+	    controller->name, quirks, scan.filter, bt_scan_clamp_on, bt_flush_min_slots);
 	return 0;
 }
