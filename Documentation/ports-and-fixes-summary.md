@@ -372,3 +372,16 @@
   - `out/boot_b-avb.img`：`100,663,296 B`，SHA-256 `7ba58b51f09a332bf734f8333bd254de2fb6fe63fb5282a507a870d265ca3c79`（`system27.apfs` 未改动：`a53ffd93...`）。
   - 注意：`libhakios-openglcore.dylib`（含 `gl_direct`）仅由 `darwin/userland/opengl27.sh` 单独编译（不在 `ONLY=libraries` 内）；补编后 9/9 关键标记全部 `True`（`reard_v20`、`dtap_down_ok`、`kernel_pre_on`、`sb_y_shared`、`gl_direct`、`gl_flushsync`、`cam_hevc_opt`、`videodec_present`、`hakios_metal_nonempty`），`rc.jobs` 含 `BTServer.avrcp`、`inject.conf` 含 `videodec ... replayd cameracaptured`。
   - 状态：**已编译并完成二进制标记校验，待实机刷入测试**。
+
+### 26. Upstream `4dbb3f7` merge, EdgeBack/`sbstyle` restoration (`new43`), and root `fp-audit` (2026-12-27)
+- **Upstream `df9c3c5..4dbb3f7` merged (`new41`)**: PR #36 (dual-MAC 5 GHz low-band RX, 160 MHz HE, band steering, `b684cd0`, `7464f2b` `wifi_stats`), PR #37 (`SoH`/`DesignCapacity` + `PerfPowerServices` `ENABLE_POWERLOG=1`), `56d2293` (4-thread Metal pipelines), `afeb0fd` (App Store Update button), `957b80b` (download ring), `0125590` (`spaceattributiond` idle), `4dbb3f7` (side button 40 ms release). Kept local `reard v20` / `rear.c` / `goodix.c` / `sc8585` `4:1`.
+- **EdgeBack & `sbstyle` restoration (`new42` -> `new43`)**:
+  - Restored `root26-darwin.sh` lines dropped during `6465515` merge (`rw-edgebackctl`, `libhakios-edgeback.dylib SpringBoard`, `libhakios-sbstyle.dylib SpringBoard`, `libhakios-edgeback-app.dylib Preferences @apps ... /var/containers/Bundle/Application/`, `fat-arm64.py`).
+  - Added source build rules for `libhakios-edgeback.dylib`, `libhakios-edgeback-app.dylib`, `rw-edgebackctl`, and `libhakios-sbstyle.dylib` to `darwin/userland/inj26.sh` (`tools/check-injected-libs.sh: PASS`).
+  - Added `侧滑返回 / EdgeBack` row directly under `HyperOS` in `components/settings/tweak_prefs.m`, removed duplicate `General` hook in `RedwoodEdgeBackPrefsUI.m`, and widened `root->home` commit window from `450 ms` to `900 ms` in `RedwoodEdgeBack.m`.
+  - Built `new43` `boot_b-avb.img` (`100,663,296 B`, SHA-256 `52fea5b9b3ab2f4230efb008bae887b08fe4c5d3e76bdde675b830e96a519d3c`, 11/11 markers `True`). Pending device test.
+- **Root `fp-audit` Stage 0 update (`popsicle`, no personal UID/blobs committed)**:
+  - Confirmed actual sensor is **`goodix_us2` / `QTech`** (`cali_data_0.so` / `.bak`, `198,048 B`), matching TA **`gfus_v1`** (`GFP_4.03.04.07.02` / `pacific`), NOT Qualcomm Ontario (`fp_qcom`).
+  - Confirmed `devcfg_a.img`: `fingerprint_cs` on **`TOP_QUP_1_SE_2`**.
+  - Confirmed `synaptics_tcm2.ko` / `xiaomi_touch.ko` / `dmesg`: `mode:1001` (`syna_set_fod_downup`), `mode:1011` (`300`), `Touch_Fod_Enable`, `DRM_PANEL_EVENT_BLANK`/`UNBLANK`.
+  - Remaining: `keymaster_a` (`sde12` > 8 MiB) / `vendor.keymint` check, `gfus_v1` + `libgf_hal.so` command protocol, `drivers/board/synaptics.c` FOD wiring. `k90-annibale` Ontario code remains isolated/staged only.

@@ -930,7 +930,7 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
             return;
         }
         uint64_t dtNs = eb_now_ns() - s.pendingCommitNs;
-        if (dtNs > 450000000ULL) {
+        if (dtNs > 900000000ULL) {
             return;
         }
         id frontApp = nil;

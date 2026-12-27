@@ -227,10 +227,32 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-lockdown.dylib -
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-screentime.dylib \
 	-framework Foundation -lobjc \
 	-o "$O/libhakios-screentime.dylib" "$RN/../components/screentime/inject_screentime.m"
+# spaceattributiond sleeps in place of being started again every 10 s (components/storage/space_idle.m)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-spaceidle.dylib -framework Foundation -lobjc -o "$O/libhakios-spaceidle.dylib" "$RN/../components/storage/space_idle.m"
+# PerfPowerServices / powerlogHelperd curated operator whitelist + CPU watchdog (battery usage graphs)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-powerlog.dylib \
+	-framework Foundation -framework CoreFoundation -lobjc \
+	-o "$O/libhakios-powerlog.dylib" "$RN/../components/power/inject_powerlog.m"
 # sirittsd: the voice of the system image instead of Apple's online ones, a valid audio session
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 	-framework Foundation -framework CoreFoundation -framework AVFoundation -lobjc \
 	-o "$O/libhakios-sirittsd.dylib" "$RN/../components/siri/inject_sirittsd.m"
+# EdgeBack (Android-style global edge-back + app root-to-Home + pure-UIKit Settings VC)
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib \
+	-I"$RN/../include" -I"$RN/../components/edgeback" \
+	-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m"
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dylib \
+	-I"$RN/../include" -I"$RN/../components/edgeback" \
+	-framework Foundation -framework UIKit -framework QuartzCore -framework CoreGraphics -lobjc \
+	-o "$O/libhakios-edgeback-app.dylib" "$RN/../components/edgeback/RedwoodEdgeBackApp.m" "$RN/../components/edgeback/RedwoodEdgeBackPrefsUI.m"
+xnu-clang -target arm64-apple-ios16.0 -isysroot "$SDK" --ld-path="$DARWIN_LD" -O2 \
+	-I"$RN/../include" -o "$O/rw-edgebackctl" "$RN/../components/edgeback/rw_edgebackctl.c"
+"$LDID" -S "$O/rw-edgebackctl"
+# Home Screen Customize weather icon placeholder fallback (components/wallpaper/sb_style_weather_fix.m)
+$DYN -O2 -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sbstyle.dylib \
+	-framework Foundation -framework UIKit -framework CoreGraphics -framework CoreFoundation -lobjc \
+	-o "$O/libhakios-sbstyle.dylib" "$RN/../components/wallpaper/sb_style_weather_fix.m"
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here

@@ -450,6 +450,7 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 + (void)open:(UIControl *)sender;
 + (void)openPort:(UIControl *)sender;
 + (void)switchToHyperOS:(UIControl *)sender;
++ (void)openEdgeBack:(UIControl *)sender;
 + (void)present:(UIViewController *)list over:(UIViewController *)host sender:(UIView *)sender;
 + (void)close:(id)sender;
 @end
@@ -505,6 +506,43 @@ static __weak UINavigationController *modal_nav;                 // only if no n
 + (void)openPort:(UIControl *)sender
 {
 	[UIApplication.sharedApplication openURL:[NSURL URLWithString:PORT_URL] options:@{} completionHandler:nil];
+}
+
++ (void)openEdgeBack:(UIControl *)sender
+{
+	Class vcCls = NSClassFromString(@"RWEdgeBackSettingsViewController");
+	if (vcCls == Nil) {
+		say(@"RWEdgeBackSettingsViewController missing");
+		return;
+	}
+	BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+	UIViewController *host = owner_of(sender);
+	UINavigationController *nav = host.navigationController;
+	for (UIViewController *p = host; nav == nil && p != nil; p = p.parentViewController) {
+		if ([p isKindOfClass:[UINavigationController class]]) {
+			nav = (UINavigationController *)p;
+		}
+	}
+	if (nav != nil && (nav.transitionCoordinator != nil || [nav.topViewController isKindOfClass:vcCls])) {
+		return;
+	}
+	UIViewController *list = [[vcCls alloc] init];
+	list.title = zh ? @"侧滑返回" : @"EdgeBack";
+	list.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+	if (nav != nil && hook_stack()) {
+		push_direct(nav, list, YES);
+		if ([nav.viewControllers containsObject:list]) {
+			__weak UINavigationController *wnav = nav;
+			dispatch_async(dispatch_get_main_queue(), ^{
+				if (wnav != nil && list.parentViewController == nil && ![wnav.viewControllers containsObject:list]) {
+					say(@"SwiftUI dropped EdgeBack list");
+					[HKTweaksTarget present:list over:host sender:sender];
+				}
+			});
+			return;
+		}
+	}
+	[HKTweaksTarget present:list over:host sender:sender];
 }
 
 + (void)switchToHyperOS:(UIControl *)sender
@@ -675,6 +713,32 @@ hyperos_icon(void)
 	}];
 }
 
+static NSString *
+edgeback_title(void)
+{
+	return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? @"侧滑返回" : @"EdgeBack";
+}
+
+static UIImage *
+edgeback_icon(void)
+{
+	UIImage *base = [UIImage systemImageNamed:@"arrow.uturn.backward"];
+	if (base == nil) {
+		base = [UIImage systemImageNamed:@"chevron.backward"];
+	}
+	return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(ICON_PT, ICON_PT)]
+	    imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+		(void)ctx;
+		[[UIColor systemIndigoColor] setFill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, ICON_PT, ICON_PT) cornerRadius:6.5] fill];
+		if (base != nil) {
+			UIImage *white = [base imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+			CGFloat pad = 5.5;
+			[white drawInRect:CGRectMake(pad, pad, ICON_PT - pad * 2, ICON_PT - pad * 2)];
+		}
+	}];
+}
+
 // one section of the list, as Apple's: rounded, its rows below each other with lines between them
 @interface HKRowsCard : UIView
 @property (nonatomic, strong) NSArray<UIButton *> *rows;
@@ -712,6 +776,7 @@ make_card(void)
 	card.rows = @[
 		make_row(@"Tweaks", row_icon(), @selector(open:)),
 		make_row(@"HyperOS", hyperos_icon(), @selector(switchToHyperOS:)),
+		make_row(edgeback_title(), edgeback_icon(), @selector(openEdgeBack:)),
 		make_row(@"GitHub", port_icon(), @selector(openPort:)),
 	];
 	for (UIButton *row in card.rows) {

@@ -192,6 +192,7 @@ cp "$OBJ"/*.dylib "$T/lib/"
 [ -d "$OBJ/arm64-apps" ] && cp "$OBJ"/arm64-apps/*.dylib "$T/lib/"
 # (11-28) ldid for the installer (external/procursus/build.sh; installerd signs an IPA's Mach-Os: dyld refuses unsigned frameworks)
 [ -f "$OBJ/arm64-bin/ldid" ] && mkdir -p "$T/bin" && cp "$OBJ/arm64-bin/ldid" "$T/bin/ldid" && chmod 755 "$T/bin/ldid"
+[ -f "$OBJ/rw-edgebackctl" ] && mkdir -p "$T/bin" && cp "$OBJ/rw-edgebackctl" "$T/bin/rw-edgebackctl" && chmod 755 "$T/bin/rw-edgebackctl"
 # (the test tweak's filter beside it: a scenario copies both into /var/jb/usr/lib/TweakInject, components/tweaks/tweak_test.c)
 cp "$RN/../components/tweaks/tweak_test.plist" "$T/lib/hakios-tweaktest.plist"
 cp "$US/rc.launchd" "$T/etc/rc"
@@ -250,6 +251,9 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
+/hakios/lib/libhakios-edgeback.dylib SpringBoard
+/hakios/lib/libhakios-sbstyle.dylib SpringBoard
+/hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
 /hakios/lib/libhakios-bt.dylib bluetoothd audiomxd
@@ -329,6 +333,7 @@ fi
 # (ios-hyper) Turnip, the GPU's Vulkan driver (components/metal/tools: the Mesa build), when it has been built
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+[ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
 # (2026-12-22) Fast zip.Store / extract-dir unfairplay & ipatool overrides in /hakios/bin (preferred by installerd without reflashing DSU)
 [ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ] && install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
 # ipatool only when asked (BUNDLE_IPATOOL=1): it is 45 MB, the system image has it (/usr/local/bin), and with it here the kernel and
@@ -693,6 +698,8 @@ echo "/hakios/lib/libhakios-brightness.dylib SpringBoard backboardd Preferences"
 # Settings > General > iPhone Storage: disabled locally (2026-12-22) because spaceattributiond's full
 # fts_open walk of 120k+ nodes in /private/var starves ramfs's global rm_lock and causes 10s+ I/O stalls.
 # echo "/hakios/lib/libhakios-storage.dylib spaceattributiond" >> $T/etc/inject.conf
+# meanwhile the helper sleeps: without the page it exited at once and launchd started it again every 10 s (components/storage/space_idle.m)
+echo "/hakios/lib/libhakios-spaceidle.dylib spaceattributiond" >> $T/etc/inject.conf
 # (2026-12-01) software H.264/HEVC for VideoToolbox (FFmpeg, components/video/src/videodec.c) where video is decoded
 # (2026-12-21) + replayd: the H.264 encoder screen recordings are written with (vtparavirt.c, openh264)
 # (2026-12-26) + cameracaptured: Camera's videos, by the same encoder
@@ -761,6 +768,7 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libstdc++.6.dylib ShadowTrackerExtra
 /hakios/lib/libhakios-motion.dylib Compass Maps Measure GenshinImpact ShadowTrackerExtra
 /hakios/lib/libhakios-assistantd.dylib assistantd
+/hakios/lib/libhakios-powerlog.dylib PerfPowerServices PerfPowerServicesExtended powerlogHelperd
 /hakios/lib/libhakios-sirittsd.dylib sirittsd
 /hakios/lib/libhakios-screentime.dylib ScreenTimeAgent UsageTrackingAgent
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
@@ -941,6 +949,26 @@ with open(sys.argv[2], 'wb') as f:
 AVRCPPY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.BTServer.avrcp.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  Bluetooth AVRCP: com.apple.BTServer.avrcp registered via jbsetup job"
+fi
+# PerfPowerServices: enabled by default together with libhakios-powerlog.dylib, which curates
+# PLOperator/PLCoreOperator to battery/usage-only operators with a 10s/85%x3 CPU watchdog.
+# Requires boot-arg exec_deny= (empty) so XNU allows PerfPowerServices to exec.
+# Set ENABLE_POWERLOG=0 to disable.
+if [ "${ENABLE_POWERLOG:-1}" = "1" ] && [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.PerfPowerServices.plist" "$T/LaunchDaemons/com.apple.PerfPowerServices.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job.pop('_PanicOnCrash', None)
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.PerfPowerServices.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  Powerlog: com.apple.PerfPowerServices registered via jbsetup job (with libhakios-powerlog.dylib)"
 fi
 # Runtime Settings > Apps fix & ScreenTime fallback (works without reflashing the read-only DSU system volume):
 # com.apple.managedappdistributiond hangs at startup and blocks InstalledApps.settings'

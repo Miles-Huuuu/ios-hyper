@@ -167,10 +167,25 @@ tags yet, so the current work is one section.
 - OpenGL games run faster: the GPU puts each picture on the screen itself (Minecraft: about 48 to 60 frames a second on a Xiaomi
   17 Pro Max). `gl_direct=0` turns this off.
 - Photos: the helper that converts pictures no longer crashes
+- Rear screen, new (by lakemonth, #34): moving lyrics over the song's cover, a charging page, a focus timer, light and dark as on the front,
+  brightness by the room's light, and a screenshot with a three-finger swipe down. Texts are English, or Chinese on a phone set to Chinese.
+  Lyrics are looked up online (music.163.com gets the artist, album and current line) only if you create
+  /var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics.
+- Metal: shaders that an app asks for in the background are made on up to four threads instead of the app's own (idea: GIT-LINCC's
+  nx789j-hakios-ios26).
 - Metal: PUBG Mobile, Call of Duty: Mobile and Genshin Impact draw again: depth and stencil in two textures, a pass that reads its own
   depth, and shaders of older compilers.
 - The Dynamic Island and the status bar sit 2 points higher, closer to the camera (by lakemonth, #33). A height you set yourself now
   applies to the status bar in apps too.
+- App Store shows Update for installed apps
+- Family icon on the App Store account page matches the others
+- App Store download circle moves from the start
+- Wi-Fi: networks with an odd announcement are no longer left out of the list (a possible fix for 5 GHz at 160 MHz, #32)
+- Waking the phone with a tap or by raising it can no longer leave the side button stuck
+- A storage helper of iOS is no longer started again every 10 seconds
+- Battery usage in Settings, and battery health from the battery's own chip; the first usage can take about 20 minutes to show (by jiuyan660, #37)
+- Wi-Fi: 160 MHz channels, 5 GHz channels 36 to 64, 5 GHz first when both bands share one name, less polling when idle (by jiuyan660, #36)
+- AirPods and Bluetooth headsets control playback: play, pause, next and previous song (by lakemonth, #35)
 
 ## 2026-12-24
 
