@@ -916,7 +916,7 @@ USBEOF
 chmod 755 "$T/bin/usb-autostart.sh"
 { echo "/var/jb/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 if [ -x "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ]; then
-	{ echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	{ echo "/hakios/bin/dropbear -F -E -s -p 22 -r /hakios/etc/ssh/dropbear_ed25519_host_key -D /hakios/etc/ssh &"; echo "/hakios/bin/net_test announce en0 5 &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 fi
 # (AirDrop, 2026-12-18) wifip2pd, the daemon of AirDrop's Wi-Fi link (drivers/board/awdl0.c): Apple's own job, kept apart from
 # the system image's because without the radio it would end and be started again every 10 s. "jbsetup job" hands it to
