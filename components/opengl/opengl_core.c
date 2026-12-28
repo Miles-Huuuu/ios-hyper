@@ -349,7 +349,13 @@ my_glGetString(void *context, GLenum name)
 	const GLubyte *answer;
 
 	enter(context);
+	if (name == 0x8a1e) {           /* (Core Image asks for it: one of Apple's own; not an error of the application's) */
+		keep_errors();
+	}
 	answer = glGetString(name);
+	if (name == 0x8a1e) {
+		(void)glGetError();
+	}
 	say("glGetString(%#x): %.200s\n", name, answer != NULL ? (const char *)answer : "NULL -> \"\"");
 	if (name == 0x1f03 /* GL_EXTENSIONS */ && answer != NULL && context != NULL) {
 		return (const GLubyte *)extension_names(((struct eagl *)context)->api, (const char *)answer);
@@ -727,6 +733,52 @@ my_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, 
 		return;
 	}
 	glReadPixels((GLint)(x * sx), (GLint)(y * sy), width, height, format, type, data);
+}
+
+/*
+ * (2026-12-28, System Check scenekit.gles2.snapshot: the centre (0,0,0,0)) the viewport and the scissor asked back, in the
+ * numbers the application gave: into a (smaller) drawable or a texture as large as one it was told the storage's, and
+ * SceneKit's snapshot read only that much of the picture.
+ */
+static const GLint *
+view_asked(struct eagl *e, GLenum name)
+{
+	const GLint *view = name == 0x0ba2 /* GL_VIEWPORT */ && e->have_viewport ? e->viewport :
+	    name == 0x0c10 /* GL_SCISSOR_BOX */ && e->have_scissor ? e->scissor : NULL;
+	double sx = 1, sy = 1;
+
+	if (view != NULL) {
+		bound_scale(e, &sx, &sy);
+	}
+	return sx == 1 && sy == 1 ? NULL : view;
+}
+
+static void
+my_glGetIntegerv(void *context, GLenum name, GLint *data)
+{
+	const GLint *view;
+
+	enter(context);
+	if (data != NULL && (view = view_asked(context, name)) != NULL) {
+		memcpy(data, view, 4 * sizeof(*data));
+		return;
+	}
+	glGetIntegerv(name, data);
+}
+
+static void
+my_glGetFloatv(void *context, GLenum name, GLfloat *data)
+{
+	const GLint *view;
+
+	enter(context);
+	if (data != NULL && (view = view_asked(context, name)) != NULL) {
+		for (int i = 0; i < 4; i++) {
+			data[i] = (GLfloat)view[i];
+		}
+		return;
+	}
+	glGetFloatv(name, data);
 }
 
 static void
@@ -1229,9 +1281,30 @@ my_initWithAPI_sharegroup(id self, SEL selector, unsigned long api, id sharegrou
 static id
 my_initWithAPI_properties(id self, SEL selector, unsigned long api, id properties)
 {
+	id group = nil;
+
 	(void)selector;
-	(void)properties;
-	return make_context(self, api, nil);
+	/*
+	 * (2026-12-28, System Check coreimage.eagl: black) the properties may name a sharegroup: Core Image makes a context of its
+	 * own beside the application's this way, and draws into a texture the other one made. Known by its class, not by the key.
+	 */
+	if (properties != nil && CFGetTypeID((CFTypeRef)properties) == CFDictionaryGetTypeID()) {
+		CFIndex count = CFDictionaryGetCount((CFDictionaryRef)properties);
+		const void *values[16];
+
+		if (count > 0 && count <= 16) {
+			CFDictionaryGetKeysAndValues((CFDictionaryRef)properties, NULL, values);
+			for (CFIndex i = 0; i < count && group == nil; i++) {
+				for (Class c = object_getClass((id)values[i]); c != NULL; c = class_getSuperclass(c)) {
+					if (c == objc_getClass("EAGLSharegroup")) {
+						group = (id)values[i];
+						break;
+					}
+				}
+			}
+		}
+	}
+	return make_context(self, api, group);
 }
 
 static unsigned long
@@ -1305,6 +1378,7 @@ static struct surface_texture {
 	GLsizei width, height;
 	uint32_t plane;
 	bool invert, drawn_into;
+	struct eagl *drawer;            /* the context drawing into it (another of the sharegroup's, maybe): it reads it back */
 } surface_textures[SURFACE_TEXTURES];
 static pthread_mutex_t surface_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic unsigned surface_textures_made;  /* any at all: the texture hooks look only then */
@@ -1433,11 +1507,18 @@ static struct companion_texture {
 } companion_textures[COMPANION_TEXTURES];
 static pthread_mutex_t companion_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* the two have the same textures: one context, or two of a sharegroup */
+static bool
+same_textures(const struct eagl *a, const struct eagl *b)
+{
+	return a == b || (a != NULL && b != NULL && a->group != nil && a->group == b->group);
+}
+
 static struct companion_texture *
 companion_texture_of(struct eagl *e, GLuint texture)
 {
 	for (unsigned i = 0; i < COMPANION_TEXTURES; i++) {
-		if (companion_textures[i].e == e && companion_textures[i].texture == texture && texture != 0) {
+		if (texture != 0 && companion_textures[i].texture == texture && same_textures(companion_textures[i].e, e)) {
 			return &companion_textures[i];
 		}
 	}
@@ -1794,6 +1875,9 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 			t->drawn_into = true;
 			atomic_fetch_add(&surface_targets, 1);
 		}
+		if (t != NULL) {
+			t->drawer = e;
+		}
 		pthread_mutex_unlock(&surface_lock);
 	}
 	if (atomic_fetch_add(&said, 1) < 24) {
@@ -2076,7 +2160,7 @@ static struct surface_texture *
 surface_texture_of(struct eagl *e, GLuint texture)
 {
 	for (unsigned i = 0; i < SURFACE_TEXTURES; i++) {
-		if (surface_textures[i].e == e && surface_textures[i].texture == texture && texture != 0) {
+		if (texture != 0 && surface_textures[i].texture == texture && same_textures(surface_textures[i].e, e)) {
 			return &surface_textures[i];
 		}
 	}
@@ -2200,7 +2284,7 @@ surfaces_back(struct eagl *e)
 		size_t bytes, row, tight;
 		uint8_t *pixels, *base;
 
-		if (t->e != e || !t->drawn_into || !surface_kind(t->format, t->type, &bytes)) {
+		if (t->drawer != e || !t->drawn_into || !surface_kind(t->format, t->type, &bytes)) {
 			continue;
 		}
 		tight = (size_t)t->width * 4 * (bytes == 8 ? 4 : 1);  /* half floats are read as floats */
@@ -2779,9 +2863,22 @@ my_dealloc(id self, SEL selector)
 		for (unsigned i = 0; i < SURFACE_TEXTURES; i++) {
 			if (surface_textures[i].e == e) {
 				surface_forget(&surface_textures[i]);
+			} else if (surface_textures[i].drawer == e) {
+				if (surface_textures[i].drawn_into) {
+					atomic_fetch_sub(&surface_targets, 1);
+				}
+				surface_textures[i].drawn_into = false;
+				surface_textures[i].drawer = NULL;
 			}
 		}
 		pthread_mutex_unlock(&surface_lock);
+		pthread_mutex_lock(&companion_lock);
+		for (unsigned i = 0; i < COMPANION_TEXTURES; i++) {
+			if (companion_textures[i].e == e) {
+				memset(&companion_textures[i], 0, sizeof(companion_textures[i]));
+			}
+		}
+		pthread_mutex_unlock(&companion_lock);
 		if (thread_current == e) {
 			hakios_gl_make_current(NULL);
 			thread_current = NULL;
