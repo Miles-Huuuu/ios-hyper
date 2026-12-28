@@ -225,6 +225,14 @@ static TUNABLE(uint32_t, gYUV, "fb_yuv", 1);
  */
 static TUNABLE(uint32_t, gLayers, "fb_layers", 0);
 /*
+ * Boot-arg fb_yuvlayer=0 (the default): CoreAnimation is told that this display takes no YCbCr layer
+ * ("IOMFBYUVSupportKey" false: its AppleDisplay::detachable_layer_impl() alone asks for that). The camera's
+ * preview and a video are then blended into the one frame by the GPU, as every other layer is, and the display reads that frame
+ * itself (fb_direct). As layers of their own the CPU converted, scaled and blended them (fb_yuv) at every frame: 85 s of CPU in
+ * 30 with Camera open. fb_yuvlayer=1: not told, as before.
+ */
+static TUNABLE(uint32_t, gYUVLayer, "fb_yuvlayer", 0);
+/*
  * (popsicle, 2026-11-25) A swap names the layers it gives (SWAP_LAYERS_SET) and, of those, the ones it takes away
  * (SWAP_LAYERS_CLEARED): IOMobileFramebufferSwapSetLayer sets a layer's bit in both without a surface, in the first alone with
  * one, and SwapBegin starts with neither. A layer in neither stays on the display as it was. QuartzCore uses that: with
@@ -782,6 +790,9 @@ IOMobileFramebuffer::publishModes(void)
 	setNumber(refresh, "displayRefreshStep", 0);
 	setNumber(refresh, "displayRefreshStepMachTime", 0);
 	setProperty("IOMFBDisplayRefresh", refresh);
+	if (gYUVLayer == 0) {
+		setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
+	}
 	/*
 	 * (popsicle, 2026-12-07, ml2) fb_layers=N: tell CoreAnimation the display has N hardware layers ("IOMFBNumLayers", read with
 	 * the other limits by QuartzCore's windowserver-apple-display.cpp). With 1 it detaches nothing: a video, the camera's preview,
