@@ -236,6 +236,9 @@ tags yet, so the current work is one section.
   decryption set up, a download can authorize the phone as one of your account's five computers
 - Weather's maps, more apps that listen for picture changes at once, and Wi-Fi's place for the location, by jiuyan660
 - GPU memory kept for later is given back when memory runs short, by jiuyan660 (`gpu_ledger=1`, a test: it also counts for each app)
+- OpenGL: SceneKit pictures and ES 3 programs that read what is already drawn work; System Check's GPU page passes in full
+- AirPods open their card from a few centimetres away: this phone hears them weaker than an iPhone does
+- The GPU writes only the colour targets a draw uses (from OneiOS)
 
 ## 2026-12-24
 
