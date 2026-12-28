@@ -149,13 +149,9 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	}
 	if (b->soh_pct > 0 && b->soh_pct <= 100) {
 		number("StateOfHealth", b->soh_pct);
-		if (b->design_uah > 0) {
-			long long nominal_mah = ((long long) (b->design_uah / 1000) * b->soh_pct + 50) / 100;
-			number("NominalChargeCapacity", nominal_mah);
-		} else if (b->full_uah > 0) {
-			number("NominalChargeCapacity", b->full_uah / 1000);
-		}
-	} else if (b->full_uah > 0) {
+		number("MaximumCapacityPercent", b->soh_pct);
+	}
+	if (b->full_uah > 0) {
 		number("NominalChargeCapacity", b->full_uah / 1000);
 	}
 	if (b->design_uah > 0) {
@@ -163,6 +159,47 @@ HakiosBattery::report(const struct hakios_battery_state * b)
 	}
 	if (b->cycles > 0) {
 		setCycleCount((unsigned) b->cycles);
+	}
+	/* powerd validates pack health via AppleSmartBattery's Serial + BatteryData; without
+	 * them it logs "serial=(null) status=0xe00002f0" every 10s and reports 100% health. */
+	{
+		OSString * serial = OSString::withCString("POPSICLE-BAT0001");
+		object("Serial", serial);
+		OSSafeReleaseNULL(serial);
+		OSDictionary * batData = OSDictionary::withCapacity(6);
+		OSNumber * n;
+		if (batData != NULL) {
+			if ((n = OSNumber::withNumber((unsigned long long) (b->design_uah / 1000), 32)) != NULL) {
+				batData->setObject("DesignCapacity", n);
+				n->release();
+			}
+			if (b->full_uah > 0 &&
+			    (n = OSNumber::withNumber((unsigned long long) (b->full_uah / 1000), 32)) != NULL) {
+				batData->setObject("NominalChargeCapacity", n);
+				n->release();
+			}
+			if (b->soh_pct > 0 && b->soh_pct <= 100 &&
+			    (n = OSNumber::withNumber((unsigned long long) b->soh_pct, 32)) != NULL) {
+				batData->setObject("MaximumCapacityPercent", n);
+				n->release();
+			}
+			if (b->cycles > 0 &&
+			    (n = OSNumber::withNumber((unsigned long long) b->cycles, 32)) != NULL) {
+				batData->setObject("CycleCount", n);
+				n->release();
+			}
+			if ((n = OSNumber::withNumber(0x1234ULL, 32)) != NULL) {
+				batData->setObject("AlgoChemID", n);
+				n->release();
+			}
+			serial = OSString::withCString("POPSICLE-BAT0001");
+			if (serial != NULL) {
+				batData->setObject("Serial", serial);
+				serial->release();
+			}
+			object("BatteryData", batData);
+			batData->release();
+		}
 	}
 	if (b->minutes_to_empty >= -1 && b->minutes_to_full >= -1) {
 		/* (battery.c knows at most one of the two at a time) */

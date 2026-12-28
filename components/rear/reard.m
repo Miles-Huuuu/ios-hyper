@@ -465,52 +465,60 @@ telemetry_now_impl(void)
 	t.temp_c = sysctl_get("kern.hakios.battery_temperature_c", 0); t.cycles = sysctl_get("kern.hakios.battery_cycles", 0);
 	int raw_full = sysctl_get("kern.hakios.battery_full_uah", 0);
 	int raw_design = sysctl_get("kern.hakios.battery_design_uah", 0);
-	int soh_pct = sysctl_get("kern.hakios.battery_soh_pct", 0);
+	/* Kernel registers kern.hakios.battery_soh (battery.c:395); _pct was a typo
+	 * that always returned ENOENT and forced the rear display onto the fallback. */
+	int soh_pct = sysctl_get("kern.hakios.battery_soh", 0);
+	if (soh_pct <= 0) {
+		soh_pct = sysctl_get("kern.hakios.battery_soh_pct", 0);
+	}
 	t.minutes_left = sysctl_get("kern.hakios.battery_minutes", -1);
 
-	/* Normalize capacity fields into uAh (handles mAh [1000..25000] and 1/100 uAh [>25M] gauge quirks) */
-	if (raw_full > 25000000) { raw_full /= 100; }
-	else if (raw_full >= 1000 && raw_full <= 25000) { raw_full *= 1000; }
-	if (raw_design > 25000000) { raw_design /= 100; }
-	else if (raw_design >= 1000 && raw_design <= 25000) { raw_design *= 1000; }
-	/* Keep the kernel fuel gauge's real full/design capacity (do NOT overwrite FCC from SOH:
-	 * that hides real cell ageing and disagrees with the main screen's Capacity readout).
-	 * Only clamp when the gauge reports an implausible value, using 64-bit math. */
-	t.soh_pct = (soh_pct >= 1 && soh_pct <= 100) ? soh_pct : 0;
-	if (soh_pct >= 1 && soh_pct <= 100) {
-		if (raw_design <= 0 && raw_full > 0) {
-			raw_design = (int)(((int64_t)raw_full * 100 + soh_pct / 2) / soh_pct);
-		}
-		if (raw_design > 0 && (raw_full <= 0 || raw_full > raw_design + raw_design / 10)) {
-			raw_full = (int)(((int64_t)raw_design * soh_pct + 99) / 100);
-		}
-	} else if (raw_design > 0 && raw_full > raw_design + raw_design / 10) {
-		raw_full = raw_design;
+	/* Normalize capacity fields into uAh (handles mAh [1000..25000] and 1/100 uAh [>25M] gauge quirks),
+	 * with a lower bound to reject percentage-scale junk and 64-bit math to avoid overflow. */
+	int64_t full_uah = (int64_t)raw_full;
+	int64_t design_uah = (int64_t)raw_design;
+	if (full_uah <= 100LL) {
+		full_uah = 0;
+	} else if (full_uah > 25000000LL) {
+		full_uah /= 100LL;
+	} else if (full_uah >= 1000LL && full_uah <= 25000LL) {
+		full_uah *= 1000LL;
 	}
-	t.full_uah = raw_full;
-	t.design_uah = raw_design;
+	if (design_uah <= 100LL) {
+		design_uah = 0;
+	} else if (design_uah > 25000000LL) {
+		design_uah /= 100LL;
+	} else if (design_uah >= 1000LL && design_uah <= 25000LL) {
+		design_uah *= 1000LL;
+	}
+	t.full_uah = (full_uah >= 100000LL && full_uah <= 25000000LL) ? (int)full_uah : 0;
+	t.design_uah = (design_uah >= 100000LL && design_uah <= 25000000LL) ? (int)design_uah : 0;
 
-	/* Reconcile kernel fuel-gauge SOC with IOPS (main-screen status bar) with hysteresis */
+	/* Truncate (not round) the capacity ratio: Apple health uses floor(full/design*100),
+	 * so 6813/7500 mAh reports 90%, not 91%. Guard against an uncalibrated FG 100% mask. */
+	int cap_soh = 0;
+	if (t.full_uah > 0 && t.design_uah > 0) {
+		cap_soh = (int)((int64_t)t.full_uah * 100LL / (int64_t)t.design_uah);
+		if (cap_soh < 1) { cap_soh = 1; }
+		if (cap_soh > 100) { cap_soh = 100; }
+	}
+	if (soh_pct >= 1 && soh_pct <= 100) {
+		t.soh_pct = (soh_pct == 100 && cap_soh >= 50 && cap_soh < 100) ? cap_soh : soh_pct;
+	} else {
+		t.soh_pct = cap_soh;
+	}
+
+	/* Single source of truth: SpringBoard renders IOPS InternalBattery-0 Current Capacity
+	 * directly, so the rear display follows iops_soc 1:1 (no hysteresis lag while charging).
+	 * Only fall back to the kernel DSP SOC when IOPS has no valid reading. */
 	bool sys_valid = (sys_soc >= 0 && sys_soc <= 100) && !(sys_soc == 0 && (iops_soc > 0 || t.vbat_mv > 3200));
-	static int soc_choice = -1; /* 0=IOPS (main screen), 1=kernel DSP SOC */
-	if (iops_soc >= 0 && sys_valid) {
-		int diff = abs(sys_soc - iops_soc);
-		if (soc_choice < 0) {
-			soc_choice = (from_dsp > 0 && diff > 3) ? 1 : 0;
-		} else if (from_dsp > 0 && diff >= 4) {
-			soc_choice = 1;
-		} else if (diff <= 1) {
-			soc_choice = 0;
-		}
-		/* Keep rear screen aligned with main screen unless live DSP gauge shows a sustained >3% lag */
-		t.level = (soc_choice == 1) ? sys_soc : iops_soc;
+	if (iops_soc >= 1 && iops_soc <= 100) {
+		t.level = iops_soc;
 		t.charging = (sys_chg > 0) || iops_chg;
 	} else if (iops_soc >= 0) {
-		soc_choice = 0;
 		t.level = iops_soc;
 		t.charging = iops_chg;
 	} else if (sys_valid) {
-		soc_choice = 1;
 		t.level = sys_soc;
 		t.charging = (sys_chg > 0);
 	}
@@ -2167,7 +2175,14 @@ draw_power(CGContextRef ctx, Telemetry t, bool aod)
 	}
 
 	if (!t.charging) {
-		int health = (t.soh_pct > 0) ? t.soh_pct : ((t.full_uah > 0 && t.design_uah > 0) ? (int)((int64_t)t.full_uah * 100 / t.design_uah) : 0);
+		int cap_health = (t.full_uah > 0 && t.design_uah > 0)
+		    ? (int)((int64_t)t.full_uah * 100LL / (int64_t)t.design_uah) : 0;
+		if (cap_health < 0) { cap_health = 0; }
+		if (cap_health > 100) { cap_health = 100; }
+		int health = (t.soh_pct >= 1 && t.soh_pct <= 100) ? t.soh_pct : cap_health;
+		if (health == 100 && cap_health >= 50 && cap_health < 100) {
+			health = cap_health;
+		}
 		centred(t.level >= 0 ? [NSString stringWithFormat:@"%d", t.level] : @"--", fit_font(@"100", 142, UIFontWeightBold, 260), fg, SAFE_LEFT + 130, 166);
 		centred(@"%", [UIFont systemFontOfSize:44 weight:UIFontWeightSemibold], accent, SAFE_LEFT + 276, 190);
 		CGFloat mx = SAFE_LEFT + 320, mw = SAFE_RIGHT - mx;

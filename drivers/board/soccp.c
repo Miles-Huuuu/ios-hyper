@@ -819,15 +819,15 @@ static uint32_t fastchg_qc12 = 1; /* default 1: single gated 12V probe after QC 
 static uint32_t fastchg_wls_clr = 1; /* default 1: clear latched nu1671 INT_LO/HI during wireless RX mode 1 */
 static uint32_t fastchg_cp = 1; /* default 1: safe 2:1 PPS charge pump (Stage B+ <= 4.8A / ~48W, sc8585 BUS_OCP=0x16=5.4A) */
 static uint32_t fastchg_cp_ma = 4800;
-static uint32_t fastchg_cp4 = 1; /* default 1: 4:1 PPS on pdo6 (5-20V/4A, target ~60-68W, sc8585 BUS_OCP=0x12=4.8A) */
+static uint32_t fastchg_cp4 = 0; /* default 0: 4:1 needs ~18.4V PD APDO; disabled so it cannot disturb 2:1 CP */
 static uint32_t fastchg_cp4_ma = 3950;
 static bool cp_is_4to1;
 static bool cp4_blocked;
 static unsigned btc_hot_cnt;
-static uint32_t fastchg_pps_mv;
+static uint32_t fastchg_pps_mv = 10000; /* default 10V PPS APDO for 2:1 CP (2*Vbat+1.2V ~ 9.6-9.7V) */
 static uint32_t fastchg_pps_ma = 3000;
-static uint32_t fastchg_wls = 1; /* default 1: JEITA/VBUS-guarded soft-stepped wireless ICL (<=1000 mA EPP default) */
-static uint32_t fastchg_wls_ma = 1000;
+static uint32_t fastchg_wls = 1; /* default 1: JEITA/VBUS-guarded soft-stepped wireless ICL (EPP 15W target) */
+static uint32_t fastchg_wls_ma = 1500;
 static bool fastchg_args_parsed;
 
 /* Read-only live charging telemetry for rear-screen power gauge (reard) */
@@ -949,8 +949,8 @@ soccp_fastchg_parse_args(void)
 	PE_parse_boot_argn("fastchg_wls_ma", &fastchg_wls_ma, sizeof(fastchg_wls_ma));
 	if (fastchg_wls_ma < 500) {
 		fastchg_wls_ma = 500;
-	} else if (fastchg_wls_ma > 1500) {
-		fastchg_wls_ma = 1500;
+	} else if (fastchg_wls_ma > 1800) {
+		fastchg_wls_ma = 1800;
 	}
 	if (fastchg_cp_ma > 5000) {
 		fastchg_cp_ma = 5000;
@@ -958,11 +958,11 @@ soccp_fastchg_parse_args(void)
 	if (fastchg_cp4_ma > 4000) {
 		fastchg_cp4_ma = 4000;
 	}
-	if (fastchg_pps_ma > 3000) {
-		fastchg_pps_ma = 3000;
+	if (fastchg_pps_ma > 3500) {
+		fastchg_pps_ma = 3500;
 	}
-	if (fastchg_pps_mv > 9200) {
-		fastchg_pps_mv = 9200;
+	if (fastchg_pps_mv > 10500) {
+		fastchg_pps_mv = 10500;
 	}
 }
 
@@ -1038,6 +1038,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	static unsigned wls_last_log_cnt;
 	static unsigned wls_miss_cnt;
 	static uint32_t wls_icl_cur;
+	static unsigned wls_hold_rounds, wls_step_rounds;
 	static uint32_t peak_mw;
 	static unsigned last_hist_dump_sec;
 	static bool cp_active;
@@ -1108,6 +1109,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		/* Wireless charging soft-stepped ICL: JEITA + VBUS guard (pure wireless only) */
 		if (online != 0) {
 			wls_icl_cur = 0; /* wired path took over (USB plugged on wireless, or wireless removed) */
+			wls_hold_rounds = 0;
+			wls_step_rounds = 0;
 		}
 		if (fastchg_wls && wls_seen && online == 0) {
 			uint32_t cur_icl = 0;
@@ -1120,28 +1123,50 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 					wls_icl_cur = 500;
 				}
 			}
-			/* Hysteresis: rollback at <=8500 mV / >=4380 mV / >=42 C,
-			 * step up only at >=8800 mV / <=4350 mV / <=40 C to avoid oscillation. */
-			bool should_rollback = (vbus_mv < 8500) || (bq_ok && (bmv >= 4380 || btc >= 42));
-			bool safe_step_up = (vbus_mv >= 8800) && (!bq_ok || (bmv <= 4350 && btc <= 40));
-			if (should_rollback) {
+			/* Hysteresis + high-power droop guard:
+			 * hard JEITA/VBUS rollback at <8500 mV / >=4380 mV / >=42 C;
+			 * above 1000 mA also back off one 200 mA step at <9000 mV and hold 20 rounds.
+			 * Step up 500->700->900->1100->1300->1500(target), 2 rounds per step;
+			 * high-power steps (>1000 mA) need >=9500 mV / <=4320 mV / <=39 C. */
+			bool hard_rollback = (vbus_mv < 8500) || (bq_ok && (bmv >= 4380 || btc >= 42));
+			bool droop_rollback = (wls_icl_cur > 1000) && (vbus_mv < 9000);
+			if (hard_rollback) {
 				if (wls_icl_cur > 500) {
 					wls_icl_cur = 500;
+					wls_hold_rounds = 20;
+					wls_step_rounds = 0;
 					(void)mca_write_u8(MCA_PROP_WLS_SUSPEND, 0);
 					(void)mca_write_u32(MCA_PROP_WLS_ICL, 500);
 					say("soccp: wls rollback to 500mA (vbus=%u bmv=%d btc=%d)\n", vbus_mv, bmv, btc);
 				}
-			} else if (safe_step_up && wls_icl_cur < fastchg_wls_ma) {
-				/* Soft step up: 500 -> 700 -> 900 -> fastchg_wls_ma */
-				uint32_t next_step = 0;
-				if (wls_icl_cur < 700) next_step = 700;
-				else if (wls_icl_cur < 900) next_step = 900;
-				else if (wls_icl_cur < fastchg_wls_ma) next_step = fastchg_wls_ma;
-				if (next_step > 0 && next_step <= fastchg_wls_ma) {
-					wls_icl_cur = next_step;
-					(void)mca_write_u8(MCA_PROP_WLS_SUSPEND, 0);
-					(void)mca_write_u32(MCA_PROP_WLS_ICL, wls_icl_cur);
-					say("soccp: wls step up to %umA (target=%u)\n", wls_icl_cur, fastchg_wls_ma);
+			} else if (droop_rollback) {
+				uint32_t next_icl = wls_icl_cur > 700 ? wls_icl_cur - 200 : 500;
+				wls_hold_rounds = 20;
+				wls_step_rounds = 0;
+				(void)mca_write_u8(MCA_PROP_WLS_SUSPEND, 0);
+				(void)mca_write_u32(MCA_PROP_WLS_ICL, next_icl);
+				say("soccp: wls rollback to %umA (droop vbus=%u bmv=%d btc=%d)\n",
+				    next_icl, vbus_mv, bmv, btc);
+				wls_icl_cur = next_icl;
+			} else if (wls_hold_rounds > 0) {
+				wls_hold_rounds--;
+			} else if (wls_icl_cur < fastchg_wls_ma) {
+				bool can_step = (wls_icl_cur <= 1000)
+				    ? ((vbus_mv >= 8800) && (!bq_ok || (bmv <= 4350 && btc <= 40)))
+				    : ((vbus_mv >= 9500) && (!bq_ok || (bmv <= 4320 && btc <= 39)));
+				if (!can_step) {
+					wls_step_rounds = 0;
+				} else if (++wls_step_rounds >= 2) {
+					wls_step_rounds = 0;
+					uint32_t next_step = wls_icl_cur + 200;
+					if (next_step < 700) next_step = 700;
+					if (next_step > fastchg_wls_ma) next_step = fastchg_wls_ma;
+					if (next_step > wls_icl_cur) {
+						wls_icl_cur = next_step;
+						(void)mca_write_u8(MCA_PROP_WLS_SUSPEND, 0);
+						(void)mca_write_u32(MCA_PROP_WLS_ICL, wls_icl_cur);
+						say("soccp: wls step up to %umA (target=%u)\n", wls_icl_cur, fastchg_wls_ma);
+					}
 				}
 			}
 		}
@@ -1188,6 +1213,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			qc12_active = false;
 			qc12_defer_logged = false;
 			wls_icl_cur = 0; /* reset on unplug; re-initialized from live WLS_ICL on next plug */
+			wls_hold_rounds = 0;
+			wls_step_rounds = 0;
 			wls_clr_cnt = 0;
 			wls_last_log_cnt = 0;
 			wls_miss_cnt = 0;
@@ -1281,6 +1308,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		wls_last_log_cnt = 0;
 		wls_miss_cnt = 0;
 		wls_icl_cur = 0;
+		wls_hold_rounds = 0;
+		wls_step_rounds = 0;
 		/* Wireless plug-in must NOT trigger the sc8585 hard reset (REG_RST -> NOT CONFIRMED) */
 		if (online != 0 || pd_type != 0) {
 			hakios_chg_on_plug();
@@ -1694,7 +1723,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				last_fcc_ma = want_fcc_ma;
 			}
 			say("soccp: fastchg: %s icl=%d(->%u was %u) fcc=%d(->%u rb=%u[%d] v=%d t=%d type=%u pd=%u)\n",
-			    pc_usb ? "pc-usb-limit" : "unlock",
+			    w_icl ? (pc_usb ? "pc-usb-limit" : "unlock") : "no-icl",
 			    w_icl, want_icl_ma, icl_ma, w_fcc, want_fcc_ma, fcc_rb, ok_frb, b_mv, b_tc, chg_type, pd_type);
 		}
 		if (pc_changed && pc_usb) {
@@ -1744,11 +1773,21 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 					    target_mv, b_mv, b_tc);
 				}
 			} else if (pps_max > 0 && fastchg_pps_mv >= 5000) {
-				uint32_t pps_req = ((target_mv / 20u) << 16) | (fastchg_pps_ma / 50u);
+				/* 2:1 CP needs >= 2*Vbat + headroom (9606-9726 mV at 4.2 V vbat);
+				 * request the exact dynamic PPS voltage within the APDO ceiling. */
+				uint32_t dyn_mv = (b_mv > 0) ? (uint32_t)(b_mv * 2 + 1200) : target_mv;
+				if (dyn_mv < 8800) { dyn_mv = 8800; }
+				if (dyn_mv > fastchg_pps_mv) { dyn_mv = fastchg_pps_mv; }
+				if (dyn_mv > 10500) { dyn_mv = 10500; }
+				uint32_t pps_ma = fastchg_pps_ma;
+				if (b_mv >= 4350 || b_tc >= 40) {
+					if (pps_ma > 2000) { pps_ma = 2000; }
+				}
+				uint32_t pps_req = ((dyn_mv / 20u) << 16) | (pps_ma / 50u);
 				bool w_pd = mca_write_u32(MCA_PROP_PD_SELECT_PPS, pps_req);
 				hv_requested = w_pd;
 				say("soccp: fastchg: request PPS %u mV/%u mA (v=%d mV t=%d C) -> %d\n",
-				    target_mv, fastchg_pps_ma, b_mv, b_tc, w_pd);
+				    dyn_mv, pps_ma, b_mv, b_tc, w_pd);
 			} else if (fastchg_9v) {
 				bool w_pd = mca_write_u32(MCA_PROP_PD_SET_FIXED_VOLT, 9000);
 				hv_requested = w_pd;
