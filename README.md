@@ -22,6 +22,11 @@ files you have: Apple's iOS download (IPSW) and your own phone's firmware, which
 
 > **WARNING:** A user has reported receiving an account ban after using WeChat. Use WeChat at your own risk.
 
+> **WARNING, Apple Account:** signing in uses made-up device details, not those of a real Apple device, and Apple could lock an
+> account for it. With app decryption set up, downloading from the App Store can also authorize the phone as a computer on your
+> account by itself, and an account has only five of those. If you add the optional signing service (`redwood_nacd`), it presents
+> itself to Apple as a Mac. Use an Apple Account you can afford to lose, and at your own risk.
+
 ## Start here
 
 **[The step-by-step guide](Documentation/ios-hyper-guide.md)**: what you need, how to build, how to install, how to undo.
