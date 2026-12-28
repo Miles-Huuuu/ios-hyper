@@ -227,6 +227,10 @@ tags yet, so the current work is one section.
 - An app that makes a new OpenGL context after closing one no longer draws into the closed one
 - iCloud Photos: a file has a change count, which iOS asks for after a download (the cause was found by jiuyan660; not tested yet)
 - USB and the battery wake the CPU less often while the phone is idle
+- Games: a full-screen game's picture is put on the screen by the GPU too (`fb_applayer=1` for the old way)
+- The graphics driver pauses while it waits for the GPU instead of asking again without end
+- Camera: turning and resizing its picture takes less of the CPU
+- OpenGL: a context can share textures the way Core Image asks for it
 
 ## 2026-12-24
 
