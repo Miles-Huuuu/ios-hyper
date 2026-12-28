@@ -233,6 +233,13 @@ static TUNABLE(uint32_t, gLayers, "fb_layers", 0);
  */
 static TUNABLE(uint32_t, gYUVLayer, "fb_yuvlayer", 0);
 /*
+ * Boot-arg fb_applayer=0 (the default): the same for an application's own picture (a game's CAMetalLayer): "IOMFBMaxSrcPixels"
+ * of 1 x 1, and detachable_layer_impl() refuses every layer larger than that. A game came as a layer of its own under the rest
+ * and the CPU scaled both into the panel's memory at every frame (15 s of CPU in 30 with a game open); now the GPU blends them
+ * and the display reads the frame. fb_applayer=1: not told, as before.
+ */
+static TUNABLE(uint32_t, gAppLayer, "fb_applayer", 0);
+/*
  * (popsicle, 2026-11-25) A swap names the layers it gives (SWAP_LAYERS_SET) and, of those, the ones it takes away
  * (SWAP_LAYERS_CLEARED): IOMobileFramebufferSwapSetLayer sets a layer's bit in both without a surface, in the first alone with
  * one, and SwapBegin starts with neither. A layer in neither stays on the display as it was. QuartzCore uses that: with
@@ -792,6 +799,16 @@ IOMobileFramebuffer::publishModes(void)
 	setProperty("IOMFBDisplayRefresh", refresh);
 	if (gYUVLayer == 0) {
 		setProperty("IOMFBYUVSupportKey", kOSBooleanFalse);
+	}
+	if (gAppLayer == 0) {
+		OSDictionary * most = OSDictionary::withCapacity(2);
+
+		if (most != NULL) {
+			setNumber(most, "MaxSrcBufferWidth", 1);
+			setNumber(most, "MaxSrcBufferHeight", 1);
+			setProperty("IOMFBMaxSrcPixels", most);
+			most->release();
+		}
 	}
 	/*
 	 * (popsicle, 2026-12-07, ml2) fb_layers=N: tell CoreAnimation the display has N hardware layers ("IOMFBNumLayers", read with
