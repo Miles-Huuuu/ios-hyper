@@ -1117,7 +1117,27 @@ done
 echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResourceBundles caches (accounts untouched)" > /dev/console 2>/dev/null || true
 SLRST
 chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+cat > "$T/bin/siri-plugin-list.sh" <<'SIRIPL'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+# Siri keeps lists of its plug-ins and makes them again only when iOS's version changes. Lists made while the system
+# had no plug-ins stay that way for good: Siri then answers questions but can't set a timer or open an app. A list that
+# lacks a plug-in the system has is removed here, before Siri starts, and Siri makes it again.
+P=/System/Library/Assistant
+C=/private/var/mobile/Library/Caches
+check() { # the list, the plug-in's file in the system, its name in the list
+	[ -d "$P/$2" ] && [ -f "$C/$1" ] || return 0
+	grep -q "$3" "$C/$1"
+	[ $? -eq 1 ] || return 0
+	rm -f "$C/$1" && echo "hakios: siri: an outdated plug-in list was removed: $1" > /dev/console 2>/dev/null
+}
+check com.apple.siri.conversationhandlercache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.transformationplugincache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.bundleservicecache.plist Plugins/Applications.assistantBundle Applications.assistantBundle
+exit 0
+SIRIPL
+chmod 755 "$T/bin/siri-plugin-list.sh"
+{ echo "/var/jb/bin/sh /hakios/bin/siri-plugin-list.sh"; echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then

@@ -231,6 +231,7 @@ tags yet, so the current work is one section.
 - The graphics driver pauses while it waits for the GPU instead of asking again without end
 - Camera: turning and resizing its picture takes less of the CPU
 - OpenGL: a context can share textures the way Core Image asks for it
+- Siri opens apps and sets timers and alarms (this needs the iOS system built and written again: it now has Siri's plug-ins)
 
 ## 2026-12-24
 

@@ -74,7 +74,7 @@ Each item has been checked on the developer's phone.
 | Video | H.264 and HEVC played with software decoding (FFmpeg) |
 | Files | The Files app with persistent storage (On My iPhone) and Recently Deleted |
 | Apps | Decrypted IPAs install directly through an option in wiggle mode on the home screen |
-| Siri | Ask by voice and Siri answers out loud, with iOS 27's new look: the light around the screen and the new Siri page in Settings |
+| Siri | Ask by voice and Siri answers out loud, opens apps and sets timers and alarms, with iOS 27's new look: the light around the screen and the new Siri page in Settings |
 | App Store | Apple's own App Store, right on the phone: sign in on Apple's own page, then get, install and update apps with your Apple ID. Apps you already own show the cloud button. The first download asks you to sign in once more; protected apps open with your own decryption key ([guide](Documentation/appleid-setup-guide.md)) |
 | iCloud | Sign in with your Apple ID directly on the phone, on Apple's own sign-in page. Syncing (Notes, Photos) is not there yet |
 
