@@ -661,7 +661,9 @@ struct gpu_kept {
 #define GPU_KEPT_SECONDS        60              /* a buffer not asked for again in so long is let go */
 #define GPU_KEEP_FROM           (256u << 10)    /* bytes: smaller ones are not worth it */
 static TUNABLE(uint32_t, gGPUKeep, "gpu_keep", 1);      /* boot-arg gpu_keep=0 (a test): none kept; gpu_keep=2: kept ones cleared when given again */
-static TUNABLE(uint32_t, gGPULedger, "gpu_ledger", 1);  /* Wave-67: account GPU private BOs to task graphics ledger */
+/* boot-arg gpu_ledger=1 (a test): GPU memory counts for the application that asked for it. Off: a big game then reaches its
+ * memory limit and is ended by iOS, though there is memory left */
+static TUNABLE(uint32_t, gGPULedger, "gpu_ledger", 0);
 static uint64_t gGPULedgerOk, gGPULedgerErr, gGPUJetsamCalls, gGPUJetsamBytes;
 
 #define GPU_MAX_CLIENTS 64
