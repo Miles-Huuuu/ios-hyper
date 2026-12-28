@@ -1077,6 +1077,54 @@ m2RgbToNv12Fast(bool isBGRA, bool dfull, const uint8_t * sp0, uint32_t sw0, uint
 	    sx16, sy16, sw16, sh16, dx0, dy0, dw, dh, xform, abortGen, startGen);
 }
 
+/*
+ * A 32-bit picture into another, any size, turned or flipped: a pixel is one word, and red and blue change places between
+ * BGRA and RGBA. The general loop below gives the same pixels, taken apart and put together again (a game's picture made
+ * the window server spend 10 s of every 30 in it).
+ */
+static bool
+m2Rgb32ToRgb32(const uint8_t * sp0, uint32_t sw0, uint32_t sh0, uint32_t sbpr0, uint8_t * dp0, uint32_t dbpr0,
+    uint64_t sx16, uint64_t sy16, uint64_t sw16, uint64_t sh16, uint32_t dx0, uint32_t dy0, uint32_t dw, uint32_t dh,
+    uint32_t xform, bool swap, bool hasAlpha, uint32_t alpha, const volatile uint32_t * abortGen, uint32_t startGen)
+{
+	bool rot90 = (xform & kM2FlagRotate90) != 0;
+	bool flipH = (xform & kM2FlagFlipH) != 0;
+	bool flipV = (xform & kM2FlagFlipV) != 0;
+	uint64_t stepX = sw16 / (rot90 ? dh : dw);
+	uint64_t stepY = sh16 / (rot90 ? dw : dh);
+	uint32_t keep = hasAlpha ? 0x00ffffffu : 0xffffffffu, set = hasAlpha ? (alpha & 0xffu) << 24 : 0u;
+
+	for (uint32_t y = 0; y < dh; y++) {
+		if (m2Aborted(abortGen, startGen)) {
+			return false;
+		}
+		uint32_t uy = flipV ? (dh - 1u - y) : y;
+		uint32_t * d = (uint32_t *) (dp0 + (size_t) (dy0 + y) * dbpr0) + dx0;
+		/* along a row of the target: the source's x runs, or, turned, its y (downwards unless flipped) */
+		uint64_t step = rot90 ? stepY : stepX;
+		bool back = rot90 ? !flipH : flipH;
+		uint64_t at = (rot90 ? sy16 : sx16) + (back ? (uint64_t) (dw - 1u) * step : 0);
+		uint32_t still = (uint32_t) (((rot90 ? sx16 : sy16) + (uint64_t) uy * (rot90 ? stepX : stepY)) >> 16);
+
+		still = still >= (rot90 ? sw0 : sh0) ? (rot90 ? sw0 : sh0) - 1u : still;
+		step = back ? 0 - step : step;
+		const uint8_t * base = rot90 ? sp0 + (size_t) still * 4u : sp0 + (size_t) still * sbpr0;
+		size_t stride = rot90 ? sbpr0 : 4u;
+		uint32_t last = (rot90 ? sh0 : sw0) - 1u;
+
+		for (uint32_t x = 0; x < dw; x++, at += step) {
+			uint32_t i = (uint32_t) (at >> 16);
+			uint32_t px = *(const uint32_t *) (base + (size_t) (i > last ? last : i) * stride);
+
+			if (swap) {
+				px = (px & 0xff00ff00u) | ((px >> 16) & 0xffu) | ((px & 0xffu) << 16);
+			}
+			d[x] = (px & keep) | set;
+		}
+	}
+	return true;
+}
+
 static IOReturn
 m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, uint8_t * srcRaw,
     MiniIOSurface * dst, uint8_t * dstRaw,
@@ -1191,6 +1239,17 @@ m2ExecuteTransfer(const struct m2scaler_req * req, MiniIOSurface * src, uint8_t 
 		if (!m2RgbToNv12Fast(sfmt == FOURCC('B', 'G', 'R', 'A'), dfull,
 		    sp0, sw0, sh0, sbpr0, dp0, dbpr0, dp1, dw1p, dh1p, dbpr1,
 		    sx16, sy16, sw16, sh16, dx0, dy0, dw, dh, xform, abortGen, startGen)) {
+			return kIOReturnAborted;
+		}
+		return kIOReturnSuccess;
+	}
+
+	/* Fast 32-bit -> 32-bit path: any size, turn and flip (games' pictures, thumbnails). */
+	if ((sfmt == FOURCC('B', 'G', 'R', 'A') || sfmt == FOURCC('R', 'G', 'B', 'A')) &&
+	    (dfmt == FOURCC('B', 'G', 'R', 'A') || dfmt == FOURCC('R', 'G', 'B', 'A')) &&
+	    sbpe0 == 4u && dbpe0 == 4u && (((uintptr_t) sp0 | sbpr0 | (uintptr_t) dp0 | dbpr0) & 3u) == 0u) {
+		if (!m2Rgb32ToRgb32(sp0, sw0, sh0, sbpr0, dp0, dbpr0, sx16, sy16, sw16, sh16, dx0, dy0, dw, dh, xform,
+		    sfmt != dfmt, (req->flags & kM2FlagAlphaOverride) != 0, req->alphaOverride, abortGen, startGen)) {
 			return kIOReturnAborted;
 		}
 		return kIOReturnSuccess;
