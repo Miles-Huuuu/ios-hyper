@@ -289,7 +289,7 @@ extern void glReadPixels(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *)
  * The names iOS's applications look for in GL_EXTENSIONS and Mesa does not list, though they work here:
  *   GL_IMG_texture_compression_pvrtc        (2026-12-07, Jetpack Joyride) every iPhone reads PVRTC and iOS games count on it;
  *                                           the textures are decoded here (my_glCompressedTexImage2D)
- *   GL_APPLE_framebuffer_multisample        (2026-12-27) OpenGL ES 1 and 2's way to a multisampled picture: its two functions
+ *   GL_APPLE_framebuffer_multisample        (2026-12-27) OpenGL ES 2's way to a multisampled picture: its two functions
  *                                           are below (my_glResolveMultisampleFramebufferAPPLE)
  * Not GL_EXT_shader_framebuffer_fetch, which iPhones list too: this Mesa's Vulkan driver cannot do it (a shader that reads
  * gl_LastFragData crashed on a PC).
@@ -329,7 +329,7 @@ extension_names(unsigned long api, const char *mesa)
 		if (!names_have(names, NAME_PVRTC)) {
 			strcat(names, NAME_PVRTC " ");
 		}
-		if (api < 3 && !names_have(names, NAME_MSAA)) {
+		if (api == 2 && !names_have(names, NAME_MSAA)) {
 			strcat(names, NAME_MSAA " ");
 		}
 		names[strlen(names) - 1] = 0;
@@ -747,7 +747,10 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
 			double sx = 1, sy = 1;
 
 			glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
-			glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+			if (type != 0) {        /* (none there: OpenGL ES 1 has an error for it, which the application would get) */
+				glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+				    &name);
+			}
 			say("bind framebuffer %#x -> %u: colour %s %d%s, complete %#x\n", target, framebuffer,
 			    type == GL_RENDERBUFFER ? "renderbuffer" : type == 0x1702 ? "texture" : type == 0 ? "none" : "other", name,
 			    type == GL_RENDERBUFFER && drawable_scale(e, (GLuint)name, &sx, &sy, NULL, NULL) ? " (a DRAWABLE)" : "",
