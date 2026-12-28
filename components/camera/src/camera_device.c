@@ -1194,6 +1194,35 @@ nv12_wb(float Y, float *cb, float *cr)
 	*cr = (R - Y2) / 1.402f + 128;
 }
 
+/*
+ * (2026-12-28) Two neighbouring lines of the source at the picture's width, kept from row to row: a picture larger than its frame
+ * (640x480 into 1654x1240, the preview's) has two or three rows in a row between the same two lines, and the next ones share one.
+ * True: line `which` (0 the upper, 1 the lower) is another now and must be made.
+ */
+struct nv12_two {
+	uint16_t        *line[2], *more[2];     /* (more: a chroma line's Cr) */
+	uint32_t        from;                   /* the upper one's number; UINT32_MAX: none yet */
+};
+
+static unsigned
+nv12_two_at(struct nv12_two *t, uint32_t from)
+{
+	uint32_t was = t->from;
+
+	t->from = from;
+	if (was == from) {
+		return 0;
+	}
+	if (was != UINT32_MAX && (was + 1 == from || was == from + 1)) {
+		uint16_t *line = t->line[0], *more = t->more[0];
+
+		t->line[0] = t->line[1], t->line[1] = line;
+		t->more[0] = t->more[1], t->more[1] = more;
+		return was + 1 == from ? 2 : 1;
+	}
+	return 3;
+}
+
 /* nv12_render()'s rows of an NV12 picture; ya, yb, ca: its change of range */
 static void
 nv12_planes(const struct isp *isp, const struct nv12_src *s, uint8_t *yp, size_t ys, uint8_t *uvp, size_t uvs, uint32_t width,
@@ -1212,6 +1241,8 @@ nv12_planes(const struct isp *isp, const struct nv12_src *s, uint8_t *yp, size_t
 	struct nv12_at *at_c = at_y + width, *at_l = at_c + pairs;
 	uint16_t *a = (uint16_t *)(fr + pairs), *b = a + width, *ab = b + width, *bb = ab + pairs, *ar = bb + pairs, *br = ar + pairs,
 	    *al = br + pairs, *bl = al + pairs;
+	struct nv12_two ty = { { a, b }, { NULL, NULL }, UINT32_MAX }, tc = { { ab, bb }, { ar, br }, UINT32_MAX },
+	    tl = { { al, bl }, { NULL, NULL }, UINT32_MAX };
 	uint8_t range[256];
 	bool as_it_is = ya == 1 && yb == 0;
 	float to_cb[4], to_cr[4], b0 = 128, r0 = 128;
@@ -1249,9 +1280,14 @@ nv12_planes(const struct isp *isp, const struct nv12_src *s, uint8_t *yp, size_t
 		const uint8_t *line = s->y + (size_t)v.from * s->stride;
 		uint8_t *o = yp + (size_t)row * ys;
 
-		nv12_line_y(a, line, at_y, width);
-		nv12_line_y(b, line + s->stride, at_y, width);
-		nv12_between(o, a, b, v.part, width);
+		unsigned anew = nv12_two_at(&ty, v.from);
+
+		for (unsigned k = 0; k < 2; k++) {
+			if (anew & (1u << k)) {
+				nv12_line_y(ty.line[k], line + k * (size_t)s->stride, at_y, width);
+			}
+		}
+		nv12_between(o, ty.line[0], ty.line[1], v.part, width);
 		for (uint32_t x = 0; !as_it_is && x < width; x++) {
 			o[x] = range[o[x]];
 		}
@@ -1263,13 +1299,19 @@ nv12_planes(const struct isp *isp, const struct nv12_src *s, uint8_t *yp, size_t
 			const uint8_t *chroma = s->uv + (size_t)vc.from * s->stride, *beside = s->y + (size_t)vl.from * s->stride;
 			uint8_t *u = uvp + (size_t)(row / 2) * uvs;
 
-			nv12_line_c(ab, ar, chroma, at_c, pairs);
-			nv12_line_c(bb, br, chroma + s->stride, at_c, pairs);
-			nv12_line_y(al, beside, at_l, pairs);
-			nv12_line_y(bl, beside + s->stride, at_l, pairs);
-			nv12_between_f(fb, ab, bb, vc.part, pairs);
-			nv12_between_f(fr, ar, br, vc.part, pairs);
-			nv12_between_f(fy, al, bl, vl.part, pairs);
+			unsigned anew_c = nv12_two_at(&tc, vc.from), anew_l = nv12_two_at(&tl, vl.from);
+
+			for (unsigned k = 0; k < 2; k++) {
+				if (anew_c & (1u << k)) {
+					nv12_line_c(tc.line[k], tc.more[k], chroma + k * (size_t)s->stride, at_c, pairs);
+				}
+				if (anew_l & (1u << k)) {
+					nv12_line_y(tl.line[k], beside + k * (size_t)s->stride, at_l, pairs);
+				}
+			}
+			nv12_between_f(fb, tc.line[0], tc.line[1], vc.part, pairs);
+			nv12_between_f(fr, tc.more[0], tc.more[1], vc.part, pairs);
+			nv12_between_f(fy, tl.line[0], tl.line[1], vl.part, pairs);
 			nv12_colour(u, fy, fb, fr, to_cb, pairs);
 			nv12_colour(u + 1, fy, fb, fr, to_cr, pairs);
 		}
