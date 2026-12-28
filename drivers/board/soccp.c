@@ -826,6 +826,7 @@ static bool cp4_blocked;
 static unsigned btc_hot_cnt;
 static uint32_t fastchg_pps_mv = 10000; /* default 10V PPS APDO for 2:1 CP (2*Vbat+1.2V ~ 9.6-9.7V) */
 static uint32_t fastchg_pps_ma = 3000;
+static uint32_t fastchg_pd_icl_ma = 2000; /* fixed 9V PD without PPS: soft-step buck ICL 1000->1500->2000 mA */
 static uint32_t fastchg_wls = 1; /* default 1: JEITA/VBUS-guarded soft-stepped wireless ICL (EPP 15W target) */
 static uint32_t fastchg_wls_ma = 1500;
 static bool fastchg_args_parsed;
@@ -945,8 +946,14 @@ soccp_fastchg_parse_args(void)
 	PE_parse_boot_argn("fastchg_cp4_ma", &fastchg_cp4_ma, sizeof(fastchg_cp4_ma));
 	PE_parse_boot_argn("fastchg_pps_mv", &fastchg_pps_mv, sizeof(fastchg_pps_mv));
 	PE_parse_boot_argn("fastchg_pps_ma", &fastchg_pps_ma, sizeof(fastchg_pps_ma));
+	PE_parse_boot_argn("fastchg_pd_icl_ma", &fastchg_pd_icl_ma, sizeof(fastchg_pd_icl_ma));
 	PE_parse_boot_argn("fastchg_wls", &fastchg_wls, sizeof(fastchg_wls));
 	PE_parse_boot_argn("fastchg_wls_ma", &fastchg_wls_ma, sizeof(fastchg_wls_ma));
+	if (fastchg_pd_icl_ma < 500) {
+		fastchg_pd_icl_ma = 500;
+	} else if (fastchg_pd_icl_ma > 2500) {
+		fastchg_pd_icl_ma = 2500;
+	}
 	if (fastchg_wls_ma < 500) {
 		fastchg_wls_ma = 500;
 	} else if (fastchg_wls_ma > 1800) {
@@ -1052,6 +1059,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	static uint32_t last_fcc_ma;
 	static unsigned fcc_fails;
 	static bool last_pc_usb;
+	static uint32_t pd_icl_cur;
+	static unsigned pd_icl_hold_rounds, pd_icl_step_rounds;
 	uint32_t online = 0, vbus = 0, ibus = 0, icl = 0, chg_type = 0, chg_sts = 0;
 	uint32_t pd_type = 0, pps_max = 0, pps_cur = 0, wls_icl = 0, wls_curr = 0;
 	uint32_t ovp_vth = 0, pack_vbat = 0, pack_ibat = 0;
@@ -1074,6 +1083,11 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	uint32_t icl_ma = (icl > 50000u) ? (icl / 1000u) : icl;
 	bool plugged = ((ok_vbus && vbus_mv >= 4000) || online != 0);
 	bool edge = (plugged != was_plugged);
+	/* Wireless RX presents online=0, pd=0, vbus>=9500 mV (often type=1/sts=7) before
+	 * nu1671 probe sets wls_seen; detect it here so the wired ICL unlock cannot fire
+	 * a 3000 mA transient on the USB input during wireless attach. */
+	bool wls_attached = (wls_seen && online == 0) ||
+	    (online == 0 && pd_type == 0 && vbus_mv >= 9500 && !soccp_usb_host_connected());
 
 	if (round <= 3 || round % 12 == 0 || edge ||
 	    (vbus_mv > *last_vbus ? vbus_mv - *last_vbus : *last_vbus - vbus_mv) >= 500) {
@@ -1112,7 +1126,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			wls_hold_rounds = 0;
 			wls_step_rounds = 0;
 		}
-		if (fastchg_wls && wls_seen && online == 0) {
+		if (fastchg_wls && wls_attached) {
 			uint32_t cur_icl = 0;
 			(void)mca_read_u32(MCA_PROP_WLS_ICL, &cur_icl);
 			if (wls_icl_cur == 0) {
@@ -1193,6 +1207,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		__atomic_store_n(&soccp_pc_usb_active, 0u, __ATOMIC_RELEASE);
 		__atomic_store_n(&soccp_wls_active, 0u, __ATOMIC_RELEASE);
 		last_pc_usb = false;
+		pd_icl_cur = 0;
+		pd_icl_hold_rounds = 0;
+		pd_icl_step_rounds = 0;
 		if (cp_active) {
 			(void)hakios_cp_enable(false);
 			chg_hist_add("r=%u unplug cp_off", round);
@@ -1310,6 +1327,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		wls_icl_cur = 0;
 		wls_hold_rounds = 0;
 		wls_step_rounds = 0;
+		pd_icl_cur = 0;
+		pd_icl_hold_rounds = 0;
+		pd_icl_step_rounds = 0;
 		/* Wireless plug-in must NOT trigger the sc8585 hard reset (REG_RST -> NOT CONFIRMED) */
 		if (online != 0 || pd_type != 0) {
 			hakios_chg_on_plug();
@@ -1667,7 +1687,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	}
 
 	/* Unlock USB ICL (<=3000 mA on wall chargers; <=500 mA on PC USB hosts/SDP) and JEITA-guarded buck FCC */
-	bool wls_only = (wls_seen && online == 0);
+	bool wls_only = wls_attached;
 	bool pc_usb = !wls_only && soccp_is_pc_usb_host(chg_type, pd_type);
 	__atomic_store_n(&soccp_wls_active, wls_only ? 1u : 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&soccp_pc_usb_active, pc_usb ? 1u : 0u, __ATOMIC_RELEASE);
@@ -1694,6 +1714,60 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 			want_fcc_ma = 3000;
 		}
 
+		bool pd_icl_active = false;
+		if (!pc_usb && !wls_only && online != 0 && pd_type == 11 &&
+		    vbus_mv >= 8000 && !hv_blocked && (pps_max == 0 || fastchg_pps_mv == 0)) {
+			/* Fixed 9V PD without PPS APDO: soft-step main buck ICL 1000->1500->2000 mA,
+			 * with VBUS sag rollback (-250 mA + 20 rounds hold) and JEITA/CV fallback to 1000.
+			 * Strictly gated off PC USB SDP (500 mA) and wireless-only sessions. */
+			uint32_t pd_cap = fastchg_pd_icl_ma;
+			if (pd_cap > want_icl_ma) {
+				pd_cap = want_icl_ma;
+			}
+			if (pd_cap < 1000) {
+				pd_cap = 1000;
+			}
+			if (pd_icl_cur == 0) {
+				pd_icl_cur = (ok_icl && icl_ma >= 1000 && icl_ma <= 2500) ? icl_ma : 1000;
+				pd_icl_hold_rounds = 0;
+				pd_icl_step_rounds = 0;
+			}
+			if (vbus_mv < 8000) {
+				uint32_t next = (pd_icl_cur > 1000) ? (pd_icl_cur - 250) : 1000;
+				if (next < 1000) {
+					next = 1000;
+				}
+				pd_icl_cur = next;
+				pd_icl_hold_rounds = 20;
+				pd_icl_step_rounds = 0;
+				say("soccp: pd icl rollback to %umA (vbus=%u mV)\n", pd_icl_cur, vbus_mv);
+			} else if (batt_ok && (b_tc >= 42 || b_mv >= 4380)) {
+				if (pd_icl_cur != 1000) {
+					pd_icl_cur = 1000;
+					pd_icl_hold_rounds = 20;
+					pd_icl_step_rounds = 0;
+					say("soccp: pd icl rollback to 1000mA (JEITA v=%d mV t=%d C)\n", b_mv, b_tc);
+				}
+			} else if (pd_icl_hold_rounds > 0) {
+				pd_icl_hold_rounds--;
+			} else if (pd_icl_cur < pd_cap) {
+				if (++pd_icl_step_rounds >= 2) {
+					pd_icl_step_rounds = 0;
+					uint32_t next = pd_icl_cur + 500;
+					if (next > pd_cap) {
+						next = pd_cap;
+					}
+					if (next > pd_icl_cur) {
+						pd_icl_cur = next;
+						say("soccp: pd icl step up to %umA (target=%u vbus=%u mV)\n",
+						    pd_icl_cur, pd_cap, vbus_mv);
+					}
+				}
+			}
+			want_icl_ma = pd_icl_cur;
+			pd_icl_active = true;
+		}
+
 		bool pc_changed = (pc_usb != last_pc_usb);
 		bool pc_force_write = (edge || round == 0 || pc_changed);
 		if (pc_changed || !online) {
@@ -1702,7 +1776,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 		bool need_icl = !wls_only && want_icl_ma > 0 &&
 		    (pc_usb
 		        ? (pc_force_write || (ok_icl && icl_ma > want_icl_ma + 50u))
-		        : (ok_icl && (pc_force_write || (icl_ma < 2500 && icl_writes < 3))));
+		        : (ok_icl && (pc_force_write || (pd_icl_active
+		            ? (icl_ma + 50u < want_icl_ma && icl_writes < 16)
+		            : (icl_ma < 2500 && icl_writes < 3)))));
 		bool need_fcc = want_fcc_ma > 0 &&
 		    (edge || round == 0 || want_fcc_ma != last_fcc_ma);
 
@@ -1723,7 +1799,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 				last_fcc_ma = want_fcc_ma;
 			}
 			say("soccp: fastchg: %s icl=%d(->%u was %u) fcc=%d(->%u rb=%u[%d] v=%d t=%d type=%u pd=%u)\n",
-			    w_icl ? (pc_usb ? "pc-usb-limit" : "unlock") : "no-icl",
+			    w_icl ? (pc_usb ? "pc-usb-limit" : (pd_icl_active ? "pd-icl" : "unlock")) : "no-icl",
 			    w_icl, want_icl_ma, icl_ma, w_fcc, want_fcc_ma, fcc_rb, ok_frb, b_mv, b_tc, chg_type, pd_type);
 		}
 		if (pc_changed && pc_usb) {
