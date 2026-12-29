@@ -2259,6 +2259,45 @@ static uint32_t *seen_px, *panel_px;
 static uint32_t *scratch_px, *pan_prev_rot, *pan_curr_rot, *pan_next_rot;
 static CGContextRef seen_ctx, scratch_ctx;
 
+/*
+ * The rear panel's own size (kern.hakios.rear_width, _height): the Xiaomi 17 Pro's is 572 x 904. Everything is drawn for the 17 Pro Max's
+ * 596 x 976 and scaled as it goes out, each pixel weighed from the four around it. On the 17 Pro Max it goes out as drawn.
+ */
+static ssize_t
+panel_write(int fd, const uint32_t *px, size_t bytes, off_t off)
+{
+	static int w = -1, h;
+	static uint32_t *whole, *out;
+
+	if (w < 0) {
+		w = sysctl_get("kern.hakios.rear_width", PANEL_W); h = sysctl_get("kern.hakios.rear_height", PANEL_H);
+		if (w < 2 || h < 2 || w > PANEL_W || h > PANEL_H) { w = PANEL_W; h = PANEL_H; }
+	}
+	if (w == PANEL_W && h == PANEL_H) { return pwrite(fd, px, bytes, off); }
+	if (off < 0 || (size_t)off + bytes > PANEL_BYTES) { errno = EINVAL; return -1; }
+	if (whole == NULL) { whole = calloc(1, PANEL_BYTES); out = calloc((size_t)w * h, 4); }
+	if (whole == NULL || out == NULL) { errno = ENOMEM; return -1; }
+	memcpy((uint8_t *)whole + off, px, bytes);
+	const int first = (int)(off / (PANEL_W * 4)), last = (int)((off + (off_t)bytes - 1) / (PANEL_W * 4));
+	const int y0 = MAX(0, first * h / PANEL_H - 1), y1 = MIN(h, last * h / PANEL_H + 2);
+	for (int y = y0; y < y1; y++) {
+		const uint32_t sy = (uint32_t)((uint64_t)y * (PANEL_H - 1) * 256 / (h - 1)), fy = sy & 255, ya = sy >> 8;
+		const uint32_t *a = whole + (size_t)ya * PANEL_W, *b = whole + (size_t)MIN(ya + 1, (uint32_t)PANEL_H - 1) * PANEL_W;
+		for (int x = 0; x < w; x++) {
+			const uint32_t sx = (uint32_t)((uint64_t)x * (PANEL_W - 1) * 256 / (w - 1)), fx = sx & 255, xa = sx >> 8, xb = MIN(xa + 1, (uint32_t)PANEL_W - 1);
+			uint32_t v = 0;
+			for (int c = 0; c < 32; c += 8) {
+				const uint32_t t = (a[xa] >> c & 255) * (256 - fx) + (a[xb] >> c & 255) * fx;
+				const uint32_t u = (b[xa] >> c & 255) * (256 - fx) + (b[xb] >> c & 255) * fx;
+				v |= ((t * (256 - fy) + u * fy) >> 16) << c;
+			}
+			out[(size_t)y * w + x] = v;
+		}
+	}
+	const size_t row = (size_t)w * 4;
+	return pwrite(fd, out + (size_t)y0 * w, (size_t)(y1 - y0) * row, (off_t)y0 * row) == (ssize_t)((y1 - y0) * row) ? (ssize_t)bytes : -1;
+}
+
 static void
 rotate_cols_into(const uint32_t *src, uint32_t *dst, int cx0, int cx1)
 {
@@ -2296,7 +2335,7 @@ flush_panel_cols(const uint32_t *rot, int cx0, int cx1)
 	const size_t col_bytes = (size_t)PANEL_W * 4;
 	size_t bytes = (size_t)(cx1 - cx0) * col_bytes;
 	off_t off = (off_t)((size_t)cx0 * col_bytes);
-	if (pwrite(rear_fd, rot + (size_t)cx0 * PANEL_W, bytes, off) != (ssize_t)bytes) {
+	if (panel_write(rear_fd, rot + (size_t)cx0 * PANEL_W, bytes, off) != (ssize_t)bytes) {
 		say("write: %s", strerror(errno));
 	}
 }
@@ -2317,12 +2356,12 @@ present_pan_direct(const uint32_t *curr_rot, const uint32_t *other_rot, int offs
 	size_t keep = (size_t)(SEEN_W - offset);
 	if (next_on_right) {
 		size_t b0 = keep * col_bytes, b1 = (size_t)offset * col_bytes;
-		pwrite(rear_fd, curr_rot + (size_t)offset * PANEL_W, b0, 0);
-		pwrite(rear_fd, other_rot, b1, (off_t)b0);
+		panel_write(rear_fd, curr_rot + (size_t)offset * PANEL_W, b0, 0);
+		panel_write(rear_fd, other_rot, b1, (off_t)b0);
 	} else {
 		size_t b0 = (size_t)offset * col_bytes, b1 = keep * col_bytes;
-		pwrite(rear_fd, other_rot + keep * PANEL_W, b0, 0);
-		pwrite(rear_fd, curr_rot, b1, (off_t)b0);
+		panel_write(rear_fd, other_rot + keep * PANEL_W, b0, 0);
+		panel_write(rear_fd, curr_rot, b1, (off_t)b0);
 	}
 }
 
