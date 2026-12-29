@@ -103,7 +103,7 @@ static int rear_power_wanted, rear_brightness_wanted = REAR_BRIGHT_DEFAULT;
 static uint32_t rear_frames;
 static int rear_event;
 static volatile uint32_t rear_wake_gen;
-static int rear_face_gate = 1;                  /* 0 off, 1 strict (FACE_DOWN only), 2 block FACE_UP only */
+static int rear_face_gate;                      /* 0 off (the default), 1 strict (FACE_DOWN only), 2 block FACE_UP only */
 static int rear_face_timeout = 10;              /* seconds of active-wake grace when blocked (0 = always-on, 5..3600) */
 static int rear_panel_active;                   /* read-only: 1 while panel is physically on, 0 when off/gated */
 
@@ -336,14 +336,10 @@ rear_panel_off(void)
 }
 
 static void
-rear_panel_on(int initial_bright)
+rear_panel_on(void)
 {
 	if (rear_dcs(0x11, "sleep out")) {
 		sleep_ms(120);
-		if (initial_bright >= 0) {
-			bool ok = rear_long_dcs(0x51, (uint8_t)(initial_bright >> 8), (uint8_t)initial_bright);
-			say("rear: brightness %d %s (pre-on)\n", initial_bright, ok ? "sent" : "NOT acknowledged");
-		}
 		rear_dcs(0x29, "display on");
 		sleep_ms(20);
 	}
@@ -496,8 +492,8 @@ rear_thread(void *arg, wait_result_t wr_)
 		want_bright = want_bright < 0 ? 0 : want_bright > 4095 ? 4095 : want_bright;
 		if (want_power != power) {
 			if (want_power) {
-				rear_panel_on(want_bright);
-				brightness = want_bright;
+				rear_panel_on();
+				brightness = -1;        /* (sent again after waking) */
 			} else {
 				rear_panel_off();
 			}
@@ -597,7 +593,8 @@ rear_start(void *arg, wait_result_t wr_)
 
 	if (PE_parse_boot_argn("rear_test", &test, sizeof(test)) && test != 0) {
 		rear_test_picture();
-		rear_panel_on(0x0300);
+		rear_panel_on();
+		say("rear: test: brightness 0x0300 %s\n", rear_long_dcs(0x51, 0x03, 0x00) ? "sent" : "NOT acknowledged");
 		rear_power_wanted = 1;
 	} else {
 		rear_panel_off();       /* the bootloader's logo off at every boot; reard turns the panel on with its first picture */
@@ -609,7 +606,7 @@ rear_start(void *arg, wait_result_t wr_)
 	}
 	(void)PE_parse_boot_argn("rear_face_gate", &rear_face_gate, sizeof(rear_face_gate));
 	if (rear_face_gate < 0 || rear_face_gate > 2) {
-		rear_face_gate = 1;
+		rear_face_gate = 0;
 	}
 	(void)PE_parse_boot_argn("rear_face_timeout", &rear_face_timeout, sizeof(rear_face_timeout));
 	if (rear_face_timeout < 0) {

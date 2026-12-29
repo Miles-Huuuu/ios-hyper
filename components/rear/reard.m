@@ -59,6 +59,7 @@
 #define SAFE_W          (SAFE_RIGHT - SAFE_LEFT) /* 533 px */
 #define MUSIC_LEFT      340 /* camera ends at 325 px + 15 px (~10pt) safe breathing margin */
 #define MUSIC_W         598 /* 340..938 — fills usable width right of camera cleanly */
+#define PERF_LOG_FILE   "/private/var/tmp/reard_perf.log"
 
 #define FLIP_FILE       "/var/mobile/Library/Preferences/com.ioshyper.rear.flip"
 #define TOUCH_ALWAYS    "/var/mobile/Library/Preferences/com.ioshyper.rear.touch-always"
@@ -117,6 +118,16 @@ say(const char *format, ...)
 		write(fd, "rear: ", 6);
 		write(fd, line, (size_t)n);
 		close(fd);
+	}
+	if (strncmp(line, "perf:", 5) == 0 || strncmp(line, "music bg:", 9) == 0 || strncmp(line, "lyrics:", 7) == 0 || strncmp(line, "v18:", 4) == 0) {
+		struct stat st;
+		int fl = O_WRONLY | O_CREAT | O_APPEND | O_NONBLOCK;
+		if (stat(PERF_LOG_FILE, &st) == 0 && st.st_size > 65536) { fl = O_WRONLY | O_CREAT | O_TRUNC | O_NONBLOCK; }
+		int pfd = open(PERF_LOG_FILE, fl, 0644);
+		if (pfd >= 0) {
+			write(pfd, line, (size_t)n);
+			close(pfd);
+		}
 	}
 }
 

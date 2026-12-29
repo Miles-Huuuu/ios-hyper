@@ -38,8 +38,10 @@ Taken from the NX789J port of chashaochang on GitHub (at `c864744252b1`), with o
 Public License 2.0 (`LICENSES/other/MPL-2.0`), that project's own licence, file by file:
 
 - `drivers/iokit/MiniM2Scaler.cpp`; the surfaces outside the kernel's own memory in `drivers/iokit/MiniIOSurface.cpp`
-- `components/store/appstore_corner_fix.c`, `components/power/battery_health.m`, `components/power/battery_health_core.h`; the
-  guards against a missing path and a missing CarPlay service in `components/settings/tweak_prefs.m`
+- Edge Back: `components/edgeback/`, `drivers/board/edgeback.c`, `drivers/board/redwood_edgeback_core.h`, `include/board/redwood_edgeback.h`
+- `components/store/appstore_corner_fix.c`, `components/power/battery_health.m`, `components/power/battery_health_core.h`; the way to
+  have AirPods judged near without a U1 chip in `components/bluetooth/airpods_card.m`, and the idea of
+  `components/storage/storage_page.m`; the guards against a missing path and a missing CarPlay service in `components/settings/tweak_prefs.m`
 
 `components/metal/plugin/plugin/mtlb_llvm35_upgrade.c` and `.h` are of the nx789j-hakios-plus contributors, MIT
 (`LICENSES/other/nx789j-hakios-plus.MIT`). The rates kept by the Wi-Fi driver (`external/ath12k/build.sh`, piece 44) follow its
@@ -101,6 +103,7 @@ and patched there; none of their code is kept here, except our patch files, whic
 | UniXNU's Peach Wi-Fi core ([unixnu-wcn7860-wifidriver](https://github.com/u0er/unixnu-wcn7860-wifidriver)) | GPL-2.0-only | `drivers/board/Peach*`, kept here with their own SPDX headers (the radio of the Xiaomi 17 Ultra and of this phone) |
 | [OneiOS](https://github.com/akshaynexus/OneiOS) at `8e4f942e`: its drivers/net/awdl, OneiOSAwdl.cpp and OneiOSAwdlNeighbor.c, themselves from [ios-on-switch-lmao](https://github.com/brunostjohn/ios-on-switch-lmao) (its drivers/SwitchWLAN) | BSD-2-Clause-Patent (those files' own headers), Copyright (c) 2026 akshaynexus and OneiOS contributors, Copyright (C) 2026 Bruno St John | AirDrop's Wi-Fi link: `drivers/board/awdl*.c` and `.h` (the AWDL engine as it is; `awdl0.c` ported to this kernel and radio) and `drivers/iokit/BoardAWDL.cpp`; the licence: [LICENSES/other/BSD-2-Clause-Patent](LICENSES/other/BSD-2-Clause-Patent) |
 | [OneiOS](https://github.com/akshaynexus/OneiOS), runtime/bridges/haptics (akshaynexus), and [Zephyr](https://github.com/zephyrproject-rtos/zephyr)'s CS40L26 driver (Cirrus Logic) | MIT and Apache-2.0 | Ideas and facts, no code: how strength and sharpness are told apart by feel (`drivers/board/haptic_feel.h`), and where the vibration chip's firmware keeps its strength and its buzz (`drivers/board/haptic_cs40l26.c`) |
+| [OneiOS](https://github.com/akshaynexus/OneiOS) at `b8c366fb`: how many colour targets Turnip writes | MIT | `external/turnip/mesa-85fda3b-popsicle.patch` |
 | [metal2vulkan](https://github.com/steelbrain/metal2vulkan) (steelbrain) | GPL-2.0-or-later / LGPL-3.0-or-later | Metal on Vulkan, *fetched* |
 | [iDroid](https://github.com/tiann/iDroid) (its authors), `gpu/patches/metal2vulkan` | GPL-2.0-or-later / LGPL-3.0-or-later, as metal2vulkan | Its metal2vulkan changes, inside `external/metal2vulkan/metal2vulkan-13d88d6e.patch` |
 | [Mesa](https://gitlab.freedesktop.org/mesa/mesa) (Turnip, OSMesa, zink, ir3) | MIT | GPU driver and OpenGL, *fetched* |

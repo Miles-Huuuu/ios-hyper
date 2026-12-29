@@ -411,9 +411,32 @@ hud_hide_now(unsigned gen)
 	}];
 }
 
+// Settings > Xiaomi > Accessibility > Custom Dynamic Island animation: off unless switched on. Apple's own padlock and glyph
+// in the island are what an iPhone shows; this draws over them.
+static BOOL
+hud_wanted(void)
+{
+	static int token = -1;
+	static BOOL on;
+	int changed = 0;
+
+	if (token == -1 && notify_register_check("com.redwood.edgetools/reload", &token) != NOTIFY_STATUS_OK) {
+		token = -1;
+		return NO;
+	}
+	if (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed) {     // (the first time as well)
+		NSNumber *v = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.redwood.edgetools.plist"][@"islandAnimation"];
+		on = [v isKindOfClass:[NSNumber class]] && v.boolValue;
+	}
+	return on;
+}
+
 static void
 hud_set_state(HKFaceHUDState st)
 {
+	if (hud_win == nil ? st == HKFaceHUDHidden || !hud_wanted() : st != HKFaceHUDHidden && !hud_wanted()) {
+		return;
+	}
 	hud_ensure();
 	if (hud_win == nil) {
 		return;
@@ -1376,7 +1399,7 @@ place_glyph(UIView *ring)
 	eyes.lineWidth = width * 1.21;
 	circle.strokeColor = features.strokeColor = eyes.strokeColor = grey;
 	g.hidden = screen_state > 2;
-	if (!g.hidden && [g.layer animationForKey:@"hk_breathe"] == nil) {
+	if (!g.hidden && hud_wanted() && [g.layer animationForKey:@"hk_breathe"] == nil) {
 		CABasicAnimation *br = [CABasicAnimation animationWithKeyPath:@"opacity"];
 		br.fromValue = @(0.48);
 		br.toValue = @(1.0);

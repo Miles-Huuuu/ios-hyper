@@ -7,8 +7,8 @@
 #   $OBJ/redwood_anisetted       the device anisette server on 127.0.0.1:6969 that sapd reads (nx789j
 #                                userland/redwood_anisetted.mm), with apple-auth and Mbed-TLS
 #
-# Sources (fetched): https://github.com/GIT-LINCC/nx789j-hakios-ios26 at 2399474 (its userland/); apple-auth v0.1.3
-# 98c862f (MIT) with nx789j's own patches/apple-auth-store-v1-md.patch (adds the uint64 store_dsid
+# Sources (fetched): https://github.com/GIT-LINCC/nx789j-hakios-ios26 at 64426ec (its userland/, with nx789j-ios27.patch); apple-auth v0.1.6
+# e8d4002 (MIT) with nx789j's own patches/apple-auth-store-v1-md.patch (adds the uint64 store_dsid
 # ProvisioningSession constructor redwood_anisetted uses); Mbed-TLS v3.6.2 (Apache-2.0 OR GPL-2.0-or-later), its
 # release tarball, which carries the generated sources a git checkout does not. Nothing of these projects is kept
 # here. redwood_fpdec needs, on the phone, a FairPlay credential the owner makes once (see the guide); redwood_anisetted
@@ -22,8 +22,8 @@ W=$EXT/redwood
 mkdir -p "$W" "$OBJ"
 AR=$LLVM/llvm-ar
 
-NX_REV=ca565f868acbebb7eaca69a93fb201f3ff9e36de        # nx789j-hakios-ios26 (Phase C zero-VM APNs + NAC + fp_enroll)
-AA_REV=98c862f7bebc8283a9b87f1578e703f0765dc81d        # apple-auth v0.1.3
+NX_REV=64426ec1a394995c97f447dc77f98b1e6725e902        # nx789j-hakios-ios26 (Phase C zero-VM APNs + NAC + fp_enroll)
+AA_REV=e8d4002c6eb51944d5aa05b0f45d035205939e0b        # apple-auth v0.1.6
 MB_VER=3.6.2
 MB_SHA=8b54fb9bcf4d5a7078028e0520acddefb7900b3e66fec7f7175bb5b7d85ccdca
 
@@ -91,7 +91,7 @@ cat > "$AA/include/apple_auth/export.h" <<'EOF'
 #endif
 #endif
 EOF
-AA_SRCS="adi/core adi/key_derivation adi/file_key/mutation adi/state adi/otp adi/mac adi/android adi/parameters adi/provisioning adi/provisioning/mixer adi/provisioning/seed api/c_api crypto/crypto crypto/session_crypto crypto/srp sap/session sap/certificate store/core"
+AA_SRCS="adi/core adi/key_derivation adi/file_key/mutation adi/state adi/otp adi/mac adi/android adi/ios adi/parameters adi/provisioning adi/provisioning/mixer adi/provisioning/seed api/c_api crypto/crypto crypto/session_crypto crypto/srp sap/session sap/certificate store/core"
 AAOBJ=$W/apple-auth-obj; rm -rf "$AAOBJ"; mkdir -p "$AAOBJ"
 for s in $AA_SRCS; do
 	$CXX -fvisibility=hidden -fvisibility-inlines-hidden -DAPPLE_AUTH_STATIC_DEFINE \

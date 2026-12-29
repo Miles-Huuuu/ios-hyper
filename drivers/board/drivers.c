@@ -24,10 +24,9 @@
 #include "board.h"
 #include "kconfig.h"                    /* (the configuration: CONFIG_NAME 1 or 0, tools/gen_headers.py) */
 #include "log.h"
-#include "scm.h" /* read-only Stage 2a smcinvoke availability probe (opt-in smci_probe=1) */
+#include "scm.h"                        /* read-only Stage 2a smcinvoke availability probe (opt-in smci_probe=1) */
 
 extern void hakios_bt_uart_init(void);
-extern void hakios_fairplay_init(void);       /* bsd/dev/hakios_fairplay.c */
 extern void hakios_scmi_perf_init(void);
 extern void hakios_prof_start(void);            /* osfmk/arm64/prof.c */
 extern void hakios_rear_init(void);             /* bsd/dev/board/rear.c */
@@ -38,6 +37,7 @@ extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_peach_init(void);            /* bsd/dev/board/nw.c */
 extern void hakios_cam8_init(void);             /* bsd/dev/board/camera_sm8850.c */
 extern void hakios_haptic_cs40l26_init(void);   /* bsd/dev/board/haptic_cs40l26.c */
+extern void hakios_ir_init(void);               /* bsd/dev/board/ir.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -75,7 +75,6 @@ touch_controller_init(void)
 	}
 }
 
-
 /*
  * (popsicle Stage 2a) Opt-in, strictly read-only SCM_IS_CALL_AVAILABLE probe for
  * SM8850 QTEE/SMCInvoke calls required by goodix_us2 (gfus_v1). Zero state writes,
@@ -110,11 +109,16 @@ hakios_smci_probe(void)
 		{ "PAS_INIT_IMAGE",    SCM_SIP | SCM_PAS_INIT_IMAGE },
 		{ "PAS_AUTH_RESET",    SCM_SIP | SCM_PAS_AUTH_AND_RESET },
 		{ "SHM_ENABLE",        SCM_SIP | SCM_CALL(0x0c, 0x1c) },
+		{ "SHM_DELETE",        SCM_SIP | SCM_CALL(0x0c, 0x1d) },
 		{ "SHM_CREATE",        SCM_SIP | SCM_CALL(0x0c, 0x1e) },
+		{ "WAITQ_GET",         SCM_SIP | SCM_CALL(0x24, 0x03) },
+		{ "WAITQ_GET_64",      SCM_64 | SCM_SIP | SCM_CALL(0x24, 0x03) },
+		{ "WAITQ_GET_FAST",    SCM_FAST | SCM_64 | SCM_SIP | SCM_CALL(0x24, 0x03) },
 		{ "QSEOS_DEREG_LID",   (0x32ull << 24) | SCM_CALL(0x02, 0x02) },
 		{ "SMCINVOKE_LEGACY",  (0x32ull << 24) | SCM_CALL(0x06, 0x00) },
 		{ "SMCINVOKE_CB_RSP",  (0x32ull << 24) | SCM_CALL(0x06, 0x01) },
 		{ "SMCINVOKE",         (0x32ull << 24) | SCM_CALL(0x06, 0x02) },
+		{ "INVOKE_ACK_DB",     (0x32ull << 24) | SCM_CALL(0x06, 0x06) },
 		{ "SIP_INVOKE_6_2",    SCM_SIP | SCM_CALL(0x06, 0x02) },
 	};
 	for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
@@ -136,7 +140,6 @@ hakios_drivers_init(void)
 	/* what everything else reads */
 	hakios_input_init();           /* /dev/hakios-touch: the queue every source of touches and keys feeds */
 	hakios_hid_init();             /* /dev/hakios-hid: the HID devices programs make (board/hid.c, MiniIOHIDResource.cpp) */
-	hakios_fairplay_init();        /* /dev/hakios_fp: in-kernel transparent FairPlay apple_protect_pager */
 	hakios_board_init();            /* which board this is and what it has, in the log (board/board.c) */
 
 	/* the processor */
@@ -228,7 +231,9 @@ hakios_drivers_init(void)
 	hakios_vbat_init();  /* boot-arg vbat=1: popsicle's battery level from its voltage (after the buttons' SPMI lock exists) */
 	hakios_usbmux_init(); /* SM8850 DWC3 Apple Mode 1 (0x05AC:0x12A8) /dev/hakios-usbmux */
 	hakios_soccp_init(); /* boot-arg soccp=1: popsicle's SoCCP GLINK/battmgr probe (opt-in) */
-	hakios_smci_probe(); /* boot-arg smci_probe=1: read-only SM8850 SMCInvoke probe (opt-in) */
+	hakios_smci_probe(); /* boot-arg smci_probe=1: read-only SM8850 SMCInvoke availability probe (opt-in) */
+	hakios_qtee_sm8850_init(); /* boot-arg gfus_probe=1|2: read-only SM8850 QTEE/gfus_v1 probe (opt-in) */
+	hakios_ir_init(); /* SM8850 QUP1 SE0 /dev/hakios-ir (lazy; disable via ir=0) */
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}

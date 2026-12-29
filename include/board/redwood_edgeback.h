@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: MPL-2.0 */
 /*
  * redwood_edgeback.h -- Kernel/userspace ABI for NX789J Android-style global edge-back gesture.
  *
@@ -12,9 +13,7 @@
 #ifdef KERNEL
 #include <sys/ioccom.h>
 #else
-#if defined(__APPLE__) || defined(__linux__)
 #include <sys/ioctl.h>
-#endif
 #endif
 
 #define RW_EB_DEVICE                    "/dev/redwood-edgeback"
@@ -97,7 +96,7 @@ struct rw_edgeback_context {
 	uint32_t version;                       /* RW_EB_ABI_VERSION */
 	uint32_t orientation;                   /* RW_EB_ORIENT_* */
 	uint32_t flags;                         /* RW_EB_CTX_* */
-	uint32_t reserved;
+	uint32_t zones;                         /* sides left alone: redwood_edgeback_zones.h */
 };
 
 struct rw_edgeback_ui_event {
@@ -165,7 +164,6 @@ _Static_assert(sizeof(struct rw_edgeback_synth_req) == 8u, "rw_edgeback_synth_re
 #define RW_EB_IOC_SET_CONTEXT           _IOW('E', 3, struct rw_edgeback_context)
 #define RW_EB_IOC_GET_STATS             _IOR('E', 4, struct rw_edgeback_stats)
 #define RW_EB_IOC_TEST_SYNTH            _IOW('E', 5, struct rw_edgeback_synth_req)
-#define RW_EB_IOC_RETURN_HOME           _IOW('E', 6, struct rw_edgeback_synth_req)
 #endif
 
 #ifdef KERNEL

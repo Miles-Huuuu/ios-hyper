@@ -627,13 +627,50 @@ hk_trigger_lock_sleep(void)
 	say("hakios: SpringBoard: lockscreen double-tap fired, but no lock-button selector found\n");
 }
 
+/* Settings > Xiaomi > Accessibility > Double tap to turn off screen when device is locked: off unless switched on (an iPhone does not do this) */
+static bool
+double_tap_wanted(void)
+{
+	static int token = -1;
+	static bool on;
+	int changed = 0;
+
+	if (token == -1 && notify_register_check("com.redwood.edgetools/reload", &token) != NOTIFY_STATUS_OK) {
+		token = -1;
+		return false;
+	}
+	if (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed) {     /* (the first time as well) */
+		static UInt8 file[8192];
+		int fd = open("/var/mobile/Library/Preferences/com.redwood.edgetools.plist", O_RDONLY | O_CLOEXEC);
+		ssize_t n = fd >= 0 ? read(fd, file, sizeof(file)) : 0;
+
+		on = false;
+		if (fd >= 0) {
+			close(fd);
+		}
+		CFDataRef data = n > 0 ? CFDataCreate(NULL, file, n) : NULL;
+		CFPropertyListRef d = data != NULL ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+		if (d != NULL && CFGetTypeID(d) == CFDictionaryGetTypeID()) {
+			CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)d, CFSTR("doubleTapSleep"));
+			on = v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID() && CFBooleanGetValue((CFBooleanRef)v);
+		}
+		if (d != NULL) {
+			CFRelease(d);
+		}
+		if (data != NULL) {
+			CFRelease(data);
+		}
+	}
+	return on;
+}
+
 static void
 my_app_send_event(id self, SEL _cmd, id event)
 {
 	if (orig_app_send_event != NULL) {
 		orig_app_send_event(self, _cmd, event);
 	}
-	if (event == nil || !hk_is_ui_locked()) return;
+	if (event == nil || !double_tap_wanted() || !hk_is_ui_locked()) return;
 	/* UIEventTypeTouches == 0 */
 	SEL type_sel = sel_registerName("type");
 	if (!class_respondsToSelector(object_getClass(event), type_sel)) return;

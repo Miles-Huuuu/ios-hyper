@@ -44,6 +44,8 @@
  * is as far from the list as Apple's: that is read from the list's layout now. Before, a rounded view was looked for to copy,
  * none was ever found on iOS 27, and fixed numbers were used (16 pt from the sides, 24 pt apart): a little too wide and too far.
  */
+#import "ir_remote_vc.h"
+#import "diag_vc.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -599,7 +601,7 @@ static NSString *
 rear_option_str(NSString *key, NSString *otherwise)
 {
 	id v = [NSDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE][key];
-	return ([v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0) ? (NSString *)v : otherwise;
+	return [v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0 ? v : otherwise;
 }
 
 static void
@@ -611,8 +613,18 @@ rear_option_set_str(NSString *key, NSString *val)
 	say(@"rear settings: %@ = %@", key, val);
 }
 
+static void
+rear_option_set_val(NSString *key, id val)
+{
+	if (val == nil) { return; }
+	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE] ?: [NSMutableDictionary dictionary];
+	d[key] = val;
+	[d writeToFile:REAR_OPTIONS_FILE atomically:YES];
+	say(@"rear settings: %@ = %@", key, val);
+}
+
 typedef NS_ENUM(NSInteger, HKRearPage) {
-	HKRearMain, HKRearManage, HKRearNotes, HKRearAlwaysOn, HKRearShot, HKRearAbout, HKRearCamera, HKAccess, HKRearBrightness /* (an icon only) */
+	HKRearMain, HKRearManage, HKRearNotes, HKRearAlwaysOn, HKRearShot, HKRearAbout, HKRearCamera, HKAccess, HKRearFrontAod, HKRearBrightness /* (an icon only) */
 };
 
 // the pictures of the rows, drawn: sizes are parts of the icon's side
@@ -721,6 +733,9 @@ rear_icon(HKRearPage page)
 		case HKRearBrightness:
 			symbol(@"sun.max.fill", 0.62, 0.5, 0.5, 0);
 			break;
+		case HKRearFrontAod:
+			symbol(@"moon.stars.fill", 0.56, 0.5, 0.5, 0);
+			break;
 		}
 	}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
 }
@@ -738,6 +753,7 @@ rear_title(HKRearPage page)
 	case HKRearAbout: return zh ? @"关于背屏" : @"About rear display";
 	case HKRearCamera: return zh ? @"相机" : @"Camera";
 	case HKAccess: return zh ? @"辅助功能" : @"Accessibility";
+	case HKRearFrontAod: return zh ? @"息屏显示" : @"Always-On Display";
 	case HKRearBrightness: return zh ? @"亮度" : @"Brightness";
 	}
 	return @"";
@@ -764,7 +780,7 @@ line_color(BOOL faint)
 	}];
 }
 
-typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKDrawPages };
+typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKDrawPages, HKDrawFrontAod };
 
 @interface HKBackView : UIView
 @property (nonatomic) HKDrawing drawing;
@@ -896,6 +912,17 @@ typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKD
 			[[UIColor colorWithWhite:(isLight ? 0.25 : 0.92) alpha:0.55] setFill];
 			[box(0.448, 0.752, 0.552, 0.770, 0.005) fill];
 		}
+	} else if (_drawing == HKDrawFrontAod) {
+		[[UIColor colorWithRed:0.04 green:0.04 blue:0.05 alpha:1] setFill];
+		[box(0.28, 0.08, 0.72, 0.92, 0.09) fill];
+		[[UIColor colorWithWhite:0.35 alpha:0.8] setStroke];
+		UIBezierPath *f = box(0.28, 0.08, 0.72, 0.92, 0.09);
+		f.lineWidth = 0.016 * z; [f stroke];
+		[[UIColor colorWithWhite:0.86 alpha:1] setFill];
+		[box(0.39, 0.24, 0.61, 0.31, 0.015) fill];
+		[[UIColor colorWithWhite:0.55 alpha:0.9] setFill];
+		[box(0.42, 0.19, 0.58, 0.218, 0.008) fill];
+		[box(0.45, 0.36, 0.55, 0.39, 0.01) fill];
 	} else {
 		body(0, 0, 1, 1, 0.0252, 0.19, NO);
 		[[faint colorWithAlphaComponent:0.6] setFill];
@@ -1412,6 +1439,10 @@ push_ours(UIViewController *from, UIViewController *page)
 		[self row:_zh ? @"返回手势" : @"Back gesture" on:edge_back_on() changed:^(BOOL on) { edge_back_set(on); }],
 		[self row:_zh ? @"悬浮球" : @"Quick ball" on:edge_tool_on(@"quickBall") changed:^(BOOL on) { edge_tool_set(@"quickBall", on); }],
 		[self row:_zh ? @"侧边工具箱" : @"Side toolbox" on:edge_tool_on(@"sideToolbox") changed:^(BOOL on) { edge_tool_set(@"sideToolbox", on); }],
+	] header:nil footer:nil], [self group:@[
+		[self row:_zh ? @"锁屏时双击熄灭屏幕" : @"Double tap to turn off screen when device is locked" on:edge_tool_on(@"doubleTapSleep") changed:^(BOOL on) { edge_tool_set(@"doubleTapSleep", on); }],
+	] header:nil footer:nil], [self group:@[
+		[self row:_zh ? @"自定义灵动岛动画" : @"Custom Dynamic Island animation" on:edge_tool_on(@"islandAnimation") changed:^(BOOL on) { edge_tool_set(@"islandAnimation", on); }],
 	] header:nil footer:nil] ];
 }
 
@@ -1440,6 +1471,42 @@ push_ours(UIViewController *from, UIViewController *page)
 	    [self group:rows header:nil footer:nil] ];
 }
 
+- (NSArray<HKGroup *> *)frontAodGroups
+{
+	BOOL zh = _zh;
+	NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE];
+	int style = dict[@"frontAodStyle"] != nil ? [dict[@"frontAodStyle"] intValue] : 0;
+	HKRow *on = [self row:zh ? @"旧版自绘息屏（备用）" : @"Legacy mock AOD" on:rear_option(@"legacyFrontAod", NO) changed:^(BOOL v) {
+		rear_option_set(@"legacyFrontAod", v);
+		rear_sysctl_set("hw.backlight.aod", v ? 1 : 0);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	HKRow *stRow = [self row:zh ? @"时钟样式" : @"Clock style" value:style of:@[ @0, @1 ] text:^NSString *(int s) {
+		return s == 1 ? (zh ? @"双层大字" : @"Stacked") : (zh ? @"经典横排" : @"Classic");
+	} chosen:^(int s) {
+		rear_option_set_val(@"frontAodStyle", @(s));
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	HKRow *bat = [self row:zh ? @"显示电量与充电状态" : @"Show battery" on:rear_option(@"frontAodBattery", YES) changed:^(BOOL v) {
+		rear_option_set(@"frontAodBattery", v);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	HKRow *mus = [self row:zh ? @"显示正在播放" : @"Show Now Playing" on:rear_option(@"frontAodMusic", YES) changed:^(BOOL v) {
+		rear_option_set(@"frontAodMusic", v);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	HKRow *smart = [self row:zh ? @"口袋与反扣自动灭屏" : @"Hide when covered" on:rear_option(@"frontAodSmartOff", YES) changed:^(BOOL v) {
+		rear_option_set(@"frontAodSmartOff", v);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
+	return @[
+		[self drawing:HKDrawFrontAod text:zh ? @"锁屏后在正面屏幕以柔和低亮度显示时间与状态，内置防烧屏位移；轻点、抬腕或按电源键即可唤醒。"
+		                                      : @"Shows time and status softly while locked with burn-in pixel shift. Tap, raise, or press power to wake."],
+		[self group:@[ on ] header:nil footer:nil],
+		[self group:@[ stRow, bat, mus, smart ] header:zh ? @"显示内容与保护" : @"Display & Protection" footer:nil],
+	];
+}
+
 - (void)build
 {
 	switch (_page) {
@@ -1453,6 +1520,7 @@ push_ours(UIViewController *from, UIViewController *page)
 	case HKRearAlwaysOn: _groups = [self alwaysOnGroups]; break;
 	case HKRearShot: _groups = [self shotGroups]; break;
 	case HKRearAbout: _groups = [self aboutGroups]; break;
+	case HKRearFrontAod: _groups = [self frontAodGroups]; break;
 	case HKAccess: _groups = [self accessGroups]; break;
 	default: _groups = [self mainGroups]; break;
 	}
@@ -1531,13 +1599,30 @@ push_ours(UIViewController *from, UIViewController *page)
 
 // ---------- Xiaomi ----------
 
-typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartAccess };
+typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartFrontAod, HKPartAccess, HKPartIR, HKPartDiag };
+
+static UIImage *
+xiaomi_tool_icon(UIColor *bg, NSString *symbolName)
+{
+	const CGFloat z = REAR_ICON_PT;
+	return [[[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(z, z)] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+		(void)c;
+		[bg setFill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, z, z) cornerRadius:0.235 * z] fill];
+		UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:0.56 * z weight:UIImageSymbolWeightMedium];
+		UIImage *s = [[UIImage systemImageNamed:symbolName withConfiguration:cfg]
+		    imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+		if (s) {
+			[s drawInRect:CGRectMake((z - s.size.width) / 2, (z - s.size.height) / 2, s.size.width, s.size.height)];
+		}
+	}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
 
 @interface HKXiaomiController : UITableViewController
 @end
 
 @implementation HKXiaomiController {
-	NSArray<NSArray<NSNumber *> *> *_parts;         // the groups, and the rows in each
+	NSArray<NSArray<NSNumber *> *> *_parts;
 	BOOL _zh;
 }
 
@@ -1550,12 +1635,21 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 		if (rear_sysctl_get("kern.hakios.rear_face_gate", -1) >= 0) {
 			[pages addObjectsFromArray:@[ @(HKPartRear), @(HKPartCamera) ]];
 		}
+		if (rear_sysctl_get("hw.backlight.aod", -1) >= 0) {
+			[pages addObject:@(HKPartFrontAod)];
+		}
 		if (rear_sysctl_get("hw.nx789j_edgeback_enable", -1) >= 0) {
 			[pages addObject:@(HKPartAccess)];
 		}
 		if (pages.count != 0) {
 			[parts addObject:pages];
 		}
+		NSMutableArray *tools = [NSMutableArray array];
+		if (access("/dev/hakios-ir", F_OK) == 0 || access("/hakios/bin/irtool", X_OK) == 0) {
+			[tools addObject:@(HKPartIR)];
+		}
+		[tools addObject:@(HKPartDiag)];
+		[parts addObject:tools];
 		_parts = parts;
 		_zh = chinese();
 	}
@@ -1596,14 +1690,25 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 		break;
 	case HKPartRear:
 	case HKPartCamera:
+	case HKPartFrontAod:
 	case HKPartAccess: {
 		HKPart part = [self part:indexPath];
-		HKRearPage page = part == HKPartCamera ? HKRearCamera : part == HKPartAccess ? HKAccess : HKRearMain;
+		HKRearPage page = part == HKPartCamera ? HKRearCamera : part == HKPartFrontAod ? HKRearFrontAod : part == HKPartAccess ? HKAccess : HKRearMain;
 		cell.textLabel.text = rear_title(page);
 		cell.imageView.image = rear_icon(page);
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		break;
 	}
+	case HKPartIR:
+		cell.textLabel.text = _zh ? @"红外遥控" : @"IR Remote";
+		cell.imageView.image = xiaomi_tool_icon([UIColor colorWithRed:0.96 green:0.46 blue:0.16 alpha:1], @"dot.radiowaves.left.and.right");
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		break;
+	case HKPartDiag:
+		cell.textLabel.text = _zh ? @"诊断与日志" : @"Diagnostics & Logs";
+		cell.imageView.image = xiaomi_tool_icon([UIColor colorWithRed:0.16 green:0.68 blue:0.48 alpha:1], @"waveform.path.ecg");
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		break;
 	}
 	return cell;
 }
@@ -1621,8 +1726,17 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 	case HKPartCamera:
 		push_ours(self, [[HKRearController alloc] initWithPage:HKRearCamera]);
 		break;
+	case HKPartFrontAod:
+		push_ours(self, [[HKRearController alloc] initWithPage:HKRearFrontAod]);
+		break;
 	case HKPartAccess:
 		push_ours(self, [[HKRearController alloc] initWithPage:HKAccess]);
+		break;
+	case HKPartIR:
+		push_ours(self, [[HKIRRemoteController alloc] initWithChinese:_zh]);
+		break;
+	case HKPartDiag:
+		push_ours(self, [[HKDiagController alloc] initWithChinese:_zh]);
 		break;
 	default:
 		break;

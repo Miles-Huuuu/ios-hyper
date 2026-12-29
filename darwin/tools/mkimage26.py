@@ -114,7 +114,6 @@ METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPS
 # replayer)
 METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Library/PrivateFrameworks/Espresso.framework/',
                   'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNDArray.framework/',
-                  'System/Library/Frameworks/MetalPerformanceShaders.framework/Frameworks/MPSNeuralNetwork.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
 
@@ -125,7 +124,7 @@ def pruned(rel):
         return app.endswith('PosterApp.app') or app[:-len('.app')] in PRUNED_APPS
     if rel.startswith(PRUNED_PATHS):
         return True
-    if rel.startswith(PRUNED_METALLIB_DIRS) and rel.endswith('.metallib'):
+    if rel.startswith(PRUNED_METALLIB_DIRS) and rel.endswith('_archive_bin.metallib'):
         return True
     if rel.startswith(PRUNED_FRAMEWORK_RESOURCES) and not rel.endswith('/Info.plist'):
         return True
