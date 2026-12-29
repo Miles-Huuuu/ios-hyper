@@ -37,7 +37,7 @@ fetch() { # fetch URL SHA256 FILE
 	echo "$2  $W/$3" | sha256sum -c --quiet - || { echo "ssh.sh: $3 is not the file this script was written for" >&2; exit 1; }
 }
 fetch "$DROPBEAR_URL" "$DROPBEAR_SHA256" "$DROPBEAR.tar.bz2"
-fetch "$MKSH_URL" "$MKSH_SHA256" "$MKSH.tgz"
+fetch "$MKSH_URL" "$MKSH_SHA256" "$MKSH-github.tgz"     # (its own name: "$MKSH.tgz" may be the mirbsd.org file of an earlier build)
 
 # the cross compiler as configure wants it: one command, the flags with it
 # (the libraries' compiler and linker, env.sh: arm64e through ld64, or arm64 named arm64e by pac_strip)
@@ -82,7 +82,7 @@ done
 # ---- mksh: /hakios/bin/sh -----------------------------------------------------------------------------
 rm -rf "$W/mksh"
 mkdir -p "$W/mksh"
-tar -xzf "$W/$MKSH.tgz" -C "$W/mksh" --strip-components=1
+tar -xzf "$W/$MKSH-github.tgz" -C "$W/mksh" --strip-components=1
 (cd "$W/mksh" && CC="$CROSS" CFLAGS=-O2 TARGET_OS=Darwin sh Build.sh -r > build.log 2>&1) || { tail -20 "$W/mksh/build.log" >&2; exit 1; }
 pac_strip "$W/mksh/mksh" "$OBJ/sh"
 

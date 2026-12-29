@@ -255,6 +255,13 @@ tags yet, so the current work is one section.
 - Two SIMs: each has its own ICCID and carrier name in About, and the Phone app can call from either
 - Sound of calls on SIM 2 (not confirmed on a phone yet)
 
+## 2026-12-29
+
+- Apple Account sign-in no longer goes through an address that exists only on one network (#52, csca-668)
+- Bluetooth no longer crashes at the start on some builds (#52, csca-668)
+- A long system install keeps going when the USB connection drops (#52, csca-668)
+- A fresh build makes the pieces for screen recording, Siri and sign-in by itself (#53)
+
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
 ### For whoever brings up a phone

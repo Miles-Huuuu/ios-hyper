@@ -130,8 +130,10 @@ step_dyld() {
 }
 
 step_libraries() {
-	# inj26.sh links openh264 (libhakios-videodec); build it first on a clean tree
+	# inj26.sh links these two, so they come first: openh264 (screen recording), and redwood (Siri's answers, and the
+	# Apple Account sign-in of the small image)
 	[ -f "$EXT/openh264/prefix/lib/libopenh264.a" ] || bash "$REPO/external/openh264/build.sh"
+	[ -f "$OBJ/redwood_anisetted" ] || bash "$REPO/external/redwood/build.sh"
 	bash "$REPO/darwin/userland/inj26.sh"
 }
 

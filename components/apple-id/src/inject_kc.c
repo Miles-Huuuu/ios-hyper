@@ -21,10 +21,8 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <Block.h>
-#include <arpa/inet.h>
 #include <dlfcn.h>
 #include <fcntl.h>
-#include <netinet/in.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
@@ -33,15 +31,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
 
 #include "absinthe_bag.h"
-
-/* The host that runs sapd also runs a tiny line sink here, so our log survives the kernel log flood. */
-#define KC_SINK_HOST "192.168.1.18"
-#define KC_SINK_PORT 8100
 
 typedef int OSStatus;
 
@@ -85,7 +78,7 @@ say(const char *format, ...)
 		int fd;
 
 		write(2, line, (size_t)n);
-		/* Also to a file the kernel log flood cannot evict. (ios-hyper: no host line sink) */
+		/* Also to a file the kernel log flood cannot evict. */
 		fd = open("/private/var/root/hakios_kc.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
 		if (fd >= 0) {
 			write(fd, line, (size_t)n);
@@ -499,41 +492,6 @@ my_arrayForKey(id self, SEL cmd, id key)
  * wrapping the completion handler of -[NSURLSession dataTaskWithRequest:completionHandler:] for
  * auth.itunes.apple.com. This is what returns the short JSON/plist the store treats as failure.
  */
-/*
- * Route the App Store media-account auth through a host proxy, so we see every request/response body on
- * the host and can pace calls to Apple instead of hammering them into HTTP 429. The rewrite happens here,
- * inside the process and before TLS, so Apple's cert pinning does not apply: the device talks plain HTTP
- * to the host, and the host does the real HTTPS to Apple. Only auth.itunes.apple.com is redirected; the
- * signed catalog traffic is untouched.
- */
-#define KC_PROXY "http://192.168.1.18:8101/_/"
-
-static id
-rewrite_request(id request)
-{
-	/* ios-hyper: the upstream host proxy (192.168.1.18:8101) is unreachable here and made
-	 * every GSA sign-in fail with NSURLErrorDomain -1008. Leave Apple's URLs untouched. */
-	return request;
-}
-
-static id (*orig_dataTask1)(id, SEL, id);
-static id
-hooked_dataTask1(id self, SEL _cmd, id request)
-{
-	return orig_dataTask1(self, _cmd, rewrite_request(request));
-}
-
-/* The most upstream rewrite: every auth.itunes request URL is built from a string here. Redirect it to
- * the host proxy at creation, so whatever task/session (foreground, background, nsurlsessiond) carries
- * it goes through the proxy. Only auth.itunes is touched. */
-static id (*orig_urlWithString)(id, SEL, id);
-static id
-hooked_urlWithString(id self, SEL _cmd, id str)
-{
-	/* ios-hyper: no rewrite to the unreachable upstream host proxy. */
-	return orig_urlWithString(self, _cmd, str);
-}
-
 static id (*orig_dataTask)(id, SEL, id, id);
 
 static id
@@ -542,7 +500,6 @@ hooked_dataTask(id self, SEL _cmd, id request, id completion)
 	char u[300] = "";
 	id url;
 
-	request = rewrite_request(request);
 	url = request != NULL ? ((id (*)(id, SEL))objc_msgSend)(request, sel_registerName("URL")) : NULL;
 	id s = url != NULL ? ((id (*)(id, SEL))objc_msgSend)(url, sel_registerName("absoluteString")) : NULL;
 
@@ -655,18 +612,7 @@ install_hooks(void)
 			if (MSHookMessageEx != NULL && urlsession != NULL) {
 				MSHookMessageEx(urlsession, sel_registerName("dataTaskWithRequest:completionHandler:"),
 				    (IMP)hooked_dataTask, (IMP *)&orig_dataTask);
-				MSHookMessageEx(urlsession, sel_registerName("dataTaskWithRequest:"),
-				    (IMP)hooked_dataTask1, (IMP *)&orig_dataTask1);
-				say("hakios: kc: NSURLSession proxy+logging installed\n");
-			}
-			if (MSHookMessageEx != NULL) {
-				Class nsurl = object_getClass((id)objc_getClass("NSURL"));
-
-				if (nsurl != NULL) {
-					MSHookMessageEx(nsurl, sel_registerName("URLWithString:"),
-					    (IMP)hooked_urlWithString, (IMP *)&orig_urlWithString);
-					say("hakios: kc: NSURL URLWithString rewrite installed\n");
-				}
+				say("hakios: kc: NSURLSession logging installed\n");
 			}
 			if (MSHookMessageEx != NULL) {
 				Class md = (Class)objc_getClass("NSMutableData");
