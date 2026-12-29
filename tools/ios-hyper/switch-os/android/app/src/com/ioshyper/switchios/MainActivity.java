@@ -9,57 +9,94 @@ import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Outline;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RecordingCanvas;
+import android.graphics.RectF;
+import android.graphics.RenderEffect;
+import android.graphics.RenderNode;
+import android.graphics.Shader;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.VelocityTracker;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.Button;
+import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.OverScroller;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /*
- * Modern HyperOS <-> iOS 27 Root Toolbox for Xiaomi 17 Pro Max (popsicle)
+ * HyperOS <-> iOS 27 Root Toolbox for Xiaomi 17 Pro Max (popsicle)
  * Author: Miles
- * v2.4:
- *  - Exported logs default to /sdcard/Documents
- *  - Header attribution: Miles
- *  - Automatic bilingual UI (Chinese / English by system locale)
- *  - Simplified "From Download" button & refined rounded corners with ripple
- *  - Day / Night theme toggle beside Refresh (persisted via SharedPreferences)
- *  - Open-source GitHub credits section at bottom (clickable links)
+ * v2.7:
+ *  - Separated Dual-Boot Switch, boot_b Flasher, and Logs into dedicated tabs
+ *  - Android frosted-glass floating bottom navigation bar with live RenderNode blur
+ *    and default edge-to-edge gesture bar (pill) inset adaptation
+ *  - Ordered quick-pick image paths: (1) Download, (2) Download/WeiXin, (3) Download/MiShare
+ *  - Auto-scans those 3 folders on launch for the newest non-backup boot image
+ *  - Merges App runtime log into exported iOS logs (full .txt, share bundle, category export)
+ *  - Adds live "App Log" chip inside Logs viewer
  */
 public class MainActivity extends Activity {
     private static final int REQ_PICK_IMG = 1001;
     private static final long BOOT_B_SIZE = 100663296L; // 96 MiB
     private static final String LOG_EXPORT_DIR = "/sdcard/Documents";
+    private static final String DOWNLOAD_DIR = "/sdcard/Download";
     private static final String PREFS_NAME = "ios_hyper_prefs";
     private static final String KEY_DARK_MODE = "dark_mode";
-    private static final String APP_VERSION = "v2.6";
+    private static final String APP_VERSION = "v2.7";
 
-    // Theme palette (switched dynamically by darkMode)
+    private static final int TAB_SWITCH = 0;
+    private static final int TAB_FLASH = 1;
+    private static final int TAB_LOGS = 2;
+
+    private static final int NAV_HEIGHT_DP = 68;
+    private static final int NAV_BOTTOM_EXTRA_DP = 12;
+    private static final int CONTENT_NAV_GAP_DP = 20;
+
+    // Theme palette
     private boolean darkMode = true;
     private boolean isZh = true;
     private int bgPage, bgCard, bgCardAlt, bgTerm, border;
@@ -67,22 +104,46 @@ public class MainActivity extends Activity {
     private int accent, green, amber, red, violet;
     private int onAccent, onGreen, onAmber, rippleColor;
 
-    private TextView tvSlotBadge;
-    private TextView tvRootBadge;
-    private TextView tvBatteryInfo;
-    private TextView tvBootbInfo;
-    private TextView tvStatus;
+    // Navigation & glass chrome
+    private int activeTab = TAB_SWITCH;
+    private int insetTop = 0;
+    private int insetBottom = 0;
+    private int insetLeft = 0;
+    private int insetRight = 0;
+
+    private FrameLayout rootFrame;
+    private SwipePager pageHost;
+    private ScrollView[] pages = new ScrollView[3];
+    private LinearLayout[] pageContents = new LinearLayout[3];
+    private View topEdgeScrim;
+    private FrameLayout navWrap;
+    private FrameLayout glassPill;
+    private GlassBackdropView glassBackdrop;
+    private View activeIndicator;
+    private NavIconView[] navIcons = new NavIconView[3];
+    private TextView[] navLabels = new TextView[3];
+    private LinearLayout[] navItems = new LinearLayout[3];
+    private LinearLayout tabRow;
+
+    // Live UI references (per theme build)
+    private final List<TextView> slotBadges = new ArrayList<>();
+    private final List<TextView> rootBadges = new ArrayList<>();
+    private TextView tvHomeLatestImg;
+    private Button btnHomeFlashLatest;
+    private TextView tvFlashLatestTitle;
+    private TextView tvFlashLatestMeta;
+    private Button btnFlashLatestAction;
+    private LinearLayout flashRecentList;
+    private TextView tvLogMetaInfo;
     private TextView tvLogView;
     private LinearLayout chipRow;
     private final List<TextView> chips = new ArrayList<>();
 
-    // Cached view state so theme/locale toggles rebuild instantaneously without re-running su
+    // Cached state preserved across theme/locale rebuilds
     private boolean busy = false;
     private String currentSlot = "?";
     private boolean rootOk = false;
     private boolean rootChecked = false;
-    private String lastBootbInfo = "";
-    private String lastBatteryInfo = "";
     private String lastStatusMsg = "";
     private int lastStatusKind = 1; // 0=accent, 1=green, 2=amber, 3=red
     private LogParser.ParsedLog parsedLog = null;
@@ -91,6 +152,57 @@ public class MainActivity extends Activity {
     private int currentCat = 0;
     private final StringBuilder appLogBuf = new StringBuilder();
     private File appLogFile = null;
+
+    // Scanned boot images across the 3 folders (auto-polled every 5s on Home)
+    private static final long AUTO_SCAN_INTERVAL_MS = 5000L;
+    private final Handler autoScanHandler = new Handler(Looper.getMainLooper());
+    private boolean autoScanActive = false;
+    private String lastScanSignature = "";
+    private final Runnable autoScanRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (!autoScanActive) return;
+            if (!busy && !scanning && activeTab == TAB_SWITCH) {
+                scanBootImages(false, true);
+            }
+            autoScanHandler.postDelayed(this, AUTO_SCAN_INTERVAL_MS);
+        }
+    };
+    private boolean scanDone = false;
+    private boolean scanning = false;
+    private String resolvedDir1 = DOWNLOAD_DIR;
+    private String resolvedDir2 = DOWNLOAD_DIR + "/WeiXin";
+    private String resolvedDir3 = DOWNLOAD_DIR + "/MiShare";
+    private final List<BootImageCandidate> scannedImages = new ArrayList<>();
+    private BootImageCandidate latestBootImg = null;
+
+    private static class BootImageCandidate {
+        final int priority;      // 1=Download, 2=WeiXin, 3=MiShare
+        final long mtimeEpoch;
+        final long sizeBytes;
+        final String dateStr;
+        final String sourceLabel;
+        final String path;
+        final String name;
+        final boolean isBootName;
+        final boolean isBackup;
+        final boolean isExactSize;
+
+        BootImageCandidate(int priority, long mtimeEpoch, long sizeBytes, String dateStr,
+                           String sourceLabel, String path) {
+            this.priority = priority;
+            this.mtimeEpoch = mtimeEpoch;
+            this.sizeBytes = sizeBytes;
+            this.dateStr = dateStr;
+            this.sourceLabel = sourceLabel;
+            this.path = path;
+            this.name = new File(path).getName();
+            String lower = this.name.toLowerCase(Locale.US);
+            this.isBootName = lower.contains("boot");
+            this.isBackup = lower.contains("backup");
+            this.isExactSize = (sizeBytes == BOOT_B_SIZE);
+        }
+    }
 
     private String t(String zh, String en) {
         return isZh ? zh : en;
@@ -132,11 +244,11 @@ public class MainActivity extends Activity {
             onAmber = 0xFF1F1300;
             rippleColor = 0x33FFFFFF;
         } else {
-            bgPage = 0xFFF3F6FA;
+            bgPage = 0xFFF1F5F9;
             bgCard = 0xFFFFFFFF;
-            bgCardAlt = 0xFFEEF2F7;
+            bgCardAlt = 0xFFEBF0F6;
             bgTerm = 0xFFF8FAFC;
-            border = 0xFFDCE3EC;
+            border = 0xFFD8E0EB;
             textPri = 0xFF0F172A;
             textSec = 0xFF64748B;
             textTerm = 0xFF1E293B;
@@ -152,16 +264,52 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void configureEdgeToEdgeWindow() {
+        try {
+            Window w = getWindow();
+            if (w == null) return;
+            try { w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS); } catch (Throwable ignored) {}
+            try {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                    | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            } catch (Throwable ignored) {}
+            try { w.setDecorFitsSystemWindows(false); } catch (Throwable ignored) {}
+            try { w.setStatusBarColor(Color.TRANSPARENT); } catch (Throwable ignored) {}
+            try { w.setNavigationBarColor(Color.TRANSPARENT); } catch (Throwable ignored) {}
+            try { w.setNavigationBarContrastEnforced(false); } catch (Throwable ignored) {}
+            try { w.setStatusBarContrastEnforced(false); } catch (Throwable ignored) {}
+            try {
+                WindowManager.LayoutParams lp = w.getAttributes();
+                if (lp != null) {
+                    lp.layoutInDisplayCutoutMode =
+                        WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+                    w.setAttributes(lp);
+                }
+            } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {}
+    }
+
     private void applySystemBars() {
         try {
             Window w = getWindow();
             if (w == null) return;
-            try { w.setStatusBarColor(bgPage); } catch (Throwable ignored) {}
-            try { w.setNavigationBarColor(bgPage); } catch (Throwable ignored) {}
+            try { w.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS); } catch (Throwable ignored) {}
+            try {
+                w.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS
+                    | WindowManager.LayoutParams.FLAG_TRANSLUCENT_NAVIGATION);
+            } catch (Throwable ignored) {}
+            try { w.setDecorFitsSystemWindows(false); } catch (Throwable ignored) {}
+            try { w.setStatusBarColor(Color.TRANSPARENT); } catch (Throwable ignored) {}
+            try { w.setNavigationBarColor(Color.TRANSPARENT); } catch (Throwable ignored) {}
+            try { w.setNavigationBarContrastEnforced(false); } catch (Throwable ignored) {}
+            try { w.setStatusBarContrastEnforced(false); } catch (Throwable ignored) {}
+            try { w.setBackgroundDrawable(new ColorDrawable(bgPage)); } catch (Throwable ignored) {}
             View decor = w.peekDecorView();
             if (decor == null) return;
+            try { decor.setBackgroundColor(bgPage); } catch (Throwable ignored) {}
             decor.post(() -> {
                 try {
+                    decor.setBackgroundColor(bgPage);
                     WindowInsetsController ic = w.getInsetsController();
                     if (ic != null) {
                         int mask = WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
@@ -193,33 +341,33 @@ public class MainActivity extends Activity {
         darkMode = !darkMode;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean(KEY_DARK_MODE, darkMode).apply();
         applyPalette();
+        rebuildUi();
+    }
+
+    private void rebuildUi() {
         setContentView(buildUi());
         applySystemBars();
         restoreCachedUiState();
+        applyInsetsToLayout();
+        showTab(activeTab, false);
+        scheduleBackdropRefresh();
     }
 
     private void restoreCachedUiState() {
         if (!rootChecked) {
-            setBadge(tvSlotBadge, t("槽位检测中…", "Checking slot…"), accent);
-            setBadge(tvRootBadge, t("Root 检测中…", "Checking Root…"), amber);
+            updateAllBadges(t("槽位检测中…", "Checking slot…"), accent,
+                t("Root 检测中…", "Checking Root…"), amber);
         } else if (!rootOk) {
-            setBadge(tvRootBadge, t("Root 未授权", "Root Denied"), red);
-            setBadge(tvSlotBadge, t("槽位未知", "Slot Unknown"), amber);
+            updateAllBadges(t("槽位未知", "Slot Unknown"), amber,
+                t("Root 未授权", "Root Denied"), red);
         } else {
-            setBadge(tvRootBadge, t("Root 已就绪", "Root Ready"), green);
-            setBadge(tvSlotBadge,
+            updateAllBadges(
                 t("当前槽位: ", "Slot: ") + currentSlot + ("_a".equals(currentSlot) ? " (HyperOS)" : " ⚠"),
-                "_a".equals(currentSlot) ? green : red);
+                "_a".equals(currentSlot) ? green : red,
+                t("Root 已就绪", "Root Ready"), green);
         }
-        if (!lastBootbInfo.isEmpty()) tvBootbInfo.setText(lastBootbInfo);
-        if (!lastBatteryInfo.isEmpty()) tvBatteryInfo.setText(lastBatteryInfo);
-        if (!lastStatusMsg.isEmpty()) {
-            tvStatus.setText(lastStatusMsg);
-            tvStatus.setTextColor(statusColor(lastStatusKind));
-        }
-        if (parsedLog != null) {
-            tvLogView.setText(LogParser.formatCategory(parsedLog, currentCat, lastHyperFg, isZh));
-        }
+        renderScanUi();
+        renderLogUi();
     }
 
     private void showCrashScreen(Throwable err) {
@@ -243,7 +391,7 @@ public class MainActivity extends Activity {
             sv.setBackgroundColor(0xFF1A0E10);
             LinearLayout box = new LinearLayout(this);
             box.setOrientation(LinearLayout.VERTICAL);
-            box.setPadding(dp(16), dp(24), dp(16), dp(24));
+            box.setPadding(dp(16), dp(42), dp(16), dp(36));
 
             TextView title = new TextView(this);
             title.setText("iOS-Hyper Toolbox " + APP_VERSION + " 启动异常");
@@ -279,6 +427,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         try { requestWindowFeature(Window.FEATURE_NO_TITLE); } catch (Throwable ignored) {}
+        configureEdgeToEdgeWindow();
         initAppLog();
         try {
             detectLocale();
@@ -286,11 +435,44 @@ public class MainActivity extends Activity {
             lastStatusMsg = t("就绪", "Ready");
             setContentView(buildUi());
             applySystemBars();
-            refreshStatus();
+            showTab(activeTab, false);
+            refreshStatus(false);
             loadLatestCachedLog();
         } catch (Throwable err) {
             showCrashScreen(err);
         }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        startAutoScanLoop();
+    }
+
+    @Override
+    protected void onPause() {
+        stopAutoScanLoop();
+        super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        stopAutoScanLoop();
+        super.onDestroy();
+    }
+
+    private void startAutoScanLoop() {
+        autoScanActive = true;
+        autoScanHandler.removeCallbacks(autoScanRunnable);
+        if (!busy && !scanning) {
+            scanBootImages(false, scanDone);
+        }
+        autoScanHandler.postDelayed(autoScanRunnable, AUTO_SCAN_INTERVAL_MS);
+    }
+
+    private void stopAutoScanLoop() {
+        autoScanActive = false;
+        autoScanHandler.removeCallbacks(autoScanRunnable);
     }
 
     @Override
@@ -311,9 +493,9 @@ public class MainActivity extends Activity {
                 }
             }
             if (prevZh != isZh || themeChanged) {
-                setContentView(buildUi());
-                applySystemBars();
-                restoreCachedUiState();
+                rebuildUi();
+            } else {
+                scheduleBackdropRefresh();
             }
         } catch (Throwable err) {
             appendAppLog("onConfigurationChanged error: " + err);
@@ -343,39 +525,66 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void exportAppLog() {
-        if (appLogFile == null || !appLogFile.exists()) {
-            showMsg(t("暂无 App 日志", "No App Log"), t("请先执行一次操作后再导出。", "Run an action first, then export."));
+    private synchronized String readAppLogText() {
+        if (appLogFile != null && appLogFile.exists() && appLogFile.length() > 0) {
+            try {
+                long len = appLogFile.length();
+                long maxRead = 256 * 1024;
+                try (FileInputStream fis = new FileInputStream(appLogFile)) {
+                    if (len > maxRead) {
+                        long skip = len - maxRead;
+                        while (skip > 0) {
+                            long s = fis.skip(skip);
+                            if (s <= 0) break;
+                            skip -= s;
+                        }
+                    }
+                    byte[] buf = new byte[(int) Math.min(len, maxRead)];
+                    int off = 0;
+                    while (off < buf.length) {
+                        int r = fis.read(buf, off, buf.length - off);
+                        if (r <= 0) break;
+                        off += r;
+                    }
+                    String text = new String(buf, 0, off, StandardCharsets.UTF_8);
+                    if (len > maxRead) {
+                        return "...(truncated earlier entries, showing last 256 KB)...\n" + text;
+                    }
+                    return text;
+                }
+            } catch (Exception ignored) {}
+        }
+        return appLogBuf.toString();
+    }
+
+    private void exportAppLogDialog() {
+        String all = readAppLogText();
+        if (all.trim().isEmpty()) {
+            showMsg(t("暂无 App 日志", "No App Log"), t("请先执行一次操作后再查看。", "Run an action first."));
             return;
         }
-        new Thread(() -> {
-            String dst = LOG_EXPORT_DIR + "/ios-hyper-app-" +
-                new SimpleDateFormat("MMdd-HHmmss", Locale.US).format(new Date()) + ".log";
-            runSu("mkdir -p " + shQuote(LOG_EXPORT_DIR) + " && cp -f " + shQuote(appLogFile.getAbsolutePath()) + " " + shQuote(dst));
-            runOnUiThread(() -> {
-                new AlertDialog.Builder(this, dialogTheme())
-                    .setTitle(t("App 运行日志", "App Runtime Log"))
-                    .setMessage(t("已保存至：\n", "Saved to:\n") + dst + "\n\n（" + appLogFile.length() + (isZh ? " 字节）" : " bytes)"))
-                    .setPositiveButton(t("分享日志", "Share"), (d, w) -> {
-                        Intent share = new Intent(Intent.ACTION_SEND);
-                        share.setType("text/plain");
-                        share.putExtra(Intent.EXTRA_STREAM, ShareProvider.uriFor(appLogFile));
-                        share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                        startActivity(Intent.createChooser(share, t("分享 App 运行日志", "Share App Log")));
-                    })
-                    .setNeutralButton(t("预览内容", "Preview"), (d, w) -> {
-                        String all = appLogBuf.toString();
-                        int s = Math.max(0, all.length() - 4000);
-                        showMsg(t("App 日志末尾", "App Log Tail"), all.substring(s));
-                    })
-                    .setNegativeButton(t("关闭", "Close"), null)
-                    .show();
-            });
-        }).start();
+        int s = Math.max(0, all.length() - 6000);
+        new AlertDialog.Builder(this, dialogTheme())
+            .setTitle(t("App 运行日志（独立查看）", "App Runtime Log (Standalone)"))
+            .setMessage(all.substring(s))
+            .setPositiveButton(t("复制 App 日志", "Copy App Log"), (d, w) -> {
+                ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("ios-hyper-app-log", all));
+                    Toast.makeText(this, t("已复制 App 日志", "Copied App log"), Toast.LENGTH_SHORT).show();
+                }
+            })
+            .setNegativeButton(t("关闭", "Close"), null)
+            .show();
     }
 
     private int dp(int v) {
         return (int) TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    }
+
+    private float dpF(float v) {
+        return TypedValue.applyDimension(
             TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
     }
 
@@ -396,7 +605,7 @@ public class MainActivity extends Activity {
     private LinearLayout card() {
         LinearLayout c = new LinearLayout(this);
         c.setOrientation(LinearLayout.VERTICAL);
-        c.setBackground(roundBg(bgCard, border, 20));
+        c.setBackground(roundBg(bgCard, border, 22));
         c.setPadding(dp(16), dp(15), dp(16), dp(15));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -527,18 +736,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private View buildUi() {
-        chips.clear();
-        ScrollView scroll = new ScrollView(this);
-        scroll.setBackgroundColor(bgPage);
-        scroll.setFillViewport(true);
-
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(14), dp(18), dp(14), dp(28));
-        scroll.addView(root);
-
-        // Header with Miles attribution + Day/Night toggle beside Refresh
+    private LinearLayout buildHeader(String titleText, String subtitleText) {
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
@@ -554,7 +752,7 @@ public class MainActivity extends Activity {
         LinearLayout titleLine = new LinearLayout(this);
         titleLine.setOrientation(LinearLayout.HORIZONTAL);
         titleLine.setGravity(Gravity.CENTER_VERTICAL);
-        TextView tvTitle = label(t("iOS-Hyper 工具箱", "iOS-Hyper Toolbox"), 20, textPri, true);
+        TextView tvTitle = label(titleText, 21, textPri, true);
         tvTitle.setSingleLine(true);
         tvTitle.setEllipsize(TextUtils.TruncateAt.END);
         titleLine.addView(tvTitle);
@@ -571,12 +769,11 @@ public class MainActivity extends Activity {
         titleLine.addView(tvAuthor);
         titleBox.addView(titleLine);
 
-        TextView sub = label("Xiaomi 17 Pro Max · popsicle · " + APP_VERSION, 11, textSec, false);
+        TextView sub = label(subtitleText, 11, textSec, false);
         sub.setPadding(0, dp(3), 0, 0);
         titleBox.addView(sub);
         hdr.addView(titleBox);
 
-        // Theme toggle pill right next to Refresh
         Button themeBtn = actionBtn(darkMode ? "☀" : "☾", bgCardAlt, darkMode ? amber : violet, 999, this::toggleTheme);
         themeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
         themeBtn.setPadding(0, 0, 0, 0);
@@ -586,101 +783,560 @@ public class MainActivity extends Activity {
         themeBtn.setLayoutParams(thlp);
         hdr.addView(themeBtn);
 
-        Button refreshBtn = actionBtn(t("刷新", "Refresh"), bgCardAlt, accent, 999, this::refreshStatus);
+        Button refreshBtn = actionBtn(t("刷新", "Refresh"), bgCardAlt, accent, 999, () -> refreshAll(true));
         refreshBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         refreshBtn.setPadding(dp(14), 0, dp(14), 0);
-        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
-        refreshBtn.setLayoutParams(rlp);
+        refreshBtn.setLayoutParams(new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
         hdr.addView(refreshBtn);
-        root.addView(hdr);
+        return hdr;
+    }
 
-        // Live status card
-        LinearLayout statusCard = card();
+    private View buildUi() {
+        chips.clear();
+        slotBadges.clear();
+        rootBadges.clear();
+
+        rootFrame = new FrameLayout(this);
+        rootFrame.setBackgroundColor(bgPage);
+        rootFrame.setFitsSystemWindows(false);
+
+        pageHost = new SwipePager(this);
+        pageHost.setBackgroundColor(bgPage);
+        pageHost.setFitsSystemWindows(false);
+        rootFrame.addView(pageHost, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Build 3 separated pages placed side-by-side inside SwipePager
+        pages[TAB_SWITCH] = buildSwitchPage();
+        pages[TAB_FLASH] = buildFlashPage();
+        pages[TAB_LOGS] = buildLogsPage();
+        for (int i = 0; i < 3; i++) {
+            final ScrollView sv = pages[i];
+            sv.setClipToPadding(false);
+            sv.setFillViewport(true);
+            sv.setVerticalScrollBarEnabled(false);
+            sv.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+                if (glassBackdrop != null) glassBackdrop.invalidate();
+            });
+            sv.setVisibility(View.VISIBLE);
+            pageHost.addView(sv, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        }
+        pageHost.setOnPageProgressListener((progress, settledPage) -> {
+            updateActiveIndicatorProgress(progress);
+            int nearest = Math.max(0, Math.min(2, Math.round(progress)));
+            updateNavTabColors(nearest);
+            if (glassBackdrop != null) glassBackdrop.invalidate();
+            if (settledPage >= 0 && settledPage != activeTab) {
+                activeTab = settledPage;
+                if (activeTab == TAB_SWITCH && !busy && !scanning) {
+                    scanBootImages(false, true);
+                } else if (activeTab == TAB_LOGS && currentCat == LogParser.CAT_APP_LOG) {
+                    renderLogUi();
+                }
+                scheduleBackdropRefresh();
+            }
+        });
+        pageHost.setCurrentPage(activeTab, false);
+
+        // Top subtle fade scrim behind status bar / cutout
+        topEdgeScrim = new View(this);
+        int topSolid = bgPage;
+        int topFade = bgPage & 0x00FFFFFF;
+        GradientDrawable scrimBg = new GradientDrawable(
+            GradientDrawable.Orientation.TOP_BOTTOM,
+            new int[]{topSolid, (topSolid & 0x00FFFFFF) | 0xCC000000, topFade});
+        topEdgeScrim.setBackground(scrimBg);
+        rootFrame.addView(topEdgeScrim, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(42), Gravity.TOP));
+
+        // Floating glass bottom navigation bar
+        navWrap = new FrameLayout(this);
+        navWrap.setClipChildren(false);
+        navWrap.setClipToPadding(false);
+        FrameLayout.LayoutParams nwlp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
+        navWrap.setLayoutParams(nwlp);
+
+        glassPill = new FrameLayout(this);
+        glassPill.setElevation(dpF(14));
+        glassPill.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), view.getHeight() / 2f);
+            }
+        });
+        glassPill.setClipToOutline(true);
+
+        FrameLayout.LayoutParams gplp = new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(NAV_HEIGHT_DP), Gravity.CENTER_HORIZONTAL);
+        gplp.leftMargin = dp(20);
+        gplp.rightMargin = dp(20);
+        glassPill.setLayoutParams(gplp);
+
+        // Layer 1: Live blurred backdrop sampling pageHost behind the pill
+        glassBackdrop = new GlassBackdropView(this);
+        glassBackdrop.setSourceView(pageHost);
+        glassPill.addView(glassBackdrop, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Layer 2: Frosted tint + luminous top specular hairline border
+        View glassOverlay = new View(this);
+        glassOverlay.setBackground(new GlassBorderDrawable(darkMode, dpF(NAV_HEIGHT_DP / 2f), dpF(1)));
+        glassPill.addView(glassOverlay, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Layer 3: Sliding active tab capsule
+        activeIndicator = new View(this);
+        int indFill = darkMode ? 0x3F38BDF8 : 0x260284C7;
+        int indStroke = darkMode ? 0x7338BDF8 : 0x520284C7;
+        activeIndicator.setBackground(roundBg(indFill, indStroke, 999));
+        FrameLayout.LayoutParams indLp = new FrameLayout.LayoutParams(dp(80), dp(NAV_HEIGHT_DP - 10), Gravity.START | Gravity.CENTER_VERTICAL);
+        indLp.leftMargin = dp(5);
+        activeIndicator.setLayoutParams(indLp);
+        glassPill.addView(activeIndicator);
+
+        // Layer 4: 3 navigation items
+        tabRow = new LinearLayout(this);
+        tabRow.setOrientation(LinearLayout.HORIZONTAL);
+        tabRow.setGravity(Gravity.CENTER_VERTICAL);
+        tabRow.setPadding(dp(5), dp(5), dp(5), dp(5));
+
+        String[] tabTitles = new String[]{
+            t("切换", "Switch"),
+            t("刷入", "Flash"),
+            t("日志", "Logs")
+        };
+        for (int i = 0; i < 3; i++) {
+            final int idx = i;
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.VERTICAL);
+            item.setGravity(Gravity.CENTER);
+            item.setPadding(0, dp(1), 0, dp(1));
+            item.setBackground(rippleBg(Color.TRANSPARENT, 0, 999));
+            item.setLayoutParams(new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+
+            NavIconView icon = new NavIconView(this, idx);
+            LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(22), dp(22));
+            icLp.gravity = Gravity.CENTER_HORIZONTAL;
+            icLp.bottomMargin = dp(3);
+            icon.setLayoutParams(icLp);
+
+            TextView lbl = new TextView(this);
+            lbl.setText(tabTitles[i]);
+            lbl.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+            lbl.setGravity(Gravity.CENTER);
+            lbl.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
+            lbl.setIncludeFontPadding(false);
+            lbl.setSingleLine(true);
+            LinearLayout.LayoutParams lblLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lblLp.gravity = Gravity.CENTER_HORIZONTAL;
+            lbl.setLayoutParams(lblLp);
+
+            item.addView(icon);
+            item.addView(lbl);
+            item.setOnClickListener(v -> showTab(idx, true));
+
+            navIcons[i] = icon;
+            navLabels[i] = lbl;
+            navItems[i] = item;
+            tabRow.addView(item);
+        }
+        glassPill.addView(tabRow, new FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // Position active pill accurately once laid out
+        glassPill.post(() -> positionActiveIndicator(activeTab, false));
+
+        navWrap.addView(glassPill);
+        rootFrame.addView(navWrap);
+
+        // Edge-to-edge WindowInsets adaptation (gesture pill / 小白条 + cutout + 3-button nav)
+        rootFrame.setOnApplyWindowInsetsListener((v, insets) -> {
+            try {
+                Insets bars = insets.getInsets(
+                    WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                insetTop = bars.top;
+                insetBottom = bars.bottom;
+                insetLeft = bars.left;
+                insetRight = bars.right;
+                applyInsetsToLayout();
+            } catch (Throwable ignored) {}
+            return WindowInsets.CONSUMED;
+        });
+
+        applyInsetsToLayout();
+        return rootFrame;
+    }
+
+    private void applyInsetsToLayout() {
+        int topPad = insetTop + dp(14);
+        int bottomPad = insetBottom + dp(NAV_BOTTOM_EXTRA_DP + NAV_HEIGHT_DP + CONTENT_NAV_GAP_DP);
+        int leftPad = insetLeft + dp(14);
+        int rightPad = insetRight + dp(14);
+
+        for (int i = 0; i < 3; i++) {
+            if (pageContents[i] != null) {
+                pageContents[i].setPadding(leftPad, topPad, rightPad, bottomPad);
+            }
+        }
+        if (topEdgeScrim != null) {
+            ViewGroup.LayoutParams slp = topEdgeScrim.getLayoutParams();
+            slp.height = insetTop + dp(24);
+            topEdgeScrim.setLayoutParams(slp);
+        }
+        if (navWrap != null) {
+            FrameLayout.LayoutParams nwlp = (FrameLayout.LayoutParams) navWrap.getLayoutParams();
+            nwlp.bottomMargin = insetBottom + dp(NAV_BOTTOM_EXTRA_DP);
+            nwlp.leftMargin = insetLeft;
+            nwlp.rightMargin = insetRight;
+            navWrap.setLayoutParams(nwlp);
+        }
+        if (glassPill != null) {
+            glassPill.post(() -> {
+                positionActiveIndicator(activeTab, false);
+                scheduleBackdropRefresh();
+            });
+        }
+    }
+
+    private void updateActiveIndicatorProgress(float progress) {
+        if (tabRow == null || activeIndicator == null) return;
+        int innerW = tabRow.getWidth() - tabRow.getPaddingLeft() - tabRow.getPaddingRight();
+        if (innerW <= 0) return;
+        float slotWf = innerW / 3f;
+        int slotW = Math.round(slotWf);
+        ViewGroup.LayoutParams lp = activeIndicator.getLayoutParams();
+        if (lp.width != slotW) {
+            lp.width = slotW;
+            activeIndicator.setLayoutParams(lp);
+        }
+        float clamped = Math.max(0f, Math.min(2f, progress));
+        activeIndicator.animate().cancel();
+        activeIndicator.setTranslationX(clamped * slotWf);
+    }
+
+    private void updateNavTabColors(int selectedTab) {
+        for (int i = 0; i < 3; i++) {
+            boolean sel = (i == selectedTab);
+            if (navIcons[i] != null) {
+                navIcons[i].setIconColor(sel ? accent : textSec);
+                navIcons[i].setActive(sel);
+            }
+            if (navLabels[i] != null) {
+                navLabels[i].setTextColor(sel ? accent : textSec);
+                navLabels[i].setTypeface(sel ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            }
+        }
+    }
+
+    private void positionActiveIndicator(int tab, boolean animate) {
+        if (tabRow == null || activeIndicator == null) return;
+        int innerW = tabRow.getWidth() - tabRow.getPaddingLeft() - tabRow.getPaddingRight();
+        if (innerW <= 0) return;
+        float slotWf = innerW / 3f;
+        int slotW = Math.round(slotWf);
+        ViewGroup.LayoutParams lp = activeIndicator.getLayoutParams();
+        if (lp.width != slotW) {
+            lp.width = slotW;
+            activeIndicator.setLayoutParams(lp);
+        }
+        float targetX = tab * slotWf;
+        activeIndicator.animate().cancel();
+        if (animate) {
+            activeIndicator.animate()
+                .translationX(targetX)
+                .setDuration(220)
+                .setInterpolator(new DecelerateInterpolator(1.6f))
+                .withEndAction(this::scheduleBackdropRefresh)
+                .start();
+        } else {
+            activeIndicator.setTranslationX(targetX);
+        }
+    }
+
+    private void showTab(int tab, boolean animate) {
+        activeTab = Math.max(0, Math.min(2, tab));
+        if (pageHost != null) {
+            pageHost.setCurrentPage(activeTab, animate);
+        }
+        updateNavTabColors(activeTab);
+        if (!animate) {
+            positionActiveIndicator(activeTab, false);
+        }
+        if (activeTab == TAB_SWITCH && !busy && !scanning) {
+            scanBootImages(false, true);
+        } else if (activeTab == TAB_LOGS && currentCat == LogParser.CAT_APP_LOG) {
+            renderLogUi();
+        }
+        scheduleBackdropRefresh();
+    }
+
+    private void scheduleBackdropRefresh() {
+        if (glassBackdrop == null) return;
+        glassBackdrop.invalidate();
+        glassBackdrop.post(glassBackdrop::invalidate);
+        glassBackdrop.postDelayed(glassBackdrop::invalidate, 60);
+    }
+
+    private ScrollView buildSwitchPage() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        pageContents[TAB_SWITCH] = col;
+        scroll.addView(col);
+
+        // Slot & Root badges at the very top (Home page ONLY)
         LinearLayout badgeRow = new LinearLayout(this);
         badgeRow.setOrientation(LinearLayout.HORIZONTAL);
-        tvSlotBadge = badge(t("槽位检测中…", "Checking slot…"), accent);
-        tvRootBadge = badge(t("Root 检测中…", "Checking Root…"), amber);
-        badgeRow.addView(tvSlotBadge);
-        badgeRow.addView(tvRootBadge);
-        statusCard.addView(badgeRow);
+        badgeRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams brlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        brlp.bottomMargin = dp(8);
+        badgeRow.setLayoutParams(brlp);
+        TextView sBadge = badge(t("槽位检测中…", "Checking slot…"), accent);
+        TextView rBadge = badge(t("Root 检测中…", "Checking Root…"), amber);
+        slotBadges.add(sBadge);
+        rootBadges.add(rBadge);
+        badgeRow.addView(sBadge);
+        badgeRow.addView(rBadge);
+        col.addView(badgeRow);
 
-        tvBootbInfo = label(t("boot_b: 读取中…", "boot_b: reading…"), 12, textSec, false);
-        tvBootbInfo.setPadding(0, dp(10), 0, dp(2));
-        statusCard.addView(tvBootbInfo);
+        col.addView(buildHeader(
+            t("双系统切换", "Dual-Boot Switch"),
+            "Xiaomi 17 Pro Max · popsicle · " + APP_VERSION));
 
-        tvBatteryInfo = label(t("HyperOS 电池: 读取中…", "HyperOS Battery: reading…"), 12, textPri, false);
-        tvBatteryInfo.setPadding(0, dp(2), 0, 0);
-        statusCard.addView(tvBatteryInfo);
-
-        tvStatus = label(t("就绪", "Ready"), 12, green, false);
-        tvStatus.setPadding(0, dp(8), 0, 0);
-        statusCard.addView(tvStatus);
-        statusCard.addView(btnRow(
-            actionBtn(t("查看 / 导出 App 运行日志", "View / Export App Log"), bgCardAlt, textSec, 14, this::exportAppLog),
-            null
-        ));
-        root.addView(statusCard);
-
-        // Switch OS card
+        // Dedicated One-tap Switch card
         LinearLayout switchCard = card();
-        switchCard.addView(label(t("双系统切换", "Dual-Boot Switch"), 15, textPri, true));
+        switchCard.addView(label(t("一键重启到 iOS 27", "One-Tap Switch to iOS 27"), 16, textPri, true));
         TextView swDesc = label(
-            t("跳过启动菜单直进 iOS 27；回澎湃 OS 请在 iOS「设置」底部操作。",
-              "Skip boot menu straight into iOS 27. Return via iOS Settings footer."),
+            t("写入 IOSHNEXTios 并跳过启动菜单直进 iOS 27。\n提示：回到澎湃 OS 请在 iOS「设置」底部点击「切回澎湃 OS」。",
+              "Writes IOSHNEXTios to skip the boot menu straight into iOS 27.\nNote: Return to HyperOS from the footer of iOS Settings."),
             12, textSec, false);
-        swDesc.setPadding(0, dp(4), 0, 0);
+        swDesc.setPadding(0, dp(6), 0, dp(4));
         switchCard.addView(swDesc);
-        switchCard.addView(btnRow(
-            actionBtn(t("立即重启到 iOS 27", "Reboot to iOS 27"), accent, onAccent, 14, this::confirmSwitchToIos),
-            null
-        ));
-        root.addView(switchCard);
+        Button switchBtn = actionBtn(t("立即重启到 iOS 27", "Reboot to iOS 27"), accent, onAccent, 16, this::confirmSwitchToIos);
+        switchBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        switchBtn.setMinimumHeight(dp(52));
+        switchCard.addView(btnRow(switchBtn, null));
+        col.addView(switchCard);
 
-        // Boot_b flash card
-        LinearLayout flashCard = card();
-        flashCard.addView(label(t("安全刷入 B 槽镜像（脱离电脑）", "Safe boot_b Flasher"), 15, textPri, true));
-        TextView flDesc = label(
-            t("自动校验槽位=_a、96 MiB、IOSHBOOT 魔数与 SHA-256；刷前自动备份 boot_b，刷后回读校验。",
-              "Verifies slot=_a, 96 MiB, IOSHBOOT magic & SHA-256; auto-backs up boot_b and readback-verifies."),
+        // Compact latest-image quick-access card (auto-scanned from the 3 paths)
+        LinearLayout latestCard = card();
+        latestCard.addView(label(t("最新检测到的 Boot 镜像", "Latest Detected Boot Image"), 14, textPri, true));
+        tvHomeLatestImg = label(
+            t("启动时自动扫描 Download · WeiXin · MiShare…",
+              "Auto-scanning Download · WeiXin · MiShare…"),
             12, textSec, false);
-        flDesc.setPadding(0, dp(4), 0, 0);
-        flashCard.addView(flDesc);
-        flashCard.addView(btnRow(
-            actionBtn(t("从 Download 选", "From Download"), green, onGreen, 14, this::pickFromDownload),
-            actionBtn(t("浏览其他文件…", "Browse files…"), bgCardAlt, textPri, 14, this::pickViaSaf)
+        tvHomeLatestImg.setPadding(0, dp(6), 0, 0);
+        latestCard.addView(tvHomeLatestImg);
+        btnHomeFlashLatest = actionBtn(t("预检并刷入", "Check & Flash"), green, onGreen, 14, () -> {
+            if (latestBootImg != null) {
+                precheckAndConfirmFlash(latestBootImg.path);
+            } else {
+                showTab(TAB_FLASH, true);
+            }
+        });
+        latestCard.addView(btnRow(
+            btnHomeFlashLatest,
+            actionBtn(t("打开刷入页", "Open Flasher"), bgCardAlt, textPri, 14, () -> showTab(TAB_FLASH, true))
         ));
-        flashCard.addView(btnRow(
-            actionBtn(t("查看 system/DSU 卷状态（只读）", "Inspect system/DSU (Read-Only)"), bgCardAlt, violet, 14, this::inspectDsuReadOnly),
-            null
-        ));
-        root.addView(flashCard);
+        col.addView(latestCard);
 
-        // Log extraction & categorized viewer card
-        LinearLayout logCard = card();
-        logCard.addView(label(t("iOS 日志提取与分类查看", "iOS Log Extractor & Viewer"), 15, textPri, true));
-        TextView lgDesc = label(
-            t("默认导出至 Documents（文档）文件夹，含 boot_b 尾部 3 MB 与 HyperOS 电量参数，本地秒级分类。",
-              "Exports to Documents by default (boot_b 3 MB tail + HyperOS battery stats) with instant category filtering."),
+        // Credits card
+        LinearLayout creditsCard = card();
+        creditsCard.addView(label(t("致谢 · GitHub 项目提供者", "Credits · GitHub Contributors"), 15, textPri, true));
+        TextView crDesc = label(
+            t("感谢以下开源项目的作者与贡献者（点击打开 GitHub）：",
+              "Thanks to the open-source authors and contributors below (tap to open):"),
             12, textSec, false);
-        lgDesc.setPadding(0, dp(4), 0, 0);
-        logCard.addView(lgDesc);
-        logCard.addView(btnRow(
-            actionBtn(t("一键提取最新日志", "Extract Latest Log"), amber, onAmber, 14, this::extractLog),
-            actionBtn(t("打开已有 .bin 日志", "Open .bin Log"), bgCardAlt, textPri, 14, this::pickExistingBin)
+        crDesc.setPadding(0, dp(4), 0, dp(2));
+        creditsCard.addView(crDesc);
+        creditsCard.addView(creditItem(
+            "1",
+            "chashaochang / nx789j-hackios",
+            "https://github.com/chashaochang/nx789j-hackios",
+            "https://github.com/chashaochang/nx789j-hackios"));
+        creditsCard.addView(creditItem(
+            "2",
+            "melvincarroz / ios-hyper",
+            "https://github.com/melvincarroz/ios-hyper",
+            "https://github.com/melvincarroz/ios-hyper"));
+        creditsCard.addView(creditItem(
+            "3",
+            "jiuyan660 / ios-hyper",
+            "https://github.com/jiuyan660/ios-hyper",
+            "https://github.com/jiuyan660/ios-hyper"));
+        col.addView(creditsCard);
+
+        return scroll;
+    }
+
+    private LinearLayout compactCard() {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(roundBg(bgCard, border, 20));
+        c.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(10);
+        c.setLayoutParams(lp);
+        return c;
+    }
+
+    private ScrollView buildFlashPage() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        pageContents[TAB_FLASH] = col;
+        scroll.addView(col);
+
+        LinearLayout hdr = buildHeader(
+            t("刷入镜像", "Flash Image"),
+            t("boot_b · 自动备份与回读校验", "boot_b · Backup & SHA-256 verify"));
+        ((LinearLayout.LayoutParams) hdr.getLayoutParams()).bottomMargin = dp(10);
+        col.addView(hdr);
+
+        // Card 1: Latest auto-scanned boot image
+        LinearLayout latestCard = compactCard();
+        latestCard.addView(label(t("最新 Boot 镜像", "Latest Boot Image"), 13, textSec, true));
+        tvFlashLatestTitle = label(t("正在扫描…", "Scanning…"), 14, accent, true);
+        tvFlashLatestTitle.setSingleLine(true);
+        tvFlashLatestTitle.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        tvFlashLatestTitle.setPadding(0, dp(4), 0, dp(1));
+        latestCard.addView(tvFlashLatestTitle);
+        tvFlashLatestMeta = label(
+            t("Download · WeiXin · MiShare", "Download · WeiXin · MiShare"),
+            11, textSec, false);
+        tvFlashLatestMeta.setPadding(0, dp(1), 0, 0);
+        latestCard.addView(tvFlashLatestMeta);
+        btnFlashLatestAction = actionBtn(t("刷入此镜像", "Flash Latest"), green, onGreen, 13, () -> {
+            if (latestBootImg != null) {
+                precheckAndConfirmFlash(latestBootImg.path);
+            } else {
+                scanBootImages(true);
+            }
+        });
+        btnFlashLatestAction.setMinimumHeight(dp(40));
+        btnFlashLatestAction.setPadding(dp(12), dp(8), dp(12), dp(8));
+        Button rescanBtn = actionBtn(t("重扫", "Rescan"), bgCardAlt, accent, 13, () -> scanBootImages(true));
+        rescanBtn.setMinimumHeight(dp(40));
+        rescanBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        LinearLayout latestRow = new LinearLayout(this);
+        latestRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams lrlp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lrlp.topMargin = dp(8);
+        latestRow.setLayoutParams(lrlp);
+        LinearLayout.LayoutParams blp1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f);
+        blp1.rightMargin = dp(5);
+        btnFlashLatestAction.setLayoutParams(blp1);
+        LinearLayout.LayoutParams blp2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        blp2.leftMargin = dp(5);
+        rescanBtn.setLayoutParams(blp2);
+        latestRow.addView(btnFlashLatestAction);
+        latestRow.addView(rescanBtn);
+        latestCard.addView(latestRow);
+        col.addView(latestCard);
+
+        // Card 2: Compact 2x2 folder picker
+        LinearLayout pathCard = compactCard();
+        pathCard.addView(label(t("按路径选择", "Pick from Folder"), 13, textSec, true));
+        Button bDl = actionBtn(t("Download", "Download"), bgCardAlt, textPri, 13, () -> pickFromDir(1, "Download"));
+        Button bWx = actionBtn(t("WeiXin", "WeiXin"), bgCardAlt, textPri, 13, () -> pickFromDir(2, "Download/WeiXin"));
+        Button bMs = actionBtn(t("MiShare", "MiShare"), bgCardAlt, textPri, 13, () -> pickFromDir(3, "Download/MiShare"));
+        Button bOt = actionBtn(t("其他文件", "Browse…"), bgCardAlt, accent, 13, this::pickViaSaf);
+        for (Button b : new Button[]{bDl, bWx, bMs, bOt}) {
+            b.setMinimumHeight(dp(38));
+            b.setPadding(dp(10), dp(7), dp(10), dp(7));
+        }
+        LinearLayout r1 = btnRow(bDl, bWx);
+        ((LinearLayout.LayoutParams) r1.getLayoutParams()).topMargin = dp(7);
+        LinearLayout r2 = btnRow(bMs, bOt);
+        ((LinearLayout.LayoutParams) r2.getLayoutParams()).topMargin = dp(7);
+        pathCard.addView(r1);
+        pathCard.addView(r2);
+        col.addView(pathCard);
+
+        // Card 3: Compact recent list with inline "清理旧镜像" on the right
+        LinearLayout listCard = compactCard();
+        LinearLayout listHdr = new LinearLayout(this);
+        listHdr.setOrientation(LinearLayout.HORIZONTAL);
+        listHdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView listTitle = label(t("最近镜像", "Recent Images"), 13, textSec, true);
+        listTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        listHdr.addView(listTitle);
+
+        TextView cleanPill = label(t("清理旧镜像", "Clean Old"), 11, amber, true);
+        cleanPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        int cbg = (amber & 0x00FFFFFF) | (darkMode ? 0x24000000 : 0x18000000);
+        int cst = (amber & 0x00FFFFFF) | (darkMode ? 0x55000000 : 0x44000000);
+        cleanPill.setBackground(rippleBg(cbg, cst, 999));
+        cleanPill.setOnClickListener(v -> confirmCleanOldImages());
+        listHdr.addView(cleanPill);
+        listCard.addView(listHdr);
+
+        flashRecentList = new LinearLayout(this);
+        flashRecentList.setOrientation(LinearLayout.VERTICAL);
+        flashRecentList.setPadding(0, dp(2), 0, 0);
+        listCard.addView(flashRecentList);
+        col.addView(listCard);
+
+        return scroll;
+    }
+
+    private ScrollView buildLogsPage() {
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        pageContents[TAB_LOGS] = col;
+        scroll.addView(col);
+
+        col.addView(buildHeader(
+            t("日志中心", "Logs Center"),
+            t("iOS boot_b 日志与 HyperOS 电量独立导出", "iOS boot_b & HyperOS FG export")));
+
+        // Extractor & export controls card
+        LinearLayout logCtrl = card();
+        tvLogMetaInfo = label(
+            t("默认导出至 Documents 文件夹（仅含纯净 .bin 与电量参数，不合并 App 日志）。",
+              "Exports to Documents (pure .bin + HyperOS battery stats; App log is not merged)."),
+            12, textSec, false);
+        logCtrl.addView(tvLogMetaInfo);
+
+        logCtrl.addView(btnRow(
+            actionBtn(t("提取最新日志", "Extract Latest Log"), amber, onAmber, 14, this::extractLog),
+            actionBtn(t("打开已有 .bin", "Open .bin"), bgCardAlt, textPri, 14, this::pickExistingBin)
         ));
-        logCard.addView(btnRow(
-            actionBtn(t("分享原始 .bin + 电量", "Share .bin + FG"), bgCardAlt, accent, 14, this::shareRawBundle),
+        logCtrl.addView(btnRow(
+            actionBtn(t("分享 .bin + 电量", "Share .bin + FG"), bgCardAlt, accent, 14, this::shareRawBundle),
             actionBtn(t("复制 / 导出当前分类", "Copy / Export Tab"), bgCardAlt, textPri, 14, this::exportOrCopyCategory)
         ));
+        logCtrl.addView(btnRow(
+            actionBtn(t("查看 / 复制 App 日志", "View / Copy App Log"), bgCardAlt, textSec, 14, this::exportAppLogDialog),
+            actionBtn(t("DSU 只读检查", "DSU Read-Only"), bgCardAlt, violet, 14, this::inspectDsuReadOnly)
+        ));
+        col.addView(logCtrl);
 
-        // Category chips
+        // Viewer card with category chips + taller terminal
+        LinearLayout viewerCard = card();
         HorizontalScrollView hscroll = new HorizontalScrollView(this);
         hscroll.setHorizontalScrollBarEnabled(false);
+        hscroll.setOnTouchListener((v, ev) -> {
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                v.getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            return false;
+        });
         LinearLayout.LayoutParams hslp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hslp.topMargin = dp(12);
-        hslp.bottomMargin = dp(8);
+        hslp.bottomMargin = dp(10);
         hscroll.setLayoutParams(hslp);
 
         chipRow = new LinearLayout(this);
@@ -701,12 +1357,11 @@ public class MainActivity extends Activity {
             chipRow.addView(chip);
         }
         hscroll.addView(chipRow);
-        logCard.addView(hscroll);
+        viewerCard.addView(hscroll);
 
-        // Embedded monospace viewer
         tvLogView = new TextView(this);
         tvLogView.setText(t(
-            "尚未加载日志。\n点击「一键提取最新日志」导出至文档文件夹并自动分类。",
+            "尚未加载日志。\n点击「提取最新日志」导出至文档文件夹并自动分类。",
             "No log loaded yet.\nTap \"Extract Latest Log\" to export to Documents and classify."));
         tvLogView.setTextColor(textTerm);
         tvLogView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
@@ -714,43 +1369,31 @@ public class MainActivity extends Activity {
         tvLogView.setTextIsSelectable(true);
         tvLogView.setPadding(dp(12), dp(10), dp(12), dp(10));
 
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int termH = Math.max(dp(340), Math.min(dp(560), (int) (screenH * 0.50f)));
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(330));
-        HorizontalScrollView termH = new HorizontalScrollView(this);
+            ViewGroup.LayoutParams.MATCH_PARENT, termH);
+        HorizontalScrollView termHView = new HorizontalScrollView(this);
         ScrollView termV = new ScrollView(this);
         termV.setLayoutParams(tlp);
         termV.setBackground(roundBg(bgTerm, border, 14));
+        termV.setNestedScrollingEnabled(true);
+        termV.setOnTouchListener((v, ev) -> {
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                v.getParent().requestDisallowInterceptTouchEvent(true);
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                v.getParent().requestDisallowInterceptTouchEvent(false);
+            }
+            return false;
+        });
         tvLogView.setLayoutParams(new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         tvLogView.setBackground(null);
-        termH.addView(tvLogView);
-        termV.addView(termH);
-        logCard.addView(termV);
-        root.addView(logCard);
-
-        // Credits / Thanks card
-        LinearLayout creditsCard = card();
-        creditsCard.addView(label(t("致谢 · GitHub 项目提供者", "Credits · GitHub Contributors"), 15, textPri, true));
-        TextView crDesc = label(
-            t("感谢以下开源项目的作者与贡献者（点击打开 GitHub）：",
-              "Thanks to the open-source authors and contributors below (tap to open):"),
-            12, textSec, false);
-        crDesc.setPadding(0, dp(4), 0, dp(2));
-        creditsCard.addView(crDesc);
-
-        creditsCard.addView(creditItem(
-            "1",
-        creditsCard.addView(creditItem(
-            "2",
-            "melvincarroz / ios-hyper",
-            "https://github.com/melvincarroz/ios-hyper",
-            "https://github.com/melvincarroz/ios-hyper"));
-        creditsCard.addView(creditItem(
-            "3",
-            "jiuyan660 / ios-hyper",
-            "https://github.com/jiuyan660/ios-hyper",
-            "https://github.com/jiuyan660/ios-hyper"));
-        root.addView(creditsCard);
+        termHView.addView(tvLogView);
+        termV.addView(termHView);
+        viewerCard.addView(termV);
+        col.addView(viewerCard);
 
         updateChipStyles();
         return scroll;
@@ -769,18 +1412,25 @@ public class MainActivity extends Activity {
     private void selectCategory(int cat) {
         currentCat = cat;
         updateChipStyles();
-        tvLogView.setText(LogParser.formatCategory(parsedLog, currentCat, lastHyperFg, isZh));
+        renderLogUi();
+    }
+
+    private void renderLogUi() {
+        if (tvLogView == null) return;
+        updateChipStyles();
+        tvLogView.setText(LogParser.formatCategory(parsedLog, currentCat, lastHyperFg, readAppLogText(), isZh));
+        scheduleBackdropRefresh();
     }
 
     private void setStatus(String msg, int kind) {
+        // No persistent status line is rendered on any page; keep latest state internally only.
         lastStatusMsg = msg;
         lastStatusKind = kind;
-        runOnUiThread(() -> {
-            if (tvStatus != null) {
-                tvStatus.setText(msg);
-                tvStatus.setTextColor(statusColor(kind));
-            }
-        });
+    }
+
+    private void updateAllBadges(String slotText, int slotColor, String rootText, int rootColor) {
+        for (TextView tv : slotBadges) setBadge(tv, slotText, slotColor);
+        for (TextView tv : rootBadges) setBadge(tv, rootText, rootColor);
     }
 
     private void setBadge(TextView tv, String text, int color) {
@@ -802,8 +1452,14 @@ public class MainActivity extends Activity {
     }
 
     private CmdResult runSu(String script) {
-        String preview = script.length() > 140 ? script.substring(0, 140).replace('\n', ' ') + "..." : script.replace('\n', ' ');
-        appendAppLog("SU> " + preview);
+        return runSu(script, true);
+    }
+
+    private CmdResult runSu(String script, boolean logCmd) {
+        if (logCmd) {
+            String preview = script.length() > 140 ? script.substring(0, 140).replace('\n', ' ') + "..." : script.replace('\n', ' ');
+            appendAppLog("SU> " + preview);
+        }
         try {
             Process p = new ProcessBuilder("su", "-c", script)
                 .redirectErrorStream(true)
@@ -817,18 +1473,28 @@ public class MainActivity extends Activity {
             }
             int code = p.waitFor();
             String out = sb.toString().trim();
-            String outPreview = out.length() > 600 ? out.substring(0, 600) + "...(truncated)" : out;
-            appendAppLog("SU< code=" + code + (outPreview.isEmpty() ? "" : "\n" + outPreview));
+            if (logCmd) {
+                String outPreview = out.length() > 600 ? out.substring(0, 600) + "...(truncated)" : out;
+                appendAppLog("SU< code=" + code + (outPreview.isEmpty() ? "" : "\n" + outPreview));
+            }
             return new CmdResult(code, out);
         } catch (Exception e) {
             String err = e.getMessage() == null ? e.toString() : e.getMessage();
-            appendAppLog("SU! exception: " + err);
+            if (logCmd) appendAppLog("SU! exception: " + err);
             return new CmdResult(-1, err);
         }
     }
 
-    private void refreshStatus() {
-        setStatus(t("正在读取槽位 / Root / 电池状态…", "Reading slot / Root / battery status…"), 0);
+    private void refreshAll() {
+        refreshAll(false);
+    }
+
+    private void refreshAll(boolean notifyUser) {
+        refreshStatus(notifyUser);
+        scanBootImages(false, false);
+    }
+
+    private void refreshStatus(boolean notifyUser) {
         new Thread(() -> {
             CmdResult r = runSu(
                 "echo SLOT=$(getprop ro.boot.slot_suffix)\n" +
@@ -836,25 +1502,21 @@ public class MainActivity extends Activity {
                 "echo VOLT=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)\n" +
                 "echo CURR=$(cat /sys/class/power_supply/battery/current_now 2>/dev/null)\n" +
                 "echo TEMP=$(cat /sys/class/power_supply/battery/temp 2>/dev/null)\n" +
-                "echo CYC=$(cat /sys/class/power_supply/battery/cycle_count 2>/dev/null)\n" +
-                "echo MHEX=$(dd if=/dev/block/by-name/boot_b bs=1M skip=8 count=1 2>/dev/null | od -An -tx1 -N16 | tr -d ' \\n')\n" +
-                "echo BSIZE=$(blockdev --getsize64 /dev/block/by-name/boot_b 2>/dev/null)\n" +
-                "echo HAS_SW=$( [ -f /data/adb/ios-hyper/restart-to-ios.sh ] && echo yes || echo no )\n"
+                "echo CYC=$(cat /sys/class/power_supply/battery/cycle_count 2>/dev/null)\n"
             );
             runOnUiThread(() -> {
                 rootChecked = true;
                 if (r.code != 0) {
                     rootOk = false;
-                    setBadge(tvRootBadge, t("Root 未授权", "Root Denied"), red);
-                    setBadge(tvSlotBadge, t("槽位未知", "Slot Unknown"), amber);
-                    lastBootbInfo = t("请在 KernelSU / Magisk 中授予 Root 权限后点「刷新」。",
-                        "Grant Root in KernelSU / Magisk, then tap Refresh.");
-                    tvBootbInfo.setText(lastBootbInfo);
-                    setStatus(t("Root 调用失败 (code=", "Root call failed (code=") + r.code + ")", 3);
+                    updateAllBadges(t("槽位未知", "Slot Unknown"), amber,
+                        t("Root 未授权", "Root Denied"), red);
+                    if (notifyUser) {
+                        Toast.makeText(this, t("Root 未授权 (code=", "Root denied (code=") + r.code + ")", Toast.LENGTH_SHORT).show();
+                    }
                     return;
                 }
                 rootOk = true;
-                String slot = "?", cap = "?", volt = "0", curr = "0", temp = "0", cyc = "?", bsize = "?", hasSw = "no", mhex = "";
+                String slot = "?", cap = "?", volt = "0", curr = "0", temp = "0", cyc = "?";
                 for (String line : r.out.split("\n")) {
                     if (line.startsWith("SLOT=")) slot = line.substring(5).trim();
                     else if (line.startsWith("CAP=")) cap = line.substring(4).trim();
@@ -862,36 +1524,276 @@ public class MainActivity extends Activity {
                     else if (line.startsWith("CURR=")) curr = line.substring(5).trim();
                     else if (line.startsWith("TEMP=")) temp = line.substring(5).trim();
                     else if (line.startsWith("CYC=")) cyc = line.substring(4).trim();
-                    else if (line.startsWith("BSIZE=")) bsize = line.substring(6).trim();
-                    else if (line.startsWith("HAS_SW=")) hasSw = line.substring(7).trim();
-                    else if (line.startsWith("MHEX=")) mhex = line.substring(5).trim();
                 }
                 currentSlot = slot;
-                setBadge(tvRootBadge, t("Root 已就绪", "Root Ready"), green);
-                setBadge(tvSlotBadge,
+                updateAllBadges(
                     t("当前槽位: ", "Slot: ") + slot + ("_a".equals(slot) ? " (HyperOS)" : " ⚠"),
-                    "_a".equals(slot) ? green : red);
-                long bs = parseLong(bsize);
-                boolean hasIosh = mhex.startsWith("494f5348424f4f54");
-                lastBootbInfo = "boot_b: " + (bs > 0 ? (bs / (1024 * 1024)) + " MiB" : "?")
-                    + "  |  " + t("切iOS: ", "Switch: ")
-                    + ("yes".equals(hasSw) ? t("外部脚本✓", "Script✓") : t("内置引擎✓", "Built-in✓"))
-                    + (hasIosh ? "  |  IOSHBOOT✓" : "");
-                tvBootbInfo.setText(lastBootbInfo);
-                double vV = parseLong(volt) / 1e6;
-                double cMa = parseLong(curr) / 1e3;
-                double tC = parseLong(temp) / 10.0;
-                lastBatteryInfo = String.format(Locale.US,
-                    isZh ? "HyperOS 电池: %s%%  ·  %.3f V  ·  %.0f mA  ·  %.1f °C  ·  循环 %s"
-                         : "HyperOS Battery: %s%%  ·  %.3f V  ·  %.0f mA  ·  %.1f °C  ·  Cyc %s",
-                    cap, vV, cMa, tC, cyc);
-                tvBatteryInfo.setText(lastBatteryInfo);
+                    "_a".equals(slot) ? green : red,
+                    t("Root 已就绪", "Root Ready"), green);
                 lastHyperFg = String.format(Locale.US,
                     "/sys/class/power_supply/battery/capacity:%s\nvoltage_now:%s\ncurrent_now:%s\ntemp:%s\ncycle_count:%s",
                     cap, volt, curr, temp, cyc);
-                setStatus(t("状态已刷新", "Status refreshed"), 1);
+                if (notifyUser) {
+                    Toast.makeText(this, t("已刷新", "Refreshed"), Toast.LENGTH_SHORT).show();
+                }
+                scheduleBackdropRefresh();
             });
         }).start();
+    }
+
+    private void scanBootImages(boolean notifyUser) {
+        scanBootImages(notifyUser, false);
+    }
+
+    private void scanBootImages(boolean notifyUser, boolean quiet) {
+        if (scanning) return;
+        scanning = true;
+        new Thread(() -> {
+            String script =
+                "resolve_dir() {\n" +
+                "  p=\"$1\"; name=\"$2\"\n" +
+                "  if [ -d \"$p/$name\" ]; then echo \"$p/$name\"; return; fi\n" +
+                "  find \"$p\" -mindepth 1 -maxdepth 1 -type d -iname \"$name\" 2>/dev/null | head -n 1\n" +
+                "}\n" +
+                "scan_one() {\n" +
+                "  prio=\"$1\"; label=\"$2\"; dir=\"$3\"\n" +
+                "  echo \"DIR|$prio|$dir\"\n" +
+                "  [ -n \"$dir\" ] && [ -d \"$dir\" ] || return 0\n" +
+                "  find \"$dir\" -maxdepth 1 -type f -iname '*.img' 2>/dev/null | while IFS= read -r f; do\n" +
+                "    ep=$(stat -c %Y \"$f\" 2>/dev/null || echo 0)\n" +
+                "    sz=$(stat -c %s \"$f\" 2>/dev/null || echo 0)\n" +
+                "    dt=$(date -r \"$f\" '+%m-%d %H:%M' 2>/dev/null || echo '')\n" +
+                "    echo \"IMG|$prio|$ep|$sz|$dt|$label|$f\"\n" +
+                "  done\n" +
+                "}\n" +
+                "D1='/sdcard/Download'\n" +
+                "D2=$(resolve_dir '/sdcard/Download' 'WeiXin')\n" +
+                "D3=$(resolve_dir '/sdcard/Download' 'MiShare')\n" +
+                "scan_one 1 'Download' \"$D1\"\n" +
+                "scan_one 2 'Download/WeiXin' \"$D2\"\n" +
+                "scan_one 3 'Download/MiShare' \"$D3\"\n";
+            CmdResult r = runSu(script, !quiet);
+            List<BootImageCandidate> list = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            String d1 = DOWNLOAD_DIR, d2 = DOWNLOAD_DIR + "/WeiXin", d3 = DOWNLOAD_DIR + "/MiShare";
+            if (r.code == 0 && !r.out.isEmpty()) {
+                for (String line : r.out.split("\n")) {
+                    if (line.startsWith("DIR|")) {
+                        String[] p = line.split("\\|", 3);
+                        if (p.length >= 3 && !p[2].trim().isEmpty()) {
+                            int prio = (int) parseLong(p[1]);
+                            String path = p[2].trim();
+                            if (prio == 1) d1 = path;
+                            else if (prio == 2) d2 = path;
+                            else if (prio == 3) d3 = path;
+                        }
+                    } else if (line.startsWith("IMG|")) {
+                        String[] p = line.split("\\|", 7);
+                        if (p.length >= 7) {
+                            String fp = p[6].trim();
+                            if (seen.add(fp)) {
+                                list.add(new BootImageCandidate(
+                                    (int) parseLong(p[1]),
+                                    parseLong(p[2]),
+                                    parseLong(p[3]),
+                                    p[4].trim(),
+                                    p[5].trim(),
+                                    fp
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Collections.sort(list, (a, b) -> {
+                int cmp = Long.compare(b.mtimeEpoch, a.mtimeEpoch);
+                if (cmp != 0) return cmp;
+                return Integer.compare(a.priority, b.priority);
+            });
+            BootImageCandidate best = null;
+            for (BootImageCandidate c : list) {
+                if (!c.isBackup && c.isBootName) {
+                    best = c;
+                    break;
+                }
+            }
+            if (best == null) {
+                for (BootImageCandidate c : list) {
+                    if (!c.isBackup && c.isExactSize) {
+                        best = c;
+                        break;
+                    }
+                }
+            }
+            StringBuilder sigBuf = new StringBuilder();
+            sigBuf.append(best != null ? best.path + "|" + best.mtimeEpoch : "none");
+            for (int i = 0; i < Math.min(list.size(), 5); i++) {
+                BootImageCandidate c = list.get(i);
+                sigBuf.append(';').append(c.path).append(':').append(c.mtimeEpoch).append(':').append(c.sizeBytes);
+            }
+            final String sig = sigBuf.toString();
+            final String fd1 = d1, fd2 = d2, fd3 = d3;
+            final BootImageCandidate fBest = best;
+            final boolean changed = !sig.equals(lastScanSignature);
+            if (!quiet || changed) {
+                appendAppLog("scanBootImages: found=" + list.size()
+                    + ", latest=" + (best != null ? (best.sourceLabel + "/" + best.name) : "none"));
+            }
+            runOnUiThread(() -> {
+                scanning = false;
+                boolean first = !scanDone;
+                scanDone = true;
+                resolvedDir1 = fd1;
+                resolvedDir2 = fd2;
+                resolvedDir3 = fd3;
+                if (first || changed || notifyUser) {
+                    lastScanSignature = sig;
+                    scannedImages.clear();
+                    scannedImages.addAll(list);
+                    latestBootImg = fBest;
+                    renderScanUi();
+                    scheduleBackdropRefresh();
+                }
+                if (notifyUser) {
+                    String msg = (fBest != null)
+                        ? t("已找到最新镜像：", "Latest: ") + fBest.sourceLabel + "/" + fBest.name
+                        : t("3 个目录中未找到 boot 镜像", "No boot image found in 3 folders");
+                    Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
+                }
+            });
+        }).start();
+    }
+
+    private void renderScanUi() {
+        if (!scanDone) {
+            if (tvHomeLatestImg != null) {
+                tvHomeLatestImg.setText(t("启动时自动扫描 Download · WeiXin · MiShare…",
+                    "Auto-scanning Download · WeiXin · MiShare…"));
+                tvHomeLatestImg.setTextColor(textSec);
+            }
+            if (tvFlashLatestTitle != null) {
+                tvFlashLatestTitle.setText(t("正在扫描…", "Scanning…"));
+                tvFlashLatestTitle.setTextColor(accent);
+            }
+            return;
+        }
+        if (latestBootImg != null) {
+            String sizeTag = String.format(Locale.US, "%.1f MB", latestBootImg.sizeBytes / (1024.0 * 1024.0))
+                + (latestBootImg.isExactSize ? " ✓" : "");
+            if (tvHomeLatestImg != null) {
+                tvHomeLatestImg.setText(
+                    latestBootImg.name + "\n"
+                        + latestBootImg.sourceLabel + "  ·  " + sizeTag + "  ·  " + latestBootImg.dateStr);
+                tvHomeLatestImg.setTextColor(textPri);
+            }
+            if (btnHomeFlashLatest != null) {
+                btnHomeFlashLatest.setText(t("预检并刷入", "Check & Flash"));
+            }
+            if (tvFlashLatestTitle != null) {
+                tvFlashLatestTitle.setText(latestBootImg.name);
+                tvFlashLatestTitle.setTextColor(green);
+            }
+            if (tvFlashLatestMeta != null) {
+                tvFlashLatestMeta.setText(
+                    latestBootImg.sourceLabel + "  ·  " + sizeTag + "  ·  " + latestBootImg.dateStr);
+            }
+            if (btnFlashLatestAction != null) {
+                btnFlashLatestAction.setText(t("刷入此镜像", "Flash Latest"));
+            }
+        } else {
+            if (tvHomeLatestImg != null) {
+                tvHomeLatestImg.setText(t("未找到非备份 boot 镜像。",
+                    "No non-backup boot image found."));
+                tvHomeLatestImg.setTextColor(amber);
+            }
+            if (btnHomeFlashLatest != null) {
+                btnHomeFlashLatest.setText(t("去选择镜像", "Pick Image"));
+            }
+            if (tvFlashLatestTitle != null) {
+                tvFlashLatestTitle.setText(t("未找到 boot 镜像", "No boot image found"));
+                tvFlashLatestTitle.setTextColor(amber);
+            }
+            if (tvFlashLatestMeta != null) {
+                tvFlashLatestMeta.setText(t(
+                    "已扫描 Download / WeiXin / MiShare（跳过备份）",
+                    "Scanned Download / WeiXin / MiShare (backups skipped)"));
+            }
+            if (btnFlashLatestAction != null) {
+                btnFlashLatestAction.setText(t("重扫", "Rescan"));
+            }
+        }
+
+        if (flashRecentList != null) {
+            flashRecentList.removeAllViews();
+            if (scannedImages.isEmpty()) {
+                TextView empty = label(t("暂无 .img 文件。", "No .img files found."), 12, textSec, false);
+                empty.setPadding(0, dp(4), 0, dp(2));
+                flashRecentList.addView(empty);
+            } else {
+                int showCount = Math.min(scannedImages.size(), 4);
+                for (int i = 0; i < showCount; i++) {
+                    final BootImageCandidate c = scannedImages.get(i);
+                    boolean isLatest = (latestBootImg != null && latestBootImg.path.equals(c.path));
+                    LinearLayout row = new LinearLayout(this);
+                    row.setOrientation(LinearLayout.VERTICAL);
+                    int fill = isLatest
+                        ? ((green & 0x00FFFFFF) | (darkMode ? 0x1F000000 : 0x14000000))
+                        : bgCardAlt;
+                    int st = isLatest
+                        ? ((green & 0x00FFFFFF) | 0x55000000)
+                        : border;
+                    row.setBackground(rippleBg(fill, st, 12));
+                    row.setPadding(dp(11), dp(7), dp(11), dp(7));
+                    LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                    rlp.topMargin = dp(6);
+                    row.setLayoutParams(rlp);
+
+                    LinearLayout topLine = new LinearLayout(this);
+                    topLine.setOrientation(LinearLayout.HORIZONTAL);
+                    topLine.setGravity(Gravity.CENTER_VERTICAL);
+                    TextView nameTv = label(c.name, 13, isLatest ? green : textPri, true);
+                    nameTv.setSingleLine(true);
+                    nameTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+                    nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                    topLine.addView(nameTv);
+
+                    if (isLatest) {
+                        topLine.addView(miniTag(t("最新", "NEW"), green));
+                    } else if (c.isBackup) {
+                        topLine.addView(miniTag(t("备份", "BAK"), amber));
+                    }
+                    row.addView(topLine);
+
+                    String shortSrc = c.sourceLabel.replace("Download/", "");
+                    String meta = shortSrc + "  ·  "
+                        + String.format(Locale.US, "%.1f MB", c.sizeBytes / (1024.0 * 1024.0))
+                        + "  ·  " + c.dateStr;
+                    TextView metaTv = label(meta, 11, textSec, false);
+                    metaTv.setPadding(0, dp(2), 0, 0);
+                    row.addView(metaTv);
+
+                    row.setOnClickListener(v -> precheckAndConfirmFlash(c.path));
+                    flashRecentList.addView(row);
+                }
+            }
+        }
+    }
+
+    private TextView miniTag(String text, int color) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextColor(color);
+        tv.setPadding(dp(6), dp(2), dp(6), dp(2));
+        int bg = (color & 0x00FFFFFF) | (darkMode ? 0x2A000000 : 0x1A000000);
+        tv.setBackground(roundBg(bg, 0, 999));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.leftMargin = dp(6);
+        tv.setLayoutParams(lp);
+        return tv;
     }
 
     private long parseLong(String s) {
@@ -978,7 +1880,7 @@ public class MainActivity extends Activity {
                     new AlertDialog.Builder(this, dialogTheme())
                         .setTitle(t("切换失败 (code=", "Switch failed (code=") + r.code + ")")
                         .setMessage(r.out.isEmpty() ? t("(无输出)", "(no output)") : r.out)
-                        .setPositiveButton(t("导出 App 日志", "Export App Log"), (d, w) -> exportAppLog())
+                        .setPositiveButton(t("查看 App 日志", "View App Log"), (d, w) -> exportAppLogDialog())
                         .setNegativeButton(t("知道了", "OK"), null)
                         .show();
                 });
@@ -987,39 +1889,74 @@ public class MainActivity extends Activity {
         }).start();
     }
 
-    private void pickFromDownload() {
+    private void pickFromDir(int priority, String displayLabel) {
         if (busy) return;
-        setStatus(t("正在扫描 /sdcard/Download/*.img …", "Scanning /sdcard/Download/*.img…"), 0);
+        setStatus(t("正在扫描 ", "Scanning ") + displayLabel + "…", 0);
         new Thread(() -> {
-            CmdResult r = runSu(
-                "ls -1t /sdcard/Download/*.img 2>/dev/null | head -n 20 | while read f; do " +
-                "  sz=$(stat -c %s \"$f\" 2>/dev/null || echo 0); " +
-                "  mt=$(date -r \"$f\" '+%m-%d %H:%M' 2>/dev/null || echo ''); " +
-                "  echo \"$sz|$mt|$f\"; " +
-                "done"
-            );
+            String targetName = (priority == 2) ? "WeiXin" : (priority == 3 ? "MiShare" : "");
+            String script;
+            if (priority == 1) {
+                script = "DIR='/sdcard/Download'\n";
+            } else {
+                script =
+                    "DIR='/sdcard/Download/" + targetName + "'\n" +
+                    "if [ ! -d \"$DIR\" ]; then\n" +
+                    "  DIR=$(find '/sdcard/Download' -mindepth 1 -maxdepth 1 -type d -iname '" + targetName + "' 2>/dev/null | head -n 1)\n" +
+                    "fi\n";
+            }
+            script +=
+                "[ -n \"$DIR\" ] && [ -d \"$DIR\" ] || { echo 'MISSING_DIR'; exit 0; }\n" +
+                "echo \"DIR=$DIR\"\n" +
+                "find \"$DIR\" -maxdepth 1 -type f -iname '*.img' 2>/dev/null | while IFS= read -r f; do\n" +
+                "  ep=$(stat -c %Y \"$f\" 2>/dev/null || echo 0)\n" +
+                "  sz=$(stat -c %s \"$f\" 2>/dev/null || echo 0)\n" +
+                "  mt=$(date -r \"$f\" '+%m-%d %H:%M' 2>/dev/null || echo '')\n" +
+                "  echo \"ROW|$ep|$sz|$mt|$f\"\n" +
+                "done\n";
+            CmdResult r = runSu(script);
+            List<BootImageCandidate> found = new ArrayList<>();
+            String actualDir = displayLabel;
+            boolean missing = r.out.contains("MISSING_DIR");
+            if (!missing && r.code == 0 && !r.out.isEmpty()) {
+                for (String line : r.out.split("\n")) {
+                    if (line.startsWith("DIR=")) {
+                        actualDir = line.substring(4).trim();
+                    } else if (line.startsWith("ROW|")) {
+                        String[] p = line.split("\\|", 5);
+                        if (p.length >= 5) {
+                            found.add(new BootImageCandidate(
+                                priority, parseLong(p[1]), parseLong(p[2]), p[3].trim(), displayLabel, p[4].trim()));
+                        }
+                    }
+                }
+            }
+            Collections.sort(found, (a, b) -> Long.compare(b.mtimeEpoch, a.mtimeEpoch));
+            final String fActualDir = actualDir;
             runOnUiThread(() -> {
-                if (r.code != 0 || r.out.isEmpty()) {
+                if (priority == 2 && !missing) resolvedDir2 = fActualDir;
+                if (priority == 3 && !missing) resolvedDir3 = fActualDir;
+                if (missing || found.isEmpty()) {
                     showMsg(t("未找到镜像", "No Image Found"),
-                        t("请先把 boot_b-avb.img 放到 /sdcard/Download/ 目录（或点「浏览其他文件」）。",
-                          "Place boot_b-avb.img into /sdcard/Download/ first, or tap \"Browse files…\"."));
-                    setStatus(t("Download 中无 .img 文件", "No .img in Download"), 2);
+                        missing
+                            ? t("目录不存在：/sdcard/" + displayLabel + "\n请确认目录已创建或放入 .img 文件。",
+                                "Directory not found: /sdcard/" + displayLabel)
+                            : t("目录 " + fActualDir + " 下未找到 .img 文件。",
+                                "No .img files found in " + fActualDir));
+                    setStatus(displayLabel + t(" 中无 .img 文件", " has no .img files"), 2);
                     return;
                 }
-                String[] rows = r.out.split("\n");
-                String[] labels = new String[rows.length];
-                String[] paths = new String[rows.length];
-                for (int i = 0; i < rows.length; i++) {
-                    String[] p = rows[i].split("\\|", 3);
-                    long sz = p.length > 0 ? parseLong(p[0]) : 0;
-                    String mt = p.length > 1 ? p[1] : "";
-                    String fp = p.length > 2 ? p[2] : rows[i];
-                    paths[i] = fp;
-                    String name = new File(fp).getName();
-                    labels[i] = name + "\n" + String.format(Locale.US, "%.1f MB  ·  %s", sz / (1024.0 * 1024.0), mt);
+                int count = Math.min(found.size(), 25);
+                String[] labels = new String[count];
+                String[] paths = new String[count];
+                for (int i = 0; i < count; i++) {
+                    BootImageCandidate c = found.get(i);
+                    paths[i] = c.path;
+                    String tag = c.isBackup ? t(" [备份]", " [BAK]") : (c.isBootName && i == 0 ? t(" [最新]", " [NEW]") : "");
+                    labels[i] = c.name + tag + "\n"
+                        + String.format(Locale.US, "%.1f MB  ·  %s", c.sizeBytes / (1024.0 * 1024.0), c.dateStr);
                 }
                 new AlertDialog.Builder(this, dialogTheme())
-                    .setTitle(t("选择要刷入 boot_b 的镜像", "Select Image for boot_b"))
+                    .setTitle(displayLabel + t(" · 选择镜像", " · Select Image"))
                     .setItems(labels, (d, idx) -> precheckAndConfirmFlash(paths[idx]))
                     .setNegativeButton(t("取消", "Cancel"), null)
                     .show();
@@ -1108,6 +2045,7 @@ public class MainActivity extends Activity {
                 boolean hasMagic = fMag.contains("IOSHBOOT");
                 boolean sumMatch = !fSum.isEmpty() && fSum.toLowerCase(Locale.US).contains(fSha.toLowerCase(Locale.US));
                 String msg = t("文件: ", "File: ") + new File(path).getName() + "\n"
+                    + t("路径: ", "Path: ") + path + "\n"
                     + t("大小: ", "Size: ") + fSz + " B (96 MiB ✓)\n"
                     + t("IOSHBOOT 魔数: ", "IOSHBOOT Magic: ")
                     + (hasMagic ? t("✓ 已检测到", "✓ Detected") : t("⚠ 未检测到（请确认来源！）", "⚠ Missing (verify source!)")) + "\n"
@@ -1154,7 +2092,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (r.code == 0 && r.out.contains("FLASH_OK=1")) {
                     setStatus(t("boot_b 刷入并回读校验通过 ✓", "boot_b flashed & verified ✓"), 1);
-                    refreshStatus();
+                    refreshAll();
                     new AlertDialog.Builder(this, dialogTheme())
                         .setTitle(t("刷入成功 ✓", "Flash Complete ✓"))
                         .setMessage(t(
@@ -1191,13 +2129,188 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    private boolean isCleanableBootImage(BootImageCandidate c) {
+        String lower = c.name.toLowerCase(Locale.US);
+        return c.isBackup
+            || c.isExactSize
+            || lower.startsWith("boot_b")
+            || lower.startsWith("ios-boot")
+            || lower.contains("test-boot");
+    }
+
+    private void confirmCleanOldImages() {
+        if (busy) return;
+        setStatus(t("正在扫描可清理的旧镜像…", "Scanning old images…"), 0);
+        new Thread(() -> {
+            String script =
+                "resolve_dir() {\n" +
+                "  p=\"$1\"; name=\"$2\"\n" +
+                "  if [ -d \"$p/$name\" ]; then echo \"$p/$name\"; return; fi\n" +
+                "  find \"$p\" -mindepth 1 -maxdepth 1 -type d -iname \"$name\" 2>/dev/null | head -n 1\n" +
+                "}\n" +
+                "scan_one() {\n" +
+                "  prio=\"$1\"; label=\"$2\"; dir=\"$3\"\n" +
+                "  [ -n \"$dir\" ] && [ -d \"$dir\" ] || return 0\n" +
+                "  find \"$dir\" -maxdepth 1 -type f -iname '*.img' 2>/dev/null | while IFS= read -r f; do\n" +
+                "    ep=$(stat -c %Y \"$f\" 2>/dev/null || echo 0)\n" +
+                "    sz=$(stat -c %s \"$f\" 2>/dev/null || echo 0)\n" +
+                "    dt=$(date -r \"$f\" '+%m-%d %H:%M' 2>/dev/null || echo '')\n" +
+                "    echo \"IMG|$prio|$ep|$sz|$dt|$label|$f\"\n" +
+                "  done\n" +
+                "}\n" +
+                "D1='/sdcard/Download'\n" +
+                "D2=$(resolve_dir '/sdcard/Download' 'WeiXin')\n" +
+                "D3=$(resolve_dir '/sdcard/Download' 'MiShare')\n" +
+                "scan_one 1 'Download' \"$D1\"\n" +
+                "scan_one 2 'Download/WeiXin' \"$D2\"\n" +
+                "scan_one 3 'Download/MiShare' \"$D3\"\n";
+            CmdResult r = runSu(script);
+            List<BootImageCandidate> bootList = new ArrayList<>();
+            List<BootImageCandidate> bakList = new ArrayList<>();
+            Set<String> seen = new HashSet<>();
+            if (r.code == 0 && !r.out.isEmpty()) {
+                for (String line : r.out.split("\n")) {
+                    if (!line.startsWith("IMG|")) continue;
+                    String[] p = line.split("\\|", 7);
+                    if (p.length < 7) continue;
+                    String fp = p[6].trim();
+                    if (!seen.add(fp)) continue;
+                    BootImageCandidate c = new BootImageCandidate(
+                        (int) parseLong(p[1]), parseLong(p[2]), parseLong(p[3]),
+                        p[4].trim(), p[5].trim(), fp);
+                    if (!isCleanableBootImage(c)) continue;
+                    if (c.isBackup) bakList.add(c);
+                    else bootList.add(c);
+                }
+            }
+            Collections.sort(bootList, (a, b) -> {
+                int cmp = Long.compare(b.mtimeEpoch, a.mtimeEpoch);
+                return cmp != 0 ? cmp : Integer.compare(a.priority, b.priority);
+            });
+            Collections.sort(bakList, (a, b) -> {
+                int cmp = Long.compare(b.mtimeEpoch, a.mtimeEpoch);
+                return cmp != 0 ? cmp : Integer.compare(a.priority, b.priority);
+            });
+
+            List<BootImageCandidate> keepList = new ArrayList<>();
+            List<String> keepTags = new ArrayList<>();
+            List<BootImageCandidate> delList = new ArrayList<>();
+
+            for (int i = 0; i < bootList.size(); i++) {
+                if (i == 0) {
+                    keepList.add(bootList.get(i));
+                    keepTags.add(t("最新", "Latest"));
+                } else if (i == 1) {
+                    keepList.add(bootList.get(i));
+                    keepTags.add(t("上一版", "Previous"));
+                } else {
+                    delList.add(bootList.get(i));
+                }
+            }
+            for (int i = 0; i < bakList.size(); i++) {
+                if (i == 0) {
+                    keepList.add(bakList.get(i));
+                    keepTags.add(t("最新备份", "Latest backup"));
+                } else {
+                    delList.add(bakList.get(i));
+                }
+            }
+
+            long totalDelBytes = 0;
+            for (BootImageCandidate c : delList) totalDelBytes += c.sizeBytes;
+            final long fTotalDelBytes = totalDelBytes;
+
+            runOnUiThread(() -> {
+                if (delList.isEmpty()) {
+                    StringBuilder info = new StringBuilder();
+                    info.append(t("当前没有可清理的旧 boot 镜像（策略：保留最新 + 上一版 + 最新 1 份备份）。\n",
+                                  "No old boot images to clean (keeps latest + previous + latest backup).\n"));
+                    if (!keepList.isEmpty()) {
+                        info.append('\n').append(t("已保留：", "Kept:")).append('\n');
+                        for (int i = 0; i < keepList.size(); i++) {
+                            BootImageCandidate c = keepList.get(i);
+                            info.append("• [").append(keepTags.get(i)).append("] ")
+                                .append(c.sourceLabel.replace("Download/", "")).append('/').append(c.name).append('\n');
+                        }
+                    }
+                    showMsg(t("无需清理", "Nothing to Clean"), info.toString().trim());
+                    setStatus(t("无需清理旧镜像", "No old images to clean"), 1);
+                    return;
+                }
+                StringBuilder msg = new StringBuilder();
+                msg.append(t("保留（最新 + 上一版 + 最新备份）：\n", "Keep (latest + previous + latest backup):\n"));
+                for (int i = 0; i < keepList.size(); i++) {
+                    BootImageCandidate c = keepList.get(i);
+                    msg.append("• [").append(keepTags.get(i)).append("] ")
+                       .append(c.sourceLabel.replace("Download/", "")).append('/').append(c.name).append('\n');
+                }
+                msg.append('\n').append(String.format(Locale.US,
+                    isZh ? "将删除 %d 个旧镜像（约释放 %.1f MB）：\n"
+                         : "Will delete %d old image(s) (~%.1f MB):\n",
+                    delList.size(), fTotalDelBytes / (1024.0 * 1024.0)));
+                for (BootImageCandidate c : delList) {
+                    msg.append("× ").append(c.sourceLabel.replace("Download/", "")).append('/').append(c.name)
+                       .append(String.format(Locale.US, " (%.1f MB · %s)\n", c.sizeBytes / (1024.0 * 1024.0), c.dateStr));
+                }
+                new AlertDialog.Builder(this, dialogTheme())
+                    .setTitle(t("清理旧镜像？", "Clean Old Images?"))
+                    .setMessage(msg.toString().trim())
+                    .setPositiveButton(t("确认删除", "Delete"), (d, w) -> doCleanOldImages(delList))
+                    .setNegativeButton(t("取消", "Cancel"), null)
+                    .show();
+                setStatus(t("等待确认清理", "Awaiting cleanup confirmation"), 2);
+            });
+        }).start();
+    }
+
+    private void doCleanOldImages(List<BootImageCandidate> delList) {
+        if (busy || delList.isEmpty()) return;
+        busy = true;
+        setStatus(t("正在清理旧镜像…", "Cleaning old images…"), 0);
+        new Thread(() -> {
+            int deleted = 0;
+            long freed = 0;
+            StringBuilder failBuf = new StringBuilder();
+            for (BootImageCandidate c : delList) {
+                CmdResult r = runSu("rm -f " + shQuote(c.path) + " && [ ! -e " + shQuote(c.path) + " ]");
+                if (r.code == 0) {
+                    deleted++;
+                    freed += c.sizeBytes;
+                    appendAppLog("cleanOldImages: deleted " + c.path);
+                } else {
+                    failBuf.append(c.name).append(": ").append(r.out).append('\n');
+                }
+            }
+            busy = false;
+            final int fDel = deleted;
+            final long fFreed = freed;
+            final String fFail = failBuf.toString().trim();
+            runOnUiThread(() -> {
+                String summary = String.format(Locale.US,
+                    isZh ? "已清理 %d 个旧镜像，释放约 %.1f MB。\n已保留最新镜像、上一版与最新备份。"
+                         : "Deleted %d old image(s), freed ~%.1f MB.\nKept latest, previous, and latest backup.",
+                    fDel, fFreed / (1024.0 * 1024.0));
+                if (!fFail.isEmpty()) {
+                    summary += "\n\n" + t("删除失败：\n", "Failed:\n") + fFail;
+                }
+                showMsg(t("清理完成", "Cleanup Done"), summary);
+                setStatus(String.format(Locale.US,
+                    isZh ? "已清理 %d 个旧镜像（释放 %.1f MB）" : "Cleaned %d image(s) (%.1f MB)",
+                    fDel, fFreed / (1024.0 * 1024.0)), fFail.isEmpty() ? 1 : 2);
+                scanBootImages(false);
+            });
+        }).start();
+    }
+
     private void extractLog() {
         if (busy) return;
         busy = true;
         setStatus(t("正在从 boot_b 提取日志至文档文件夹…", "Extracting boot_b log to Documents…"), 0);
         String ts = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
-        String binPath = LOG_EXPORT_DIR + "/ios-log-" + ts + ".bin";
+        String binName = "ios-log-" + ts + ".bin";
+        String binPath = LOG_EXPORT_DIR + "/" + binName;
         String fgPath = LOG_EXPORT_DIR + "/hyperos-fg-" + ts + ".txt";
+        appendAppLog("extractLog: exporting " + binName + " (App log NOT merged)");
         new Thread(() -> {
             CmdResult r = runSu(
                 "set -e\n" +
@@ -1229,7 +2342,7 @@ public class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (r.code != 0 || r.out.isEmpty()) {
                     showMsg(t("未找到 .bin 日志", "No .bin Logs Found"),
-                        t("请先点击「一键提取最新日志」。", "Tap \"Extract Latest Log\" first."));
+                        t("请先点击「提取最新日志」。", "Tap \"Extract Latest Log\" first."));
                     return;
                 }
                 String[] paths = r.out.split("\n");
@@ -1267,8 +2380,9 @@ public class MainActivity extends Activity {
                 LogParser.ParsedLog p = LogParser.parse(localBin);
                 parsedLog = p;
                 lastLogBin = localBin;
+
                 runOnUiThread(() -> {
-                    tvLogView.setText(LogParser.formatCategory(p, currentCat, lastHyperFg, isZh));
+                    renderLogUi();
                     setStatus(
                         isZh ? ("已加载 " + srcBin.getName() + "（" + p.lines.size() + " 行 · 崩溃 " + p.errCount + "）")
                              : ("Loaded " + srcBin.getName() + " (" + p.lines.size() + " lines · " + p.errCount + " crashes)"),
@@ -1288,7 +2402,7 @@ public class MainActivity extends Activity {
 
     private void shareRawBundle() {
         if (lastLogBin == null || !lastLogBin.exists()) {
-            showMsg(t("暂无日志", "No Log Loaded"), t("请先点击「一键提取最新日志」。", "Tap \"Extract Latest Log\" first."));
+            showMsg(t("暂无日志", "No Log Loaded"), t("请先点击「提取最新日志」。", "Tap \"Extract Latest Log\" first."));
             return;
         }
         try {
@@ -1314,12 +2428,13 @@ public class MainActivity extends Activity {
     }
 
     private void exportOrCopyCategory() {
-        if (parsedLog == null) {
-            showMsg(t("暂无日志", "No Log Loaded"), t("请先点击「一键提取最新日志」。", "Tap \"Extract Latest Log\" first."));
+        if (currentCat != LogParser.CAT_APP_LOG && parsedLog == null) {
+            showMsg(t("暂无日志", "No Log Loaded"), t("请先点击「提取最新日志」。", "Tap \"Extract Latest Log\" first."));
             return;
         }
-        String text = LogParser.formatCategory(parsedLog, currentCat, lastHyperFg, isZh);
+        String text = LogParser.formatCategory(parsedLog, currentCat, lastHyperFg, readAppLogText(), isZh);
         String catName = LogParser.catNames(isZh)[currentCat];
+
         new AlertDialog.Builder(this, dialogTheme())
             .setTitle(t("当前分类：", "Category: ") + catName)
             .setItems(new String[]{
@@ -1372,5 +2487,392 @@ public class MainActivity extends Activity {
 
     private static String shQuote(String s) {
         return "'" + s.replace("'", "'\"'\"'") + "'";
+    }
+
+    /*
+     * Real-time frosted glass backdrop view (API 31+ RenderNode + RenderEffect blur).
+     * Samples the sibling pageHost strictly behind this capsule pill with re-entrancy guard.
+     */
+    private class GlassBackdropView extends View {
+        private View sourceView;
+        private RenderNode blurNode;
+        private boolean drawingBlur = false;
+        private final int[] srcLoc = new int[2];
+        private final int[] dstLoc = new int[2];
+        private float blurRadiusPx;
+
+        GlassBackdropView(Context ctx) {
+            super(ctx);
+            blurRadiusPx = dpF(30);
+            try {
+                blurNode = new RenderNode("glass_nav_blur");
+            } catch (Throwable ignored) {
+                blurNode = null;
+            }
+        }
+
+        void setSourceView(View v) {
+            sourceView = v;
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            if (drawingBlur || sourceView == null || blurNode == null || !canvas.isHardwareAccelerated()) {
+                return;
+            }
+            int w = getWidth();
+            int h = getHeight();
+            if (w <= 0 || h <= 0) return;
+
+            drawingBlur = true;
+            try {
+                sourceView.getLocationInWindow(srcLoc);
+                getLocationInWindow(dstLoc);
+                float dx = dstLoc[0] - srcLoc[0];
+                float dy = dstLoc[1] - srcLoc[1];
+
+                blurNode.setPosition(0, 0, w, h);
+                blurNode.setRenderEffect(RenderEffect.createBlurEffect(
+                    blurRadiusPx, blurRadiusPx, Shader.TileMode.CLAMP));
+
+                RecordingCanvas rc = blurNode.beginRecording(w, h);
+                try {
+                    rc.drawColor(bgPage);
+                    rc.translate(-dx, -dy);
+                    sourceView.draw(rc);
+                } finally {
+                    blurNode.endRecording();
+                }
+                canvas.drawRenderNode(blurNode);
+            } catch (Throwable ignored) {
+                // Graceful fallback: GlassBorderDrawable still renders translucent frosted glass
+            } finally {
+                drawingBlur = false;
+            }
+        }
+    }
+
+    /*
+     * Frosted glass tint overlay + top specular sheen + crisp capsule rim stroke.
+     */
+    private static class GlassBorderDrawable extends android.graphics.drawable.Drawable {
+        private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint sheenPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final RectF rect = new RectF();
+        private final boolean dark;
+        private final float radius;
+        private final float strokeW;
+
+        GlassBorderDrawable(boolean dark, float radiusPx, float strokeWidthPx) {
+            this.dark = dark;
+            this.radius = radiusPx;
+            this.strokeW = strokeWidthPx;
+            strokePaint.setStyle(Paint.Style.STROKE);
+            strokePaint.setStrokeWidth(strokeWidthPx);
+        }
+
+        @Override
+        protected void onBoundsChange(android.graphics.Rect b) {
+            super.onBoundsChange(b);
+            rect.set(b.left + strokeW * 0.5f, b.top + strokeW * 0.5f,
+                b.right - strokeW * 0.5f, b.bottom - strokeW * 0.5f);
+            float h = Math.max(1f, b.height());
+            fillPaint.setColor(dark ? 0xD9111827 : 0xE8F8FAFC);
+            sheenPaint.setShader(new android.graphics.LinearGradient(
+                0, b.top, 0, b.top + h * 0.50f,
+                dark ? 0x2EFFFFFF : 0x7AFFFFFF,
+                0x00FFFFFF,
+                Shader.TileMode.CLAMP));
+            strokePaint.setShader(new android.graphics.LinearGradient(
+                0, b.top, 0, b.bottom,
+                dark ? new int[]{0x66FFFFFF, 0x22FFFFFF, 0x3A38BDF8}
+                     : new int[]{0xFFFFFFFF, 0x260F172A, 0x2E0284C7},
+                new float[]{0f, 0.55f, 1f},
+                Shader.TileMode.CLAMP));
+        }
+
+        @Override
+        public void draw(Canvas canvas) {
+            canvas.drawRoundRect(rect, radius, radius, fillPaint);
+            canvas.drawRoundRect(rect, radius, radius, sheenPaint);
+            canvas.drawRoundRect(rect, radius, radius, strokePaint);
+        }
+
+        @Override public void setAlpha(int alpha) {}
+        @Override public void setColorFilter(android.graphics.ColorFilter cf) {}
+        @Override @SuppressWarnings("deprecation") public int getOpacity() { return android.graphics.PixelFormat.TRANSLUCENT; }
+    }
+
+    /*
+     * Lightweight horizontal swipe pager (zero androidx) with VelocityTracker,
+     * edge resistance, OverScroller snap, and live progress callback for the glass pill.
+     */
+    private class SwipePager extends ViewGroup {
+        private final OverScroller scroller;
+        private final int touchSlop;
+        private final int minFlingVel;
+        private VelocityTracker vt;
+        private float downX, downY, lastX;
+        private boolean dragging = false;
+        private boolean settling = false;
+        private int currentPage = 0;
+        private OnPageProgressListener listener;
+
+        SwipePager(Context ctx) {
+            super(ctx);
+            scroller = new OverScroller(ctx, new DecelerateInterpolator(1.6f));
+            ViewConfiguration vc = ViewConfiguration.get(ctx);
+            touchSlop = vc.getScaledTouchSlop();
+            minFlingVel = (int) dpF(420);
+        }
+
+        void setOnPageProgressListener(OnPageProgressListener l) {
+            this.listener = l;
+        }
+
+        void setCurrentPage(int page, boolean animate) {
+            int count = getChildCount();
+            if (count == 0) return;
+            int target = Math.max(0, Math.min(count - 1, page));
+            currentPage = target;
+            int w = getWidth();
+            if (w <= 0) {
+                post(() -> setCurrentPage(target, false));
+                return;
+            }
+            int targetX = target * w;
+            if (!scroller.isFinished()) scroller.abortAnimation();
+            if (animate) {
+                int dx = targetX - getScrollX();
+                if (dx != 0) {
+                    settling = true;
+                    scroller.startScroll(getScrollX(), 0, dx, 0, 260);
+                    postInvalidateOnAnimation();
+                } else {
+                    settling = false;
+                    notifyProgress(target);
+                }
+            } else {
+                scrollTo(targetX, 0);
+                notifyProgress(target);
+            }
+        }
+
+        private void notifyProgress(int settledPage) {
+            int w = getWidth();
+            if (w <= 0 || listener == null) return;
+            float progress = getScrollX() / (float) w;
+            listener.onProgress(progress, settledPage);
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int w = MeasureSpec.getSize(widthMeasureSpec);
+            int h = MeasureSpec.getSize(heightMeasureSpec);
+            setMeasuredDimension(w, h);
+            int cw = MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY);
+            int ch = MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY);
+            for (int i = 0; i < getChildCount(); i++) {
+                getChildAt(i).measure(cw, ch);
+            }
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int w = r - l;
+            int h = b - t;
+            for (int i = 0; i < getChildCount(); i++) {
+                getChildAt(i).layout(i * w, 0, (i + 1) * w, h);
+            }
+            if (changed && w > 0) {
+                scrollTo(currentPage * w, 0);
+                notifyProgress(-1);
+            }
+        }
+
+        @Override
+        public boolean onInterceptTouchEvent(MotionEvent ev) {
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (!scroller.isFinished()) scroller.abortAnimation();
+                downX = lastX = ev.getX();
+                downY = ev.getY();
+                dragging = false;
+                if (vt != null) vt.recycle();
+                vt = VelocityTracker.obtain();
+                vt.addMovement(ev);
+                return false;
+            }
+            if (action == MotionEvent.ACTION_MOVE) {
+                if (vt != null) vt.addMovement(ev);
+                float dx = ev.getX() - downX;
+                float dy = ev.getY() - downY;
+                if (Math.abs(dx) > touchSlop && Math.abs(dx) > Math.abs(dy) * 1.25f) {
+                    dragging = true;
+                    lastX = ev.getX();
+                    return true;
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                dragging = false;
+                if (vt != null) {
+                    vt.recycle();
+                    vt = null;
+                }
+            }
+            return false;
+        }
+
+        @Override
+        public boolean onTouchEvent(MotionEvent ev) {
+            int w = getWidth();
+            int count = getChildCount();
+            if (w <= 0 || count == 0) return false;
+            if (vt == null) vt = VelocityTracker.obtain();
+            vt.addMovement(ev);
+
+            int action = ev.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN) {
+                if (!scroller.isFinished()) scroller.abortAnimation();
+                downX = lastX = ev.getX();
+                downY = ev.getY();
+                return true;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                float x = ev.getX();
+                float dx = lastX - x;
+                lastX = x;
+                int maxScroll = (count - 1) * w;
+                float next = getScrollX() + dx;
+                if (next < 0) next = getScrollX() + dx * 0.25f;
+                else if (next > maxScroll) next = getScrollX() + dx * 0.25f;
+                scrollTo(Math.round(next), 0);
+                notifyProgress(-1);
+                return true;
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                vt.computeCurrentVelocity(1000);
+                float vx = vt.getXVelocity();
+                vt.recycle();
+                vt = null;
+                dragging = false;
+
+                int maxScroll = (count - 1) * w;
+                float pageF = Math.max(0f, Math.min(count - 1f, getScrollX() / (float) w));
+                int target;
+                if (Math.abs(vx) > minFlingVel) {
+                    target = vx < 0 ? Math.min(count - 1, currentPage + 1) : Math.max(0, currentPage - 1);
+                } else {
+                    float delta = pageF - currentPage;
+                    if (delta > 0.30f) target = Math.min(count - 1, currentPage + 1);
+                    else if (delta < -0.30f) target = Math.max(0, currentPage - 1);
+                    else target = currentPage;
+                }
+                currentPage = target;
+                int targetX = Math.max(0, Math.min(maxScroll, target * w));
+                int rem = targetX - getScrollX();
+                settling = true;
+                scroller.startScroll(getScrollX(), 0, rem, 0, 240);
+                postInvalidateOnAnimation();
+                return true;
+            }
+            return super.onTouchEvent(ev);
+        }
+
+        @Override
+        public void computeScroll() {
+            if (scroller.computeScrollOffset()) {
+                scrollTo(scroller.getCurrX(), 0);
+                notifyProgress(-1);
+                postInvalidateOnAnimation();
+            } else if (settling && !dragging) {
+                settling = false;
+                notifyProgress(currentPage);
+            }
+        }
+    }
+
+    private interface OnPageProgressListener {
+        void onProgress(float progress, int settledPage);
+    }
+
+    /*
+     * Minimal geometric vector icons for the 3 bottom tabs (no emoji inconsistency).
+     */
+    private class NavIconView extends View {
+        private final int kind;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF box = new RectF();
+        private boolean active = false;
+
+        NavIconView(Context ctx, int kind) {
+            super(ctx);
+            this.kind = kind;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+            paint.setStrokeWidth(dpF(1.8f));
+            paint.setColor(textSec);
+        }
+
+        void setIconColor(int color) {
+            paint.setColor(color);
+            invalidate();
+        }
+
+        void setActive(boolean active) {
+            this.active = active;
+            paint.setStrokeWidth(dpF(active ? 2.1f : 1.7f));
+            invalidate();
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            float w = getWidth();
+            float h = getHeight();
+            if (w <= 0 || h <= 0) return;
+            float p = dpF(2.2f);
+            path.reset();
+
+            if (kind == TAB_SWITCH) {
+                // Dual-arrow swap icon
+                float y1 = h * 0.34f;
+                float y2 = h * 0.66f;
+                path.moveTo(p, y1);
+                path.lineTo(w - p, y1);
+                path.moveTo(w - p - w * 0.2f, y1 - h * 0.16f);
+                path.lineTo(w - p, y1);
+                path.lineTo(w - p - w * 0.2f, y1 + h * 0.16f);
+
+                path.moveTo(w - p, y2);
+                path.lineTo(p, y2);
+                path.moveTo(p + w * 0.2f, y2 - h * 0.16f);
+                path.lineTo(p, y2);
+                path.lineTo(p + w * 0.2f, y2 + h * 0.16f);
+                canvas.drawPath(path, paint);
+            } else if (kind == TAB_FLASH) {
+                // Download/flash into tray icon
+                float cx = w * 0.5f;
+                path.moveTo(cx, p);
+                path.lineTo(cx, h * 0.60f);
+                path.moveTo(cx - w * 0.22f, h * 0.40f);
+                path.lineTo(cx, h * 0.62f);
+                path.lineTo(cx + w * 0.22f, h * 0.40f);
+
+                path.moveTo(p, h * 0.66f);
+                path.lineTo(p, h - p);
+                path.lineTo(w - p, h - p);
+                path.lineTo(w - p, h * 0.66f);
+                canvas.drawPath(path, paint);
+            } else {
+                // Document / terminal lines icon
+                box.set(p + dpF(0.5f), p, w - p - dpF(0.5f), h - p);
+                canvas.drawRoundRect(box, dpF(3), dpF(3), paint);
+                float lx = p + dpF(3.6f);
+                float rx = w - p - dpF(3.6f);
+                canvas.drawLine(lx, h * 0.36f, rx, h * 0.36f, paint);
+                canvas.drawLine(lx, h * 0.53f, rx, h * 0.53f, paint);
+                canvas.drawLine(lx, h * 0.70f, lx + (rx - lx) * 0.62f, h * 0.70f, paint);
+            }
+        }
     }
 }

@@ -11,11 +11,13 @@ import java.util.regex.Pattern;
  * Fast streaming decoder & category classifier for ios-hyper boot_b ring logs.
  */
 public class LogParser {
+    public static final int CAT_APP_LOG = 8;
+
     public static final String[] CAT_NAMES_ZH = new String[]{
-        "摘要", "充电", "电量/温控", "Wi-Fi/蜂窝", "通话/音频", "相机/GPU", "崩溃/错误", "全文末尾"
+        "摘要", "充电", "电量/温控", "Wi-Fi/蜂窝", "通话/音频", "相机/GPU", "崩溃/错误", "全文末尾", "App 日志"
     };
     public static final String[] CAT_NAMES_EN = new String[]{
-        "Summary", "Charging", "Battery", "Wi-Fi/Cell", "Calls/Audio", "Camera/GPU", "Crashes", "Tail"
+        "Summary", "Charging", "Battery", "Wi-Fi/Cell", "Calls/Audio", "Camera/GPU", "Crashes", "Tail", "App Log"
     };
 
     public static String[] catNames(boolean isZh) {
@@ -153,6 +155,17 @@ public class LogParser {
     }
 
     public static String formatCategory(ParsedLog p, int cat, String hyperFg, boolean isZh) {
+        return formatCategory(p, cat, hyperFg, "", isZh);
+    }
+
+    public static String formatCategory(ParsedLog p, int cat, String hyperFg, String appLog, boolean isZh) {
+        if (cat == CAT_APP_LOG) {
+            String body = (appLog == null || appLog.trim().isEmpty())
+                ? (isZh ? "暂无 App 运行日志。" : "No App runtime log yet.")
+                : appLog.trim();
+            return (isZh ? "═══ App 运行日志 (ios-hyper-app.log) ═══\n"
+                         : "═══ App Runtime Log (ios-hyper-app.log) ═══\n") + body + "\n";
+        }
         if (p == null) {
             return isZh ? "请先点击「提取最新日志」。" : "Tap \"Extract Latest Log\" first.";
         }
