@@ -244,6 +244,8 @@ tags yet, so the current work is one section.
 
 - Metal: smooth edges in all apps
 - Metal: more of what apps ask of the GPU works, such as parallel drawing and sample positions
+- Metal: a layer an app sets up but never draws into takes no GPU time or tile memory any more
+- The times apps read of their GPU work are right: they were up to a millisecond off
 
 ## 2026-12-24
 
