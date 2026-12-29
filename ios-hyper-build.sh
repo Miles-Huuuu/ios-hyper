@@ -129,7 +129,11 @@ step_dyld() {
 	mv "$IOS/dyld-strip.new" "$IOS/dyld-strip"
 }
 
-step_libraries() { bash "$REPO/darwin/userland/inj26.sh"; }
+step_libraries() {
+	# inj26.sh links openh264 (libhakios-videodec); build it first on a clean tree
+	[ -f "$EXT/openh264/prefix/lib/libopenh264.a" ] || bash "$REPO/external/openh264/build.sh"
+	bash "$REPO/darwin/userland/inj26.sh"
+}
 
 step_external() {
 	for r in external/turnip/build.sh external/metal2vulkan/build.sh darwin/userland/metal27.sh external/osmesa/build.sh \
@@ -141,7 +145,7 @@ step_external() {
 }
 
 step_small() {
-	BOARD=popsicle SHARE=1 SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
+	BOARD=popsicle SHARE=${SHARE-1} SENSORS_PACK=$PHONE/sensors.pack VOICE_CAL=$PHONE/audio/voice-cal.bin \
 		bash "$REPO/darwin/userland/root26-darwin.sh"
 	cp "$IOS/root26-darwin.apfs" "$B/root.apfs"
 	cp "$IOS/flashboot.apfs" "$B/flashboot.apfs"

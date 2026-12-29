@@ -150,9 +150,18 @@ cat > "$T/bin/nacd-keepalive.sh" <<'NACDSH'
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
 sleep 4
 tries=0
+BIN=/hakios/bin/redwood_nacd
+[ -x "$BIN" ] || BIN=/private/var/hakios_sapd/redwood_nacd
+[ -x "$BIN" ] || BIN=/private/var/tmp/redwood_nacd
 while [ $tries -lt 10 ]; do
 	echo "[nacd] starting (try $tries)" > /dev/console 2>/dev/null || true
-	/hakios/bin/redwood_nacd >> /var/nacd.log 2>&1
+	if [ ! -x "$BIN" ]; then
+		echo "[nacd] $BIN missing" > /dev/console 2>/dev/null || true
+		tries=$((tries + 1))
+		sleep 8
+		continue
+	fi
+	"$BIN" >> /var/nacd.log 2>&1
 	rc=$?
 	echo "[nacd] exited rc=$rc" > /dev/console 2>/dev/null || true
 	tries=$((tries + 1))
