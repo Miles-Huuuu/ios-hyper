@@ -25,6 +25,11 @@ R=${IOS_HYPER_PHONE_ROOT:-}       # (the host tests only: the phone's paths unde
 POLL=${IOS_HYPER_POLL:-5}         # (seconds between two looks at the phone while it is away; the tests make it 0) ...
 TRIES=${IOS_HYPER_TRIES:-180}     # ... and how many looks: 15 minutes
 TMP=$R/data/local/tmp/ios-hyper-system.img
+# the install, which runs on the phone by itself: its script, what it said, its exit status, its process
+ISCRIPT=$R/data/local/tmp/ios-hyper-install.sh
+ILOG=$R/data/local/tmp/ios-hyper-install.log
+IRC=$R/data/local/tmp/ios-hyper-install.rc
+IPID=$R/data/local/tmp/ios-hyper-install.pid
 # (tr -d '\r': Windows' adb.exe, used from WSL, ends its lines with CR LF)
 ad() { adb "$@" | tr -d '\r'; }
 su_() { adb exec-out su -c "$1" | tr -d '\r'; }
@@ -45,6 +50,9 @@ wait_hyperos() {
 	done
 }
 
+# "yes" while the install still runs on the phone (by its script's name too: the number alone may be another's after a restart)
+RUNNING="grep -q ios-hyper-install /proc/\$(cat $IPID 2>/dev/null)/cmdline 2>/dev/null && echo yes"
+
 # ask CMD: CMD run as root once the phone is in HyperOS -- again, if a restart cut it short -- its output and "rc=N" last
 ask() {
 	local out try
@@ -63,6 +71,7 @@ finish() {
 	echo "install-system.sh: waiting for the phone in HyperOS (it may restart once by itself now: that is normal; if the boot menu shows, choose HyperOS)"
 	out=$(ask 'getprop ro.gsid.image_running')
 	[ "$(printf '%s\n' "$out" | sed -n 1p)" != 1 ] || die "the phone started from the DSU: restart it, then run: tools/ios-hyper/phone/install-system.sh --finish"
+	while [ "$(ask "$RUNNING" | sed -n 1p)" = yes ]; do sleep "$POLL"; done      # (its image must stay until it is done)
 	out=$(ask 'gsi_tool status')
 	status=$(printf '%s\n' "$out" | grep -v '^rc=' | sed -n 1p) || status=
 	if [ "$status" != installed ]; then
@@ -124,13 +133,9 @@ want=$(sha256sum < "$IMG" | cut -c1-64)
 echo "install-system.sh: making the $((SIZE / 1000000000)) GB DSU (image + zeros: this takes a while)"
 said=$(mktemp)
 trap 'rm -f "$said"' EXIT
-# (12-28, this phone) gsi_tool install is started on the phone itself, detached from this computer's adb
+# gsi_tool install is started on the phone itself, detached from this computer's adb
 # connection: writing a 128 or 256 GB DSU takes minutes, and a USB/adb hiccup then no longer kills it.
 # Its output and exit status are kept on the phone; this script polls them, reconnecting as needed.
-ISCRIPT=$R/data/local/tmp/ios-hyper-install.sh
-ILOG=$R/data/local/tmp/ios-hyper-install.log
-IRC=$R/data/local/tmp/ios-hyper-install.rc
-IPID=$R/data/local/tmp/ios-hyper-install.pid
 cat > "$said" <<EOF
 #!/system/bin/sh
 echo \$\$ > $IPID
@@ -145,7 +150,7 @@ adb push "$said" "$ISCRIPT" > /dev/null || die "could not copy the install scrip
 boot_before=$(su_ "cat /proc/sys/kernel/random/boot_id 2>/dev/null" | tr -d '\r[:space:]') || boot_before=
 su_ "setsid sh $ISCRIPT > /dev/null 2>&1 < /dev/null & echo install-started" > /dev/null || true
 echo "install-system.sh: the install runs on the phone itself now; if adb drops it keeps going"
-shown=; missing=0
+shown=; missing=0; away=0
 while :; do
 	boot_now=$(su_ "cat /proc/sys/kernel/random/boot_id 2>/dev/null" | tr -d '\r[:space:]') || boot_now=
 	if [ -n "$boot_before" ] && [ -n "$boot_now" ] && [ "$boot_now" != "$boot_before" ]; then
@@ -155,21 +160,24 @@ while :; do
 	line=$(su_ "tail -c 160 $ILOG 2>/dev/null" | tr '\r' '\n' | tail -n 1 | tr -d '\r') || line=
 	if [ -n "$line" ] && [ "$line" != "$shown" ]; then printf '%s\r' "$line"; shown=$line; fi
 	case $rc in
-		'')
+		''|*[!0-9]*)
+			rc=
 			if [ "$(adb get-state 2>/dev/null | tr -d '\r')" = device ]; then
-				pid=$(su_ "cat $IPID 2>/dev/null" | tr -d '\r[:space:]') || pid=
-				if [ -n "$pid" ] && [ "$(su_ "test -d /proc/$pid && echo yes" | tr -d '\r')" = yes ]; then missing=0; else missing=$((missing+1)); fi
-				if [ "$missing" -ge 3 ]; then echo; echo "install-system.sh: the installer on the phone ended without an exit status; looking at what it left"; break; fi
+				away=0
+				if [ "$(su_ "$RUNNING")" = yes ]; then missing=0; else missing=$((missing + 1)); fi
+				[ "$missing" -lt 3 ] || break
+			else
+				away=$((away + 1))
+				[ "$away" -le "$TRIES" ] || break      # (finish waits once more, then says how to go on)
 			fi ;;
-		*[!0-9]*) : ;;
 		*) break ;;
 	esac
-	sleep 5
+	sleep "$POLL"
 done
 [ -z "$shown" ] || echo
 case $rc in
 	0) echo "install-system.sh: gsi_tool install finished on the phone"; su_ "rm -f $ISCRIPT $IRC $ILOG $IPID" > /dev/null || true ;;
-	'') echo "install-system.sh: no install-rc was seen (the phone may have restarted): looking at what it left" ;;
+	'') echo "install-system.sh: the connection to the phone dropped at the install's end, or it restarted: looking at what it left" ;;
 	*) echo "install-system.sh: gsi_tool install said $rc: looking at what it left (log: $ILOG)" ;;
 esac
 finish
