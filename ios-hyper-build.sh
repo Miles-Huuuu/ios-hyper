@@ -109,7 +109,10 @@ step_kernel() {
 	rm -rf "$REPO/firmware/popsicle/fw"; mkdir -p "$REPO/firmware/popsicle"
 	cp -r "$PHONE/fw" "$REPO/firmware/popsicle/fw"
 	[ -f "$EXT/ath12k/out/ath12k.o" ] || die "no Wi-Fi runtime ($EXT/ath12k/out/ath12k.o): STEP=wifi"
-	DARWIN_SDK=$THEOS/sdks/iPhoneOS16.5.sdk PEACH_OBJECT=$EXT/ath12k/out/ath12k.o PATH=$HOME/.cargo/bin:$PATH \
+	# (the telephoto lens chip's firmware; phone files arranged by an older version have none: that lens then does not focus)
+	local tele=$PHONE/tele-ois
+	[ -d "$tele" ] || tele=
+	TELE_OIS_FW=$tele DARWIN_SDK=$THEOS/sdks/iPhoneOS16.5.sdk PEACH_OBJECT=$EXT/ath12k/out/ath12k.o PATH=$HOME/.cargo/bin:$PATH \
 		bash "$REPO/kernel/build.sh"
 	cp -L "$XNU_SRC/BUILD/obj/mach.development.bcm2837" "$B/kernel"
 	echo "kernel: $B/kernel"

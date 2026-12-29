@@ -107,6 +107,12 @@ def main():
         copy(p.need('vendor/firmware/' + n), os.path.join(fw, n))
     # (Xiaomi's signed zap in /odm: /vendor's gen80900_zap.mbn is refused by TrustZone)
     copy(p.need('odm/firmware/gen80200_zap.mbn'), os.path.join(fw, 'gen80200_zap.mbn'))
+    # (the telephoto lens chip's firmware, for the kernel: tools/mk-tele-ois-fw.py; not there: that lens does not focus)
+    tele = 'popsicle_ofilm_s5kgn8_bu24631_tele_i_ois.'
+    parts = [tele + e for e in ('prog', 'coeff', 'mem', 'pher', 'afcoeff')]
+    if all(os.path.isfile(p.path('odm/firmware/' + n)) for n in parts):
+        for n in parts:
+            copy(p.need('odm/firmware/' + n), os.path.join(out, 'tele-ois', n))
     for n in ('gngbtfw20.tlv', 'gngperifw20.tlv', 'gngperinv20.bin'):
         copy(os.path.join(bt, n), os.path.join(fw, n))
     nvm = os.path.join(out, 'bt-nvm')
