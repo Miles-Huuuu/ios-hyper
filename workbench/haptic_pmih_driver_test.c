@@ -350,7 +350,7 @@ darwin_vibrates(void)
 	serving();
 	darwin_plays(300, 170, 32767);
 	CHECK(played_on == 1 && amplitude_at_start == 255, "a vibration at full strength (%u, %u)", played_on, amplitude_at_start);
-	WAIT_FOR(!motor_is_on(), 1000);
+	WAIT_FOR(!motor_is_on() && logged("Darwin stopped, and so does the motor"), 1000);  /* (it is said after the motor is off) */
 	CHECK(!motor_is_on() && logged("Darwin stopped, and so does the motor"), "stopped with Darwin's: %s", log_text);
 	over();
 }
