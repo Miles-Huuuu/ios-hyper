@@ -70,6 +70,23 @@ import java.util.Set;
 /*
  * HyperOS <-> iOS 27 Root Toolbox for Xiaomi 17 Pro Max (popsicle)
  * Author: Miles
+ * v3.2:
+ *  - Removed navWrap wrapper & bottomEdgeScrim so glassPill casts its soft shadow directly on full-screen rootFrame (zero horizontal shadow cut/seam)
+ *  - Lowered gesture-mode floating bottom margin to 15dp (sits 4dp cleanly above the gesture bar with soft 8dp shadow)
+ * v3.1:
+ *  - Fixed HyperOS edge-to-edge floating glass bottom bar (no double-lifted chin, no split seam, true translucent blur)
+ *  - Logs now keep at most 4 rounds (matching Boot images), auto-pruning older log rounds and pairing .bin + FG per row
+ * v3.0:
+ *  - Streamlined Logs Center to 2 primary buttons: "Extract Latest Log" & "Export Selected Log"
+ *  - Expanded extracted logs list (matching Boot images list) with per-file single-file "Share" (WeChat friendly) and "Clean Logs"
+ *  - Bounded log terminal height so it never extends under the floating bottom navigation bar
+ * v2.9:
+ *  - Fixed SwipePager intercepting horizontal swipes on log category chips and log viewer (canScrollHorizontal + nested touch handling)
+ *  - Streamlined Logs Center controls from 8 buttons into 2 clean rows + "More..." action sheet
+ * v2.8:
+ *  - Added Fingerprint (gfus/qtee_sm8850), Infrared (hakios-ir), and 2FA/AWDL/CarPlay log chips
+ *  - Summary highlights latest gfus_summary, hakios-ir probe, and iOS hakios-diag summary
+ *  - Added 1-tap "Copy FP+IR Report" button in Logs Center
  * v2.7:
  *  - Separated Dual-Boot Switch, boot_b Flasher, and Logs into dedicated tabs
  *  - Android frosted-glass floating bottom navigation bar with live RenderNode blur
@@ -86,15 +103,16 @@ public class MainActivity extends Activity {
     private static final String DOWNLOAD_DIR = "/sdcard/Download";
     private static final String PREFS_NAME = "ios_hyper_prefs";
     private static final String KEY_DARK_MODE = "dark_mode";
-    private static final String APP_VERSION = "v2.7";
+    private static final String APP_VERSION = "v3.2";
+    private static final int MAX_LOG_ROUNDS = 4;
 
     private static final int TAB_SWITCH = 0;
     private static final int TAB_FLASH = 1;
     private static final int TAB_LOGS = 2;
 
-    private static final int NAV_HEIGHT_DP = 68;
-    private static final int NAV_BOTTOM_EXTRA_DP = 12;
-    private static final int CONTENT_NAV_GAP_DP = 20;
+    private static final int NAV_HEIGHT_DP = 62;
+    private static final int NAV_BOTTOM_EXTRA_DP = 6;
+    private static final int CONTENT_NAV_GAP_DP = 14;
 
     // Theme palette
     private boolean darkMode = true;
@@ -108,6 +126,7 @@ public class MainActivity extends Activity {
     private int activeTab = TAB_SWITCH;
     private int insetTop = 0;
     private int insetBottom = 0;
+    private int insetBottomTappable = 0;
     private int insetLeft = 0;
     private int insetRight = 0;
 
@@ -116,7 +135,6 @@ public class MainActivity extends Activity {
     private ScrollView[] pages = new ScrollView[3];
     private LinearLayout[] pageContents = new LinearLayout[3];
     private View topEdgeScrim;
-    private FrameLayout navWrap;
     private FrameLayout glassPill;
     private GlassBackdropView glassBackdrop;
     private View activeIndicator;
@@ -134,10 +152,30 @@ public class MainActivity extends Activity {
     private TextView tvFlashLatestMeta;
     private Button btnFlashLatestAction;
     private LinearLayout flashRecentList;
+    private LinearLayout logFilesList;
     private TextView tvLogMetaInfo;
     private TextView tvLogView;
     private LinearLayout chipRow;
     private final List<TextView> chips = new ArrayList<>();
+
+    private static class LogFileEntry {
+        final String path;
+        final String name;
+        final long sizeBytes;
+        final String dateStr;
+        final String pairedFgPath;
+        final String pairedFgName;
+        LogFileEntry(String path, String name, long sizeBytes, String dateStr,
+                     String pairedFgPath, String pairedFgName) {
+            this.path = path;
+            this.name = name;
+            this.sizeBytes = sizeBytes;
+            this.dateStr = dateStr;
+            this.pairedFgPath = pairedFgPath;
+            this.pairedFgName = pairedFgName;
+        }
+    }
+    private final List<LogFileEntry> scannedLogs = new ArrayList<>();
 
     // Cached state preserved across theme/locale rebuilds
     private boolean busy = false;
@@ -307,6 +345,13 @@ public class MainActivity extends Activity {
             View decor = w.peekDecorView();
             if (decor == null) return;
             try { decor.setBackgroundColor(bgPage); } catch (Throwable ignored) {}
+            try {
+                @SuppressWarnings("deprecation")
+                int flags = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                    | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN;
+                decor.setSystemUiVisibility(flags);
+            } catch (Throwable ignored) {}
             decor.post(() -> {
                 try {
                     decor.setBackgroundColor(bgPage);
@@ -316,6 +361,7 @@ public class MainActivity extends Activity {
                             | WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
                         ic.setSystemBarsAppearance(darkMode ? 0 : mask, mask);
                     }
+                    if (rootFrame != null) rootFrame.requestApplyInsets();
                 } catch (Throwable ignored) {}
             });
         } catch (Throwable ignored) {}
@@ -800,6 +846,8 @@ public class MainActivity extends Activity {
         rootFrame = new FrameLayout(this);
         rootFrame.setBackgroundColor(bgPage);
         rootFrame.setFitsSystemWindows(false);
+        rootFrame.setClipChildren(false);
+        rootFrame.setClipToPadding(false);
 
         pageHost = new SwipePager(this);
         pageHost.setBackgroundColor(bgPage);
@@ -832,8 +880,11 @@ public class MainActivity extends Activity {
                 activeTab = settledPage;
                 if (activeTab == TAB_SWITCH && !busy && !scanning) {
                     scanBootImages(false, true);
-                } else if (activeTab == TAB_LOGS && currentCat == LogParser.CAT_APP_LOG) {
-                    renderLogUi();
+                } else if (activeTab == TAB_LOGS) {
+                    scanExtractedLogs();
+                    if (currentCat == LogParser.CAT_APP_LOG) {
+                        renderLogUi();
+                    }
                 }
                 scheduleBackdropRefresh();
             }
@@ -851,16 +902,12 @@ public class MainActivity extends Activity {
         rootFrame.addView(topEdgeScrim, new FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, dp(42), Gravity.TOP));
 
-        // Floating glass bottom navigation bar
-        navWrap = new FrameLayout(this);
-        navWrap.setClipChildren(false);
-        navWrap.setClipToPadding(false);
-        FrameLayout.LayoutParams nwlp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM);
-        navWrap.setLayoutParams(nwlp);
-
+        // Floating glass bottom navigation pill directly on full-screen rootFrame
+        // (avoids any wrapper RenderNode clipping the bottom drop shadow into a hard horizontal seam)
         glassPill = new FrameLayout(this);
-        glassPill.setElevation(dpF(14));
+        glassPill.setElevation(dpF(8));
+        glassPill.setOutlineAmbientShadowColor(darkMode ? 0x55000000 : 0x1E0F172A);
+        glassPill.setOutlineSpotShadowColor(darkMode ? 0x7A000000 : 0x2E0F172A);
         glassPill.setOutlineProvider(new ViewOutlineProvider() {
             @Override
             public void getOutline(View view, Outline outline) {
@@ -870,9 +917,10 @@ public class MainActivity extends Activity {
         glassPill.setClipToOutline(true);
 
         FrameLayout.LayoutParams gplp = new FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, dp(NAV_HEIGHT_DP), Gravity.CENTER_HORIZONTAL);
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(NAV_HEIGHT_DP), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         gplp.leftMargin = dp(20);
         gplp.rightMargin = dp(20);
+        gplp.bottomMargin = dp(15);
         glassPill.setLayoutParams(gplp);
 
         // Layer 1: Live blurred backdrop sampling pageHost behind the pill
@@ -951,16 +999,17 @@ public class MainActivity extends Activity {
         // Position active pill accurately once laid out
         glassPill.post(() -> positionActiveIndicator(activeTab, false));
 
-        navWrap.addView(glassPill);
-        rootFrame.addView(navWrap);
+        rootFrame.addView(glassPill);
 
         // Edge-to-edge WindowInsets adaptation (gesture pill / 小白条 + cutout + 3-button nav)
         rootFrame.setOnApplyWindowInsetsListener((v, insets) -> {
             try {
                 Insets bars = insets.getInsets(
                     WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                Insets tappable = insets.getInsets(WindowInsets.Type.tappableElement());
                 insetTop = bars.top;
                 insetBottom = bars.bottom;
+                insetBottomTappable = tappable.bottom;
                 insetLeft = bars.left;
                 insetRight = bars.right;
                 applyInsetsToLayout();
@@ -972,9 +1021,19 @@ public class MainActivity extends Activity {
         return rootFrame;
     }
 
+    private int computeNavBottomMargin() {
+        if (insetBottomTappable > 0) {
+            // 3-button navigation bar
+            return insetBottomTappable + dp(8);
+        }
+        // Full-screen gesture bar (小白条 sits ~9-11dp from bottom): float cleanly 4dp above it
+        return dp(15);
+    }
+
     private void applyInsetsToLayout() {
+        int navBottom = computeNavBottomMargin();
         int topPad = insetTop + dp(14);
-        int bottomPad = insetBottom + dp(NAV_BOTTOM_EXTRA_DP + NAV_HEIGHT_DP + CONTENT_NAV_GAP_DP);
+        int bottomPad = navBottom + dp(NAV_HEIGHT_DP + CONTENT_NAV_GAP_DP);
         int leftPad = insetLeft + dp(14);
         int rightPad = insetRight + dp(14);
 
@@ -988,14 +1047,12 @@ public class MainActivity extends Activity {
             slp.height = insetTop + dp(24);
             topEdgeScrim.setLayoutParams(slp);
         }
-        if (navWrap != null) {
-            FrameLayout.LayoutParams nwlp = (FrameLayout.LayoutParams) navWrap.getLayoutParams();
-            nwlp.bottomMargin = insetBottom + dp(NAV_BOTTOM_EXTRA_DP);
-            nwlp.leftMargin = insetLeft;
-            nwlp.rightMargin = insetRight;
-            navWrap.setLayoutParams(nwlp);
-        }
         if (glassPill != null) {
+            FrameLayout.LayoutParams gplp = (FrameLayout.LayoutParams) glassPill.getLayoutParams();
+            gplp.bottomMargin = navBottom;
+            gplp.leftMargin = insetLeft + dp(20);
+            gplp.rightMargin = insetRight + dp(20);
+            glassPill.setLayoutParams(gplp);
             glassPill.post(() -> {
                 positionActiveIndicator(activeTab, false);
                 scheduleBackdropRefresh();
@@ -1069,8 +1126,11 @@ public class MainActivity extends Activity {
         }
         if (activeTab == TAB_SWITCH && !busy && !scanning) {
             scanBootImages(false, true);
-        } else if (activeTab == TAB_LOGS && currentCat == LogParser.CAT_APP_LOG) {
-            renderLogUi();
+        } else if (activeTab == TAB_LOGS) {
+            scanExtractedLogs();
+            if (currentCat == LogParser.CAT_APP_LOG) {
+                renderLogUi();
+            }
         }
         scheduleBackdropRefresh();
     }
@@ -1295,48 +1355,66 @@ public class MainActivity extends Activity {
         pageContents[TAB_LOGS] = col;
         scroll.addView(col);
 
-        col.addView(buildHeader(
+        LinearLayout hdr = buildHeader(
             t("日志中心", "Logs Center"),
-            t("iOS boot_b 日志与 HyperOS 电量独立导出", "iOS boot_b & HyperOS FG export")));
+            t("iOS boot_b 离线日志提取与单文件分享", "iOS boot_b extract & single-file share"));
+        ((LinearLayout.LayoutParams) hdr.getLayoutParams()).bottomMargin = dp(10);
+        col.addView(hdr);
 
-        // Extractor & export controls card
-        LinearLayout logCtrl = card();
-        tvLogMetaInfo = label(
-            t("默认导出至 Documents 文件夹（仅含纯净 .bin 与电量参数，不合并 App 日志）。",
-              "Exports to Documents (pure .bin + HyperOS battery stats; App log is not merged)."),
-            12, textSec, false);
-        logCtrl.addView(tvLogMetaInfo);
-
-        logCtrl.addView(btnRow(
-            actionBtn(t("提取最新日志", "Extract Latest Log"), amber, onAmber, 14, this::extractLog),
-            actionBtn(t("打开已有 .bin", "Open .bin"), bgCardAlt, textPri, 14, this::pickExistingBin)
-        ));
-        logCtrl.addView(btnRow(
-            actionBtn(t("分享 .bin + 电量", "Share .bin + FG"), bgCardAlt, accent, 14, this::shareRawBundle),
-            actionBtn(t("复制 / 导出当前分类", "Copy / Export Tab"), bgCardAlt, textPri, 14, this::exportOrCopyCategory)
-        ));
-        logCtrl.addView(btnRow(
-            actionBtn(t("查看 / 复制 App 日志", "View / Copy App Log"), bgCardAlt, textSec, 14, this::exportAppLogDialog),
-            actionBtn(t("DSU 只读检查", "DSU Read-Only"), bgCardAlt, violet, 14, this::inspectDsuReadOnly)
-        ));
+        // Card 1: Only 2 primary buttons ("提取最新日志" & "导出当前所选日志")
+        LinearLayout logCtrl = compactCard();
+        tvLogMetaInfo = null;
+        Button bExtract = actionBtn(t("提取最新日志", "Extract Latest"), amber, onAmber, 13, this::extractLog);
+        Button bExportSel = actionBtn(t("导出当前所选日志", "Export Selected"), accent, onAccent, 13, this::exportCurrentSelectedLog);
+        bExtract.setMinimumHeight(dp(42));
+        bExportSel.setMinimumHeight(dp(42));
+        LinearLayout actRow = btnRow(bExtract, bExportSel);
+        ((LinearLayout.LayoutParams) actRow.getLayoutParams()).topMargin = 0;
+        logCtrl.addView(actRow);
         col.addView(logCtrl);
 
-        // Viewer card with category chips + taller terminal
-        LinearLayout viewerCard = card();
-        HorizontalScrollView hscroll = new HorizontalScrollView(this);
-        hscroll.setHorizontalScrollBarEnabled(false);
-        hscroll.setOnTouchListener((v, ev) -> {
-            int action = ev.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
-                v.getParent().requestDisallowInterceptTouchEvent(true);
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                v.getParent().requestDisallowInterceptTouchEvent(false);
+        // Card 2: Expanded extracted logs list (matching Recent Boot Images style) + Clean Logs pill
+        LinearLayout filesCard = compactCard();
+        LinearLayout filesHdr = new LinearLayout(this);
+        filesHdr.setOrientation(LinearLayout.HORIZONTAL);
+        filesHdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView filesTitle = label(t("已提取日志", "Extracted Logs"), 13, textSec, true);
+        filesTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        filesHdr.addView(filesTitle);
+
+        TextView cleanLogsPill = label(t("清理日志", "Clean Logs"), 11, amber, true);
+        cleanLogsPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        int lcbg = (amber & 0x00FFFFFF) | (darkMode ? 0x24000000 : 0x18000000);
+        int lcst = (amber & 0x00FFFFFF) | (darkMode ? 0x55000000 : 0x44000000);
+        cleanLogsPill.setBackground(rippleBg(lcbg, lcst, 999));
+        cleanLogsPill.setOnClickListener(v -> confirmCleanLogs());
+        filesHdr.addView(cleanLogsPill);
+        filesCard.addView(filesHdr);
+
+        logFilesList = new LinearLayout(this);
+        logFilesList.setOrientation(LinearLayout.VERTICAL);
+        logFilesList.setPadding(0, dp(2), 0, 0);
+        filesCard.addView(logFilesList);
+        col.addView(filesCard);
+
+        // Card 3: Viewer card with horizontally-scrollable chips + bounded terminal (never overlaps floating nav bar)
+        LinearLayout viewerCard = compactCard();
+        HorizontalScrollView hscroll = new HorizontalScrollView(this) {
+            @Override
+            public boolean dispatchTouchEvent(MotionEvent ev) {
+                int a = ev.getActionMasked();
+                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE) {
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                }
+                return super.dispatchTouchEvent(ev);
             }
-            return false;
-        });
+        };
+        hscroll.setHorizontalScrollBarEnabled(false);
         LinearLayout.LayoutParams hslp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        hslp.bottomMargin = dp(10);
+        hslp.bottomMargin = dp(8);
         hscroll.setLayoutParams(hslp);
 
         chipRow = new LinearLayout(this);
@@ -1347,7 +1425,7 @@ public class MainActivity extends Activity {
             TextView chip = new TextView(this);
             chip.setText(catNames[i]);
             chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            chip.setPadding(dp(12), dp(6), dp(12), dp(6));
+            chip.setPadding(dp(11), dp(6), dp(11), dp(6));
             LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
             clp.rightMargin = dp(6);
@@ -1361,31 +1439,47 @@ public class MainActivity extends Activity {
 
         tvLogView = new TextView(this);
         tvLogView.setText(t(
-            "尚未加载日志。\n点击「提取最新日志」导出至文档文件夹并自动分类。",
-            "No log loaded yet.\nTap \"Extract Latest Log\" to export to Documents and classify."));
+            "尚未加载日志。\n点击「提取最新日志」或在上方列表点选 .bin 文件查看。",
+            "No log loaded yet.\nTap \"Extract Latest\" or pick a .bin file above."));
         tvLogView.setTextColor(textTerm);
         tvLogView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f);
         tvLogView.setTypeface(Typeface.MONOSPACE);
         tvLogView.setTextIsSelectable(true);
-        tvLogView.setPadding(dp(12), dp(10), dp(12), dp(10));
+        tvLogView.setPadding(dp(10), dp(8), dp(10), dp(8));
 
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        int termH = Math.max(dp(340), Math.min(dp(560), (int) (screenH * 0.50f)));
+        int termH = Math.max(dp(220), Math.min(dp(330), (int) (screenH * 0.32f)));
         LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, termH);
-        HorizontalScrollView termHView = new HorizontalScrollView(this);
-        ScrollView termV = new ScrollView(this);
+        HorizontalScrollView termHView = new HorizontalScrollView(this) {
+            @Override
+            public boolean dispatchTouchEvent(MotionEvent ev) {
+                int a = ev.getActionMasked();
+                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE) {
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                }
+                return super.dispatchTouchEvent(ev);
+            }
+        };
+        ScrollView termV = new ScrollView(this) {
+            @Override
+            public boolean dispatchTouchEvent(MotionEvent ev) {
+                int a = ev.getActionMasked();
+                if (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_MOVE) {
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(true);
+                } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                    if (getParent() != null) getParent().requestDisallowInterceptTouchEvent(false);
+                }
+                return super.dispatchTouchEvent(ev);
+            }
+        };
         termV.setLayoutParams(tlp);
         termV.setBackground(roundBg(bgTerm, border, 14));
         termV.setNestedScrollingEnabled(true);
-        termV.setOnTouchListener((v, ev) -> {
-            int action = ev.getActionMasked();
-            if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
-                v.getParent().requestDisallowInterceptTouchEvent(true);
-            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                v.getParent().requestDisallowInterceptTouchEvent(false);
-            }
-            return false;
+        termV.setOnScrollChangeListener((v, sx, sy, osx, osy) -> {
+            if (glassBackdrop != null) glassBackdrop.invalidate();
         });
         tvLogView.setLayoutParams(new ViewGroup.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1394,6 +1488,9 @@ public class MainActivity extends Activity {
         termV.addView(termHView);
         viewerCard.addView(termV);
         col.addView(viewerCard);
+
+        renderLogFilesList();
+        scanExtractedLogs();
 
         updateChipStyles();
         return scroll;
@@ -2332,6 +2429,7 @@ public class MainActivity extends Activity {
             }
             lastHyperFg = r.out.trim();
             lastLogBin = new File(binPath);
+            pruneOldLogsLocked();
             parseFileViaSu(lastLogBin, true, true);
         }).start();
     }
@@ -2383,6 +2481,7 @@ public class MainActivity extends Activity {
 
                 runOnUiThread(() -> {
                     renderLogUi();
+                    scanExtractedLogs();
                     setStatus(
                         isZh ? ("已加载 " + srcBin.getName() + "（" + p.lines.size() + " 行 · 崩溃 " + p.errCount + "）")
                              : ("Loaded " + srcBin.getName() + " (" + p.lines.size() + " lines · " + p.errCount + " crashes)"),
@@ -2425,6 +2524,351 @@ public class MainActivity extends Activity {
         } catch (Exception e) {
             showMsg(t("分享失败", "Share Failed"), e.getMessage());
         }
+    }
+
+    private void pruneOldLogsLocked() {
+        // Keep at most MAX_LOG_ROUNDS (4) rounds of logs in /sdcard/Documents and app share cache
+        String dir = shQuote(LOG_EXPORT_DIR);
+        String pruneCmd =
+            "keep=" + MAX_LOG_ROUNDS + "\n" +
+            "ls -1t " + dir + "/ios-log-*.bin 2>/dev/null | tail -n +$((keep + 1)) | while IFS= read -r old; do rm -f \"$old\"; done\n" +
+            "ls -1t " + dir + "/hyperos-fg-*.txt 2>/dev/null | tail -n +$((keep + 1)) | while IFS= read -r old; do rm -f \"$old\"; done\n" +
+            "ls -1t " + dir + "/ios-log-*.txt " + dir + "/ios-fp-ir-*.txt 2>/dev/null | tail -n +$((keep + 1)) | while IFS= read -r old; do rm -f \"$old\"; done\n";
+        runSu(pruneCmd, false);
+        try {
+            File shareDir = new File(getCacheDir(), "share");
+            if (shareDir.exists()) {
+                File[] all = shareDir.listFiles();
+                if (all != null) {
+                    List<File> bins = new ArrayList<>();
+                    List<File> txts = new ArrayList<>();
+                    for (File f : all) {
+                        String n = f.getName();
+                        if (n.startsWith("ios-log-") && n.endsWith(".bin")) bins.add(f);
+                        else if ((n.startsWith("ios-log-") || n.startsWith("ios-fp-ir-") || n.startsWith("hyperos-fg-")) && n.endsWith(".txt")) txts.add(f);
+                    }
+                    Collections.sort(bins, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+                    Collections.sort(txts, (a, b) -> Long.compare(b.lastModified(), a.lastModified()));
+                    for (int i = MAX_LOG_ROUNDS; i < bins.size(); i++) bins.get(i).delete();
+                    for (int i = MAX_LOG_ROUNDS * 2; i < txts.size(); i++) txts.get(i).delete();
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void scanExtractedLogs() {
+        new Thread(() -> {
+            pruneOldLogsLocked();
+            CmdResult r = runSu(
+                "for f in $(ls -1t " + shQuote(LOG_EXPORT_DIR) + "/ios-log-*.bin " +
+                shQuote(LOG_EXPORT_DIR) + "/ios-log-*.txt " +
+                shQuote(LOG_EXPORT_DIR) + "/ios-fp-ir-*.txt 2>/dev/null | head -n 12); do\n" +
+                "  [ -f \"$f\" ] || continue\n" +
+                "  sz=$(stat -c '%s' \"$f\" 2>/dev/null || wc -c < \"$f\")\n" +
+                "  mt=$(stat -c '%Y' \"$f\" 2>/dev/null || echo 0)\n" +
+                "  bn=$(basename \"$f\")\n" +
+                "  fg=''\n" +
+                "  case \"$bn\" in\n" +
+                "    ios-log-*.bin)\n" +
+                "      ts=${bn#ios-log-}; ts=${ts%.bin}\n" +
+                "      cand=" + shQuote(LOG_EXPORT_DIR) + "/hyperos-fg-${ts}.txt\n" +
+                "      [ -f \"$cand\" ] && fg=\"$cand\"\n" +
+                "      ;;\n" +
+                "  esac\n" +
+                "  printf '%s|%s|%s|%s\\n' \"$f\" \"$sz\" \"$mt\" \"$fg\"\n" +
+                "done"
+            );
+            List<LogFileEntry> found = new ArrayList<>();
+            SimpleDateFormat df = new SimpleDateFormat("MM-dd HH:mm", Locale.US);
+            if (r.code == 0 && !r.out.trim().isEmpty()) {
+                for (String line : r.out.trim().split("\n")) {
+                    String[] parts = line.split("\\|", -1);
+                    if (parts.length < 3) continue;
+                    String path = parts[0].trim();
+                    File f = new File(path);
+                    long sz = 0, mt = 0;
+                    try { sz = Long.parseLong(parts[1].trim()); } catch (Exception ignored) {}
+                    try { mt = Long.parseLong(parts[2].trim()); } catch (Exception ignored) {}
+                    String ds = mt > 0 ? df.format(new Date(mt * 1000L)) : "";
+                    String fgPath = (parts.length >= 4 && !parts[3].trim().isEmpty()) ? parts[3].trim() : null;
+                    String fgName = fgPath != null ? new File(fgPath).getName() : null;
+                    found.add(new LogFileEntry(path, f.getName(), sz, ds, fgPath, fgName));
+                    if (found.size() >= MAX_LOG_ROUNDS) break;
+                }
+            }
+            runOnUiThread(() -> {
+                scannedLogs.clear();
+                scannedLogs.addAll(found);
+                renderLogFilesList();
+                scheduleBackdropRefresh();
+            });
+        }).start();
+    }
+
+    private void renderLogFilesList() {
+        if (logFilesList == null) return;
+        logFilesList.removeAllViews();
+        if (scannedLogs.isEmpty()) {
+            TextView empty = label(t("暂无已提取日志，请点击上方「提取最新日志」（最多保留 4 轮）。", "No extracted logs yet (keeps up to 4 rounds)."), 12, textSec, false);
+            empty.setPadding(0, dp(6), 0, dp(2));
+            logFilesList.addView(empty);
+            return;
+        }
+        int showCount = Math.min(scannedLogs.size(), MAX_LOG_ROUNDS);
+        String activeBinName = lastLogBin != null ? lastLogBin.getName() : "";
+        for (int i = 0; i < showCount; i++) {
+            final LogFileEntry item = scannedLogs.get(i);
+            boolean isActive = !activeBinName.isEmpty() && activeBinName.equals(item.name);
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            int fill = isActive
+                ? ((green & 0x00FFFFFF) | (darkMode ? 0x1F000000 : 0x14000000))
+                : bgCardAlt;
+            int st = isActive
+                ? ((green & 0x00FFFFFF) | 0x55000000)
+                : border;
+            row.setBackground(rippleBg(fill, st, 14));
+            row.setPadding(dp(11), dp(8), dp(10), dp(8));
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.topMargin = dp(6);
+            row.setLayoutParams(rlp);
+
+            LinearLayout infoCol = new LinearLayout(this);
+            infoCol.setOrientation(LinearLayout.VERTICAL);
+            infoCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            LinearLayout titleRow = new LinearLayout(this);
+            titleRow.setOrientation(LinearLayout.HORIZONTAL);
+            titleRow.setGravity(Gravity.CENTER_VERTICAL);
+            TextView nameTv = label(item.name, 12, isActive ? green : textPri, true);
+            nameTv.setSingleLine(true);
+            nameTv.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+            nameTv.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            titleRow.addView(nameTv);
+            if (isActive) {
+                TextView tag = miniTag(t("当前", "ACTIVE"), green);
+                LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                tlp.leftMargin = dp(6);
+                tag.setLayoutParams(tlp);
+                titleRow.addView(tag);
+            }
+            infoCol.addView(titleRow);
+
+            String szStr = item.sizeBytes >= 1024 * 1024
+                ? String.format(Locale.US, "%.1f MB", item.sizeBytes / (1024.0 * 1024.0))
+                : String.format(Locale.US, "%.1f KB", Math.max(0.1, item.sizeBytes / 1024.0));
+            TextView metaTv = label(szStr + (item.dateStr.isEmpty() ? "" : ("  ·  " + item.dateStr)), 11, textSec, false);
+            metaTv.setPadding(0, dp(2), 0, 0);
+            infoCol.addView(metaTv);
+
+            infoCol.setOnClickListener(v -> {
+                if (item.name.endsWith(".bin")) {
+                    parseFileViaSu(new File(item.path), true, false);
+                } else {
+                    shareSinglePath(item.path, item.name);
+                }
+            });
+            row.addView(infoCol);
+
+            if (item.pairedFgPath != null && item.pairedFgName != null) {
+                TextView fgBtn = label(t("电量", "FG"), 11, textPri, true);
+                fgBtn.setPadding(dp(9), dp(6), dp(9), dp(6));
+                fgBtn.setBackground(rippleBg(bgCard, border, 999));
+                LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                flp.leftMargin = dp(6);
+                fgBtn.setLayoutParams(flp);
+                fgBtn.setOnClickListener(v -> shareSinglePath(item.pairedFgPath, item.pairedFgName));
+                row.addView(fgBtn);
+            }
+
+            TextView shareBtn = label(t("分享", "Share"), 12, onAccent, true);
+            shareBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
+            shareBtn.setBackground(rippleBg(accent, 0, 999));
+            LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            slp.leftMargin = dp(6);
+            shareBtn.setLayoutParams(slp);
+            shareBtn.setOnClickListener(v -> shareSinglePath(item.path, item.name));
+            row.addView(shareBtn);
+
+            logFilesList.addView(row);
+        }
+    }
+
+    private void shareSinglePath(String filePath, String fileName) {
+        new Thread(() -> {
+            try {
+                File shareDir = new File(getCacheDir(), "share");
+                if (!shareDir.exists()) shareDir.mkdirs();
+                File local = new File(shareDir, fileName);
+                CmdResult cp = runSu("cp -f " + shQuote(filePath) + " " + shQuote(local.getAbsolutePath())
+                    + " && chmod 644 " + shQuote(local.getAbsolutePath()));
+                if (cp.code != 0 || !local.exists()) {
+                    runOnUiThread(() -> showMsg(t("分享失败", "Share Failed"), t("无法读取文件：", "Cannot read: ") + fileName));
+                    return;
+                }
+                String mime = fileName.endsWith(".txt") ? "text/plain" : "application/octet-stream";
+                runOnUiThread(() -> {
+                    Intent share = new Intent(Intent.ACTION_SEND);
+                    share.setType(mime);
+                    share.putExtra(Intent.EXTRA_STREAM, ShareProvider.uriFor(local));
+                    share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                    startActivity(Intent.createChooser(share, t("分享文件：", "Share: ") + fileName));
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> showMsg(t("分享失败", "Share Failed"), e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void exportCurrentSelectedLog() {
+        if (currentCat != LogParser.CAT_APP_LOG && parsedLog == null) {
+            showMsg(t("暂无日志", "No Log Loaded"), t("请先点击「提取最新日志」。", "Tap \"Extract Latest\" first."));
+            return;
+        }
+        String text = LogParser.formatCategory(parsedLog, currentCat, lastHyperFg, readAppLogText(), isZh);
+        String catName = LogParser.catNames(isZh)[currentCat];
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("ios-hyper-log", text));
+        }
+        new Thread(() -> {
+            try {
+                File shareDir = new File(getCacheDir(), "share");
+                if (!shareDir.exists()) shareDir.mkdirs();
+                String slug = "cat" + currentCat;
+                if (currentCat == LogParser.CAT_SUMMARY) slug = "summary";
+                else if (currentCat == LogParser.CAT_FP) slug = "fp";
+                else if (currentCat == LogParser.CAT_IR) slug = "ir";
+                else if (currentCat == LogParser.CAT_2FA_NET) slug = "2fa-awdl";
+                else if (currentCat == LogParser.CAT_APP_LOG) slug = "app";
+                String name = "ios-log-" + slug + "-" +
+                    new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date()) + ".txt";
+                File out = new File(shareDir, name);
+                try (FileOutputStream fos = new FileOutputStream(out)) {
+                    fos.write(text.getBytes(StandardCharsets.UTF_8));
+                }
+                runSu("mkdir -p " + shQuote(LOG_EXPORT_DIR) + " && cp -f " + shQuote(out.getAbsolutePath())
+                    + " " + shQuote(LOG_EXPORT_DIR + "/" + name));
+                pruneOldLogsLocked();
+                runOnUiThread(() -> {
+                    scanExtractedLogs();
+                    Toast.makeText(this,
+                        t("已导出「" + catName + "」并复制，可在上方列表一键分享",
+                          "Exported \"" + catName + "\" & copied; tap Share above"),
+                        Toast.LENGTH_SHORT).show();
+                });
+            } catch (Exception e) {
+                runOnUiThread(() -> showMsg(t("导出失败", "Export Failed"), e.getMessage()));
+            }
+        }).start();
+    }
+
+    private void confirmCleanLogs() {
+        if (scannedLogs.isEmpty()) {
+            Toast.makeText(this, t("暂无可清理的日志文件", "No log files to clean"), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        long totalBytes = 0;
+        for (LogFileEntry e : scannedLogs) totalBytes += e.sizeBytes;
+        String szStr = String.format(Locale.US, "%.1f MB", totalBytes / (1024.0 * 1024.0));
+        new AlertDialog.Builder(this, dialogTheme())
+            .setTitle(t("清理已提取日志", "Clean Extracted Logs"))
+            .setMessage(t("将删除 Documents 中全部 " + scannedLogs.size() + " 个已提取日志文件（约 " + szStr + "）及缓存副本，不影响任何系统或 Boot 镜像。确认清理？",
+                          "Delete all " + scannedLogs.size() + " extracted log files (~" + szStr + ") in Documents and cache? Boot images are untouched."))
+            .setPositiveButton(t("确认清理", "Clean"), (d, w) -> {
+                new Thread(() -> {
+                    runSu("rm -f " + shQuote(LOG_EXPORT_DIR) + "/ios-log-*.bin " +
+                          shQuote(LOG_EXPORT_DIR) + "/hyperos-fg-*.txt " +
+                          shQuote(LOG_EXPORT_DIR) + "/ios-log-*.txt " +
+                          shQuote(LOG_EXPORT_DIR) + "/ios-fp-ir-*.txt");
+                    File shareDir = new File(getCacheDir(), "share");
+                    if (shareDir.exists()) {
+                        File[] fs = shareDir.listFiles();
+                        if (fs != null) {
+                            for (File f : fs) {
+                                if (f.getName().endsWith(".bin") || f.getName().endsWith(".txt")) {
+                                    //noinspection ResultOfMethodCallIgnored
+                                    f.delete();
+                                }
+                            }
+                        }
+                    }
+                    runOnUiThread(() -> {
+                        parsedLog = null;
+                        lastLogBin = null;
+                        renderLogUi();
+                        scanExtractedLogs();
+                        Toast.makeText(this, t("已清理全部日志", "Cleaned all logs"), Toast.LENGTH_SHORT).show();
+                    });
+                }).start();
+            })
+            .setNegativeButton(t("取消", "Cancel"), null)
+            .show();
+    }
+
+    private void showMoreLogActions() {
+        new AlertDialog.Builder(this, dialogTheme())
+            .setTitle(t("日志更多操作", "More Log Actions"))
+            .setItems(new String[]{
+                t("打开已有 .bin 日志", "Open existing .bin"),
+                t("分享 .bin + HyperOS 电量", "Share .bin + HyperOS FG"),
+                t("查看 / 复制 App 运行日志", "View / Copy App Log"),
+                t("DSU 只读检查", "DSU Read-Only Check")
+            }, (d, which) -> {
+                if (which == 0) pickExistingBin();
+                else if (which == 1) shareRawBundle();
+                else if (which == 2) exportAppLogDialog();
+                else if (which == 3) inspectDsuReadOnly();
+            })
+            .show();
+    }
+
+    private void copyFpIrReport() {
+        if (parsedLog == null) {
+            showMsg(t("暂无日志", "No Log Loaded"), t("请先点击「提取最新日志」。", "Tap \"Extract Latest Log\" first."));
+            return;
+        }
+        String text = LogParser.formatFpIrBundle(parsedLog, isZh);
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("ios-hyper-fp-ir", text));
+        }
+        new AlertDialog.Builder(this, dialogTheme())
+            .setTitle(t("已复制指纹 + 红外 + 2FA 专项报告", "Copied FP + IR + 2FA Report"))
+            .setMessage(text.length() > 3500 ? text.substring(0, 3500) + "\n... (full report copied)" : text)
+            .setPositiveButton(t("导出 .txt 并分享", "Export .txt & Share"), (d, w) -> {
+                new Thread(() -> {
+                    try {
+                        File shareDir = new File(getCacheDir(), "share");
+                        if (!shareDir.exists()) shareDir.mkdirs();
+                        String name = "ios-fp-ir-" +
+                            new SimpleDateFormat("MMdd-HHmmss", Locale.US).format(new Date()) + ".txt";
+                        File out = new File(shareDir, name);
+                        try (FileOutputStream fos = new FileOutputStream(out)) {
+                            fos.write(text.getBytes(StandardCharsets.UTF_8));
+                        }
+                        runSu("mkdir -p " + shQuote(LOG_EXPORT_DIR) + " && cp -f " + shQuote(out.getAbsolutePath())
+                            + " " + shQuote(LOG_EXPORT_DIR + "/" + name));
+                        runOnUiThread(() -> {
+                            Intent share = new Intent(Intent.ACTION_SEND);
+                            share.setType("text/plain");
+                            share.putExtra(Intent.EXTRA_STREAM, ShareProvider.uriFor(out));
+                            share.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                            startActivity(Intent.createChooser(share, t("分享指纹+红外报告", "Share FP+IR Report")));
+                        });
+                    } catch (Exception e) {
+                        runOnUiThread(() -> showMsg(t("导出失败", "Export Failed"), e.getMessage()));
+                    }
+                }).start();
+            })
+            .setNegativeButton(t("关闭", "Close"), null)
+            .show();
     }
 
     private void exportOrCopyCategory() {
@@ -2578,7 +3022,7 @@ public class MainActivity extends Activity {
             rect.set(b.left + strokeW * 0.5f, b.top + strokeW * 0.5f,
                 b.right - strokeW * 0.5f, b.bottom - strokeW * 0.5f);
             float h = Math.max(1f, b.height());
-            fillPaint.setColor(dark ? 0xD9111827 : 0xE8F8FAFC);
+            fillPaint.setColor(dark ? 0xAD111827 : 0xCCF8FAFC);
             sheenPaint.setShader(new android.graphics.LinearGradient(
                 0, b.top, 0, b.top + h * 0.50f,
                 dark ? 0x2EFFFFFF : 0x7AFFFFFF,
@@ -2691,6 +3135,26 @@ public class MainActivity extends Activity {
             }
         }
 
+        private boolean canScrollHorizontal(View v, boolean checkV, int dx, int x, int y) {
+            if (v instanceof ViewGroup) {
+                ViewGroup group = (ViewGroup) v;
+                int sx = v.getScrollX();
+                int sy = v.getScrollY();
+                for (int i = group.getChildCount() - 1; i >= 0; i--) {
+                    View child = group.getChildAt(i);
+                    if (child.getVisibility() != View.VISIBLE) continue;
+                    int cx = x + sx;
+                    int cy = y + sy;
+                    if (cx >= child.getLeft() && cx < child.getRight()
+                        && cy >= child.getTop() && cy < child.getBottom()
+                        && canScrollHorizontal(child, true, dx, cx - child.getLeft(), cy - child.getTop())) {
+                        return true;
+                    }
+                }
+            }
+            return checkV && v.canScrollHorizontally(-dx);
+        }
+
         @Override
         public boolean onInterceptTouchEvent(MotionEvent ev) {
             int action = ev.getActionMasked();
@@ -2709,6 +3173,10 @@ public class MainActivity extends Activity {
                 float dx = ev.getX() - downX;
                 float dy = ev.getY() - downY;
                 if (Math.abs(dx) > touchSlop && Math.abs(dx) > Math.abs(dy) * 1.25f) {
+                    if (canScrollHorizontal(this, false, Math.round(dx), Math.round(ev.getX()), Math.round(ev.getY()))) {
+                        downX = lastX = ev.getX();
+                        return false;
+                    }
                     dragging = true;
                     lastX = ev.getX();
                     return true;
