@@ -23,8 +23,8 @@ DROPBEAR=dropbear-2026.94
 DROPBEAR_SHA256=e098034a843699200c8c977a991fff73159735bf795d5f72ef672c41a6b1ae81
 DROPBEAR_URL=https://matt.ucc.asn.au/dropbear/releases/$DROPBEAR.tar.bz2
 MKSH=mksh-R59c
-MKSH_SHA256=77ae1665a337f1c48c61d6b961db3e52119b38e58884d1c89684af31f87bc506
-MKSH_URL=http://www.mirbsd.org/MirOS/dist/mir/mksh/$MKSH.tgz
+MKSH_SHA256=f9d437710bc75de84fdd226508f5855a0f7d2d766679a3fff1d2fec803bb8859
+MKSH_URL="https://github.com/MirBSD/mksh/archive/refs/tags/mksh-R59c.tar.gz"
 KEYS=${SSH_KEYS:-$(cd "$IOS_REPO/.." && pwd)/ssh}
 
 W=$XNUDEPS/build/ssh
