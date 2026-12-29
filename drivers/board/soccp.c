@@ -118,17 +118,20 @@ soccp_usb_host_connected(void)
 }
 
 static bool
-soccp_is_pc_usb_host(uint32_t chg_type, uint32_t pd_type)
+soccp_is_pc_usb_host(bool ok_chg_type, uint32_t chg_type, bool ok_pd_type, uint32_t pd_type)
 {
 	if (soccp_usb_host_connected()) {
 		return true;
 	}
 	/*
+	 * Only apply the BC1.2/PD heuristic when both MCA reads succeeded: if either
+	 * read fails its variable stays 0, which must not falsely throttle a wall
+	 * charger to 500 mA.
 	 * When PD is absent (pd_type == 0), MCA chg_type 0 (detecting/unknown),
 	 * 1 (SDP), and 2 (CDP) may be a computer USB host port / shared laptop hub.
 	 * Keep ICL at 500 mA until DCP (>= 3) or PD (pd_type != 0) is confirmed.
 	 */
-	if (pd_type == 0u && chg_type <= 2u) {
+	if (ok_chg_type && ok_pd_type && pd_type == 0u && chg_type <= 2u) {
 		return true;
 	}
 	return false;
@@ -1018,9 +1021,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	bool ok_ibus = mca_read_u32(MCA_PROP_BUS_CURR, &ibus);
 	bool ok_icl = mca_read_u32(MCA_PROP_USB_ICL, &icl);
 	(void)mca_read_u32(MCA_PROP_USB_ONLINE, &online);
-	(void)mca_read_u32(MCA_PROP_CHG_TYPE, &chg_type);
+	bool ok_chg_type = mca_read_u32(MCA_PROP_CHG_TYPE, &chg_type);
 	(void)mca_read_u32(MCA_PROP_CHG_STATUS, &chg_sts);
-	(void)mca_read_u32(MCA_PROP_PD_TYPE, &pd_type);
+	bool ok_pd_type = mca_read_u32(MCA_PROP_PD_TYPE, &pd_type);
 	(void)mca_read_u32(MCA_PROP_PACK_VBAT, &pack_vbat);
 	(void)mca_read_u32(MCA_PROP_PACK_IBAT, &pack_ibat); /* qcom_subpmic sign: negative=charging, positive=discharging */
 
@@ -1409,7 +1412,7 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	}
 
 	/* Unlock USB ICL (<=3000 mA on wall chargers; <=500 mA on PC USB hosts/SDP) and JEITA-guarded buck FCC */
-	bool pc_usb = soccp_is_pc_usb_host(chg_type, pd_type);
+	bool pc_usb = soccp_is_pc_usb_host(ok_chg_type, chg_type, ok_pd_type, pd_type);
 	__atomic_store_n(&soccp_pc_usb_active, pc_usb ? 1u : 0u, __ATOMIC_RELEASE);
 	{
 		uint32_t want_icl_ma = SOCCP_DEFAULT_ICL_MA;
