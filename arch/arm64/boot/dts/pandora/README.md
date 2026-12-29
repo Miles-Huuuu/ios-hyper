@@ -19,6 +19,7 @@ main touch controller (Synaptics S3910), GPU (Adreno 840), speakers (CS35L43), a
 | Haptics | PMIH010x SPMI haptics (`haptic-pmih010x`, `drivers/board/haptic_pmih.c`) | Cirrus Logic CS40L26 (`haptic-cs40l26`) |
 | Battery | SOCCP PMIC GLINK fuel gauge (`drivers/board/soccp_battery.c`) | Voltage estimate (`drivers/board/vbat.c`) |
 | Cameras | Off for now: the wide camera's supplies differ and the telephoto (S5KJN5) is another sensor | Front + 3 rear cameras |
+| Processor cores | 7 for iOS (`CORES=8` gives it all 8, not tried on this phone) | 8 |
 | Speakers | Off for now (`spk=0`): the same amplifiers on another clock (3.072 MHz), with an audio graph of their own | On |
 
 ## State
