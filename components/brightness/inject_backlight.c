@@ -627,7 +627,7 @@ hk_trigger_lock_sleep(void)
 	say("hakios: SpringBoard: lockscreen double-tap fired, but no lock-button selector found\n");
 }
 
-/* Settings > Xiaomi > Accessibility > Double-tap to sleep: off unless switched on (an iPhone does not do this) */
+/* Settings > Xiaomi > Accessibility > Double tap to turn off screen when device is locked: off unless switched on (an iPhone does not do this) */
 static bool
 double_tap_wanted(void)
 {
