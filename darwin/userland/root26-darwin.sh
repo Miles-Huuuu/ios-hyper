@@ -112,6 +112,10 @@ pac_strip "$OBJ/hakios-usbmuxd"
 $DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
 	-framework ControlCenterUIKit -o "$OBJ/RearDisplayModule" "$RN/../components/rear/rear_module.m"
 pac_strip "$OBJ/RearDisplayModule"
+# ... and Control Center's one-tap Switch to HyperOS button (components/switch-os/ios/hyperos_cc_module.m)
+$DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
+	-framework ControlCenterUIKit -o "$OBJ/HyperOSModule" "$RN/../components/switch-os/ios/hyperos_cc_module.m"
+pac_strip "$OBJ/HyperOSModule"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -187,6 +191,9 @@ chmod 755 "$T/bin/anisetted-keepalive.sh"
 mkdir -p "$T/lib/RearDisplayModule.bundle"
 cp "$OBJ/RearDisplayModule" "$T/lib/RearDisplayModule.bundle/RearDisplayModule"
 python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.rear','CFBundleName':'RearDisplayModule','CFBundleDisplayName':'Rear Display','CFBundleExecutable':'RearDisplayModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKRearModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/RearDisplayModule.bundle/Info.plist"
+mkdir -p "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle"
+cp "$OBJ/HyperOSModule" "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle/HyperOSModule"
+python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.hyperos','CFBundleName':'HyperOSModule','CFBundleDisplayName':'HyperOS','CFBundleExecutable':'HyperOSModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKHyperOSModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle/Info.plist"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
