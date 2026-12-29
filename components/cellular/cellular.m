@@ -3201,7 +3201,46 @@ statusbar_republish(void)
 		return;
 	}
 	sysctlbyname("kern.hakios.cellular_up", &up, &k, NULL, 0);
-	if (!up) {
+	if (up == 0) {
+		return;
+	}
+	if ((kernel_mode() & MODE_AIRPLANE) != 0) {
+		if (publisher == nil) {
+			publisher = [[pub_cls alloc] init];
+		}
+		if (publisher != nil) {
+			BOOL has_sec = class_respondsToSelector(objc_getClass("STStatusBarData"), sel_registerName("secondaryCellularEntry"));
+			id disabled = nil;
+			SEL dis_sel = sel_registerName("disabledEntry");
+			if ([entry_cls respondsToSelector:dis_sel]) {
+				disabled = ((id (*)(Class, SEL))objc_msgSend)(entry_cls, dis_sel);
+			} else {
+				disabled = orig_cell_entry(entry_cls, cell_entry_sel, 0, @"", nil, nil, NO, NO, NO, NO, NO, 0, NO, 0, 0, NO);
+			}
+			if (disabled != nil) [disabled retain];
+			id clear = [[^(id data) {
+				SEL set = sel_registerName("setEntry:forKey:");
+				SEL set_c = sel_registerName("setCellularEntry:");
+				SEL set_sc = sel_registerName("setSecondaryCellularEntry:");
+				if (data != nil) {
+					if ([data respondsToSelector:set]) {
+						((void (*)(id, SEL, id, id))objc_msgSend)(data, set, disabled, @"cellularEntry");
+						if (has_sec) {
+							((void (*)(id, SEL, id, id))objc_msgSend)(data, set, disabled, @"secondaryCellularEntry");
+						}
+					}
+					if ([data respondsToSelector:set_c]) {
+						((void (*)(id, SEL, id))objc_msgSend)(data, set_c, disabled);
+					}
+					if (has_sec && [data respondsToSelector:set_sc]) {
+						((void (*)(id, SEL, id))objc_msgSend)(data, set_sc, disabled);
+					}
+				}
+				if (disabled != nil) [disabled release];
+			} copy] autorelease];
+			((void (*)(id, SEL, id))objc_msgSend)(publisher, sel_registerName("updateDataWithBlock:"), clear);
+			say("status bar: airplane mode on -> disabled cellular/secondaryCellular entries (disabled=%p)", disabled);
+		}
 		return;
 	}
 	k = sizeof(int); sysctlbyname("kern.hakios.cellular_registered", &registered, &k, NULL, 0);
