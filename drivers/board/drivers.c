@@ -32,6 +32,9 @@ extern void hakios_rear_init(void);             /* bsd/dev/board/rear.c */
 extern void hakios_backlight_init(void);        /* bsd/dev/board/backlight.c */
 extern void hakios_thermal_init(void);          /* bsd/dev/board/thermal.c */
 extern void hakios_imu_init(void);              /* bsd/dev/board/imu.c */
+extern void hakios_haptic_pmih_init(void);      /* bsd/dev/board/haptic_pmih.c */
+extern void hakios_soccp_battery_init(void);    /* bsd/dev/board/soccp_battery.c */
+extern bool hakios_board_named(const char *);   /* board.c */
 extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_peach_init(void);            /* bsd/dev/board/nw.c */
 extern void hakios_cam8_init(void);             /* bsd/dev/board/camera_sm8850.c */
@@ -165,6 +168,9 @@ hakios_drivers_init(void)
 	if (CONFIG_HAPTIC_CS40L26) {
 		hakios_haptic_cs40l26_init();  /* (popsicle) haptic=N: its CS40L26 (feature haptic-cs40l26; it checks the board) */
 	}
+	if (CONFIG_HAPTIC_PMIH010X) {
+		hakios_haptic_pmih_init();     /* (pandora) haptic=N: its PMIC's haptics module (feature haptic-pmih010x; it checks the board) */
+	}
 	if (CONFIG_IMU_LSM6DSO) {
 		hakios_imu_init();  /* boot-arg sensors=N: the motion sensor, the phone's orientation */
 	}
@@ -173,7 +179,11 @@ hakios_drivers_init(void)
 	}
 	hakios_vbat_init();  /* boot-arg vbat=1: popsicle's battery level from its voltage (after the buttons' SPMI lock exists) */
 	hakios_usbmux_init(); /* SM8850 DWC3 Apple Mode 1 (0x05AC:0x12A8) /dev/hakios-usbmux */
-	hakios_soccp_init(); /* boot-arg soccp=1: popsicle's SoCCP GLINK/battmgr probe (opt-in) */
+	if (hakios_board_named("pandora")) {
+		hakios_soccp_battery_init();   /* boot-arg soccp=N: its battery as the charger's processor tells it (soccp_battery.c) */
+	} else {
+		hakios_soccp_init(); /* boot-arg soccp=1: popsicle's SoCCP GLINK/battmgr probe (opt-in) */
+	}
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}
