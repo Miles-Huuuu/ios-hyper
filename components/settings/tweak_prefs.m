@@ -51,6 +51,7 @@
 #import <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
+#include <notify.h>
 #include <spawn.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -448,8 +449,10 @@ owner_of(UIView *v)
 static __weak UINavigationController *modal_nav;                 // only if no navigation controller was found
 
 #define REAR_TIMEOUT_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.timeout"
-#define REAR_NO_NET_LYRICS_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.no-net-lyrics"
-#define REAR_TIMEOUT_DEFAULT 10
+#define REAR_NET_LYRICS_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics"
+#define REAR_GATE_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.face-gate"
+#define REAR_TIMEOUT_DEFAULT 180
+#define REAR_TIMEOUT_GATED 10
 
 static int
 rear_sysctl_get(const char *name, int fallback)
@@ -473,8 +476,7 @@ rear_read_timeout(void)
 		int v = txt.intValue;
 		return (v <= 0) ? 0 : (v < 5 ? 5 : (v > 3600 ? 3600 : v));
 	}
-	int k = rear_sysctl_get("kern.hakios.rear_face_timeout", REAR_TIMEOUT_DEFAULT);
-	return (k <= 0) ? 0 : (k < 5 ? 5 : (k > 3600 ? 3600 : k));
+	return rear_sysctl_get("kern.hakios.rear_face_gate", 0) != 0 ? REAR_TIMEOUT_GATED : REAR_TIMEOUT_DEFAULT;       /* reard's own */
 }
 
 static void
@@ -492,7 +494,7 @@ rear_save_timeout(int secs)
 static BOOL
 rear_read_net_lyrics_enabled(void)
 {
-	return ![[NSFileManager defaultManager] fileExistsAtPath:REAR_NO_NET_LYRICS_FILE];
+	return [[NSFileManager defaultManager] fileExistsAtPath:REAR_NET_LYRICS_FILE];
 }
 
 static void
@@ -500,41 +502,546 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 {
 	NSFileManager *fm = [NSFileManager defaultManager];
 	if (enabled) {
-		[fm removeItemAtPath:REAR_NO_NET_LYRICS_FILE error:nil];
-	} else {
-		NSString *dir = [REAR_NO_NET_LYRICS_FILE stringByDeletingLastPathComponent];
+		NSString *dir = [REAR_NET_LYRICS_FILE stringByDeletingLastPathComponent];
 		[fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-		[@"1\n" writeToFile:REAR_NO_NET_LYRICS_FILE atomically:YES encoding:NSUTF8StringEncoding error:nil];
+		[@"1\n" writeToFile:REAR_NET_LYRICS_FILE atomically:YES encoding:NSUTF8StringEncoding error:nil];
+	} else {
+		[fm removeItemAtPath:REAR_NET_LYRICS_FILE error:nil];
 	}
 	say(@"rear settings: net lyrics = %@", enabled ? @"on" : @"off");
 }
 
-@interface HKRearDisplaySettingsViewController : UITableViewController
+@interface HKTweaksTarget : NSObject
++ (void)open:(UIControl *)sender;
++ (void)openPort:(UIControl *)sender;
++ (void)switchToHyperOS:(UIView *)sender;
++ (void)openXiaomi:(UIControl *)sender;
++ (void)present:(UIViewController *)list over:(UIViewController *)host sender:(UIView *)sender;
++ (void)close:(id)sender;
 @end
 
-@implementation HKRearDisplaySettingsViewController {
-	NSArray<NSNumber *> *_presets;
-	int _timeoutSecs;
-	int _gateMode;
-	BOOL _netLyrics;
-	BOOL _expandTimeout;
-	BOOL _expandGate;
-	BOOL _expandLyrics;
-	BOOL _zh;
+// Edge Back (components/edgeback): SpringBoard reads this, and tells the kernel and, through it, the apps opened after
+#define EDGE_DOMAIN CFSTR("com.redwood.edgeback")
+
+static BOOL
+edge_back_on(void)
+{
+	CFPreferencesSynchronize(EDGE_DOMAIN, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	id v = CFBridgingRelease(CFPreferencesCopyValue(CFSTR("enabled"), EDGE_DOMAIN, kCFPreferencesCurrentUser, kCFPreferencesAnyHost));
+	return [v respondsToSelector:@selector(boolValue)] && [v boolValue];
 }
 
-- (instancetype)init
+static void
+edge_back_set(BOOL on)
+{
+	CFPreferencesSetValue(CFSTR("enabled"), on ? kCFBooleanTrue : kCFBooleanFalse, EDGE_DOMAIN, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	CFPreferencesSynchronize(EDGE_DOMAIN, kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+	notify_post("com.redwood.edgeback/reload");
+	say(@"xiaomi: edge back %@", on ? @"on" : @"off");
+}
+
+// Quick ball and Side toolbox (components/edgeback/edge_tools.m)
+#define EDGE_TOOLS_FILE @"/var/mobile/Library/Preferences/com.redwood.edgetools.plist"
+
+static BOOL
+edge_tool_on(NSString *key)
+{
+	NSNumber *v = [NSDictionary dictionaryWithContentsOfFile:EDGE_TOOLS_FILE][key];
+	return [v isKindOfClass:[NSNumber class]] && v.boolValue;
+}
+
+static void
+edge_tool_set(NSString *key, BOOL on)
+{
+	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:EDGE_TOOLS_FILE] ?: [NSMutableDictionary dictionary];
+	d[key] = @(on);
+	BOOL ok = [d writeToFile:EDGE_TOOLS_FILE atomically:YES];
+	notify_post("com.redwood.edgetools/reload");
+	say(@"xiaomi: %@ %@%@", key, on ? @"on" : @"off", ok ? @"" : @" (NOT SAVED)");
+}
+
+static BOOL
+chinese(void)
+{
+	return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+}
+
+static NSString *
+xiaomi_title(void)
+{
+	return chinese() ? @"小米" : @"Xiaomi";
+}
+
+// Settings > Xiaomi: what the phone's own system and hardware have beyond an iPhone. A part the kernel does not have is not shown.
+// ---------- Xiaomi > Rear Display: the pages of HyperOS's own settings, as iOS's ----------
+
+#define REAR_OPTIONS_FILE @"/var/mobile/Library/Preferences/com.ioshyper.rear.options.plist"   // reard and SpringBoard read it
+#define REAR_PREFS_FILE   @"/var/mobile/Library/Preferences/com.ioshyper.rear.plist"           // Control Center's button writes it too
+#define REAR_ICON_PT 29
+
+static BOOL
+rear_option(NSString *key, BOOL otherwise)
+{
+	NSNumber *v = [NSDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE][key];
+	return [v isKindOfClass:[NSNumber class]] ? v.boolValue : otherwise;
+}
+
+static void
+rear_option_set(NSString *key, BOOL on)
+{
+	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE] ?: [NSMutableDictionary dictionary];
+	d[key] = @(on);
+	[d writeToFile:REAR_OPTIONS_FILE atomically:YES];
+	say(@"rear settings: %@ = %d", key, on);
+}
+
+static NSString *
+rear_option_str(NSString *key, NSString *otherwise)
+{
+	id v = [NSDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE][key];
+	return ([v isKindOfClass:[NSString class]] && ((NSString *)v).length > 0) ? (NSString *)v : otherwise;
+}
+
+static void
+rear_option_set_str(NSString *key, NSString *val)
+{
+	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE] ?: [NSMutableDictionary dictionary];
+	d[key] = val ?: @"auto";
+	[d writeToFile:REAR_OPTIONS_FILE atomically:YES];
+	say(@"rear settings: %@ = %@", key, val);
+}
+
+typedef NS_ENUM(NSInteger, HKRearPage) {
+	HKRearMain, HKRearManage, HKRearNotes, HKRearAlwaysOn, HKRearShot, HKRearAbout, HKRearCamera, HKAccess, HKRearBrightness /* (an icon only) */
+};
+
+// the pictures of the rows, drawn: sizes are parts of the icon's side
+static UIImage *
+rear_icon(HKRearPage page)
+{
+	const CGFloat z = REAR_ICON_PT;
+	return [[[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(z, z)] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+		(void)c;
+		UIColor *blue = [UIColor colorWithRed:0.23 green:0.51 blue:0.965 alpha:1], *purple = [UIColor colorWithRed:0.463 green:0.408 blue:0.933 alpha:1];
+		UIColor *red = [UIColor colorWithRed:0.902 green:0.29 blue:0.235 alpha:1], *yellow = [UIColor colorWithRed:0.957 green:0.741 blue:0.27 alpha:1];
+		UIColor *under = page == HKRearMain || page == HKRearShot || page == HKRearCamera ? purple : page == HKRearNotes ? red :
+		    page == HKRearAlwaysOn ? UIColor.blackColor : page == HKRearBrightness ? yellow :
+		    page == HKAccess ? [UIColor colorWithRed:0.19 green:0.50 blue:1 alpha:1] : blue;
+		UIBezierPath *(^box)(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) = ^(CGFloat x, CGFloat y, CGFloat w, CGFloat h, CGFloat r) {
+			return [UIBezierPath bezierPathWithRoundedRect:CGRectMake(x * z, y * z, w * z, h * z) cornerRadius:r * z];
+		};
+		UIBezierPath *(^dot)(CGFloat, CGFloat, CGFloat) = ^(CGFloat x, CGFloat y, CGFloat r) {
+			return [UIBezierPath bezierPathWithOvalInRect:CGRectMake((x - r) * z, (y - r) * z, 2 * r * z, 2 * r * z)];
+		};
+		UIBezierPath *(^lines)(const CGFloat *, int, BOOL) = ^(const CGFloat *p, int n, BOOL closed) {
+			UIBezierPath *b = [UIBezierPath bezierPath];
+			[b moveToPoint:CGPointMake(p[0] * z, p[1] * z)];
+			for (int i = 1; i < n; i++) {
+				[b addLineToPoint:CGPointMake(p[2 * i] * z, p[2 * i + 1] * z)];
+			}
+			if (closed) {
+				[b closePath];
+			}
+			b.lineJoinStyle = kCGLineJoinRound;
+			b.lineCapStyle = kCGLineCapRound;
+			b.lineWidth = 0.05 * z;
+			return b;
+		};
+		void (^symbol)(NSString *, CGFloat, CGFloat, CGFloat, CGFloat) = ^(NSString *name, CGFloat side, CGFloat x, CGFloat y, CGFloat turn) {
+			UIImage *s = [[UIImage systemImageNamed:name withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:side * z weight:UIImageSymbolWeightMedium]]
+			    imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+			CGContextRef g = c.CGContext;
+			CGContextSaveGState(g);
+			CGContextTranslateCTM(g, x * z, y * z);
+			CGContextRotateCTM(g, turn);
+			[s drawInRect:CGRectMake(-s.size.width / 2, -s.size.height / 2, s.size.width, s.size.height)];
+			CGContextRestoreGState(g);
+		};
+		[under setFill];
+		[box(0, 0, 1, 1, 0.235) fill];
+		[UIColor.whiteColor set];
+		switch (page) {
+		case HKRearMain:
+			[box(0.167, 0.248, 0.669, 0.501, 0.1) fill];
+			[under setFill];
+			[dot(0.304, 0.391, 0.096) fill];
+			[dot(0.304, 0.606, 0.096) fill];
+			break;
+		case HKRearManage: {
+			static const CGFloat top[] = { 0.5, 0.222, 0.793, 0.396, 0.5, 0.57, 0.207, 0.396 };
+			static const CGFloat low[] = { 0.29, 0.54, 0.5, 0.662, 0.71, 0.54, 0.793, 0.594, 0.5, 0.765, 0.207, 0.594 };
+			UIBezierPath *a = lines(top, 4, YES), *b = lines(low, 6, YES);
+			[a fill], [a stroke], [b fill];
+			b.lineWidth = 0.03 * z;
+			[b stroke];
+			break;
+		}
+		case HKRearNotes:
+			[box(0.223, 0.213, 0.559, 0.564, 0.085) fill];
+			[under setFill];
+			[dot(0.708, 0.287, 0.134) fill];
+			[UIColor.whiteColor setFill];
+			[dot(0.708, 0.287, 0.084) fill];
+			break;
+		case HKRearAlwaysOn:
+			[box(0.262, 0.188, 0.471, 0.619, 0.075) fill];
+			[under setFill];
+			[box(0.322, 0.248, 0.356, 0.178, 0.045) fill];
+			break;
+		case HKAccess:
+			{
+				static const CGFloat arms[] = { 0.24, 0.366, 0.42, 0.398, 0.58, 0.398, 0.76, 0.366 };
+				UIBezierPath *a = lines(arms, 4, NO);
+				a.lineWidth = 0.08 * z;
+				[a stroke];
+				[dot(0.5, 0.245, 0.1) fill];
+				[box(0.388, 0.362, 0.224, 0.27, 0.04) fill];
+				[box(0.388, 0.5, 0.09, 0.31, 0.035) fill];
+				[box(0.522, 0.5, 0.09, 0.31, 0.035) fill];
+			}
+			break;
+		case HKRearShot: {
+			static const CGFloat frame[] = { 0.262, 0.47, 0.262, 0.235, 0.743, 0.235, 0.743, 0.47 };
+			[lines(frame, 4, NO) stroke];
+			symbol(@"scissors", 0.47, 0.5, 0.56, -M_PI_2);
+			break;
+		}
+		case HKRearAbout:
+			symbol(@"hand.point.up.left.fill", 0.58, 0.5, 0.5, 0);
+			break;
+		case HKRearCamera: {
+			[box(0.205, 0.29, 0.59, 0.475, 0.09) fill];
+			[box(0.36, 0.215, 0.28, 0.2, 0.07) fill];
+			[under setStroke];
+			UIBezierPath *ring = dot(0.5, 0.525, 0.125);
+			ring.lineWidth = 0.055 * z;
+			[ring stroke];
+			break;
+		}
+		case HKRearBrightness:
+			symbol(@"sun.max.fill", 0.62, 0.5, 0.5, 0);
+			break;
+		}
+	}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+static NSString *
+rear_title(HKRearPage page)
+{
+	BOOL zh = chinese();
+	switch (page) {
+	case HKRearMain: return zh ? @"背屏" : @"Rear display";
+	case HKRearManage: return zh ? @"背屏管理" : @"Manage rear display";
+	case HKRearNotes: return zh ? @"通知" : @"Notifications";
+	case HKRearAlwaysOn: return zh ? @"息屏显示" : @"Always-on display";
+	case HKRearShot: return zh ? @"截屏" : @"Screenshot";
+	case HKRearAbout: return zh ? @"关于背屏" : @"About rear display";
+	case HKRearCamera: return zh ? @"相机" : @"Camera";
+	case HKAccess: return zh ? @"辅助功能" : @"Accessibility";
+	case HKRearBrightness: return zh ? @"亮度" : @"Brightness";
+	}
+	return @"";
+}
+
+// two pages are called otherwise than their rows
+static NSString *
+rear_page_title(HKRearPage page)
+{
+	BOOL zh = chinese();
+	return page == HKRearNotes ? (zh ? @"背屏通知" : @"Rear display notifications") :
+	    page == HKRearShot ? (zh ? @"背屏截屏" : @"Rear display screenshot") : rear_title(page);
+}
+
+// ---- the drawings, measured in HyperOS's own pages; every number is a part of the picture's side ----
+
+static UIColor *
+line_color(BOOL faint)
+{
+	return [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *t) {
+		BOOL dark = t.userInterfaceStyle == UIUserInterfaceStyleDark;
+		return faint ? (dark ? [UIColor colorWithRed:0.25 green:0.26 blue:0.31 alpha:1] : [UIColor colorWithRed:0.867 green:0.878 blue:0.914 alpha:1])
+		             : (dark ? [UIColor colorWithRed:0.45 green:0.47 blue:0.56 alpha:1] : [UIColor colorWithRed:0.745 green:0.769 blue:0.847 alpha:1]);
+	}];
+}
+
+typedef NS_ENUM(NSInteger, HKDrawing) { HKDrawHalf, HKDrawWhole, HKDrawNote, HKDrawPages };
+
+@interface HKBackView : UIView
+@property (nonatomic) HKDrawing drawing;
+@end
+
+@implementation HKBackView
+- (instancetype)initWithDrawing:(HKDrawing)drawing
+{
+	self = [super initWithFrame:CGRectZero];
+	if (self) {
+		_drawing = drawing;
+		self.opaque = NO;
+		self.backgroundColor = UIColor.clearColor;
+		self.userInteractionEnabled = NO;
+		self.contentMode = UIViewContentModeRedraw;
+	}
+	return self;
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previous
+{
+	[super traitCollectionDidChange:previous];
+	[self setNeedsDisplay];
+}
+
+- (void)drawRect:(CGRect)rect
+{
+	(void)rect;
+	CGFloat z = MIN(self.bounds.size.width, self.bounds.size.height);
+	UIColor *line = line_color(NO), *faint = line_color(YES);
+	UIBezierPath *(^box)(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) = ^(CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1, CGFloat r) {
+		return [UIBezierPath bezierPathWithRoundedRect:CGRectMake(x0 * z, y0 * z, (x1 - x0) * z, (y1 - y0) * z) cornerRadius:r * z];
+	};
+	UIBezierPath *(^dot)(CGFloat, CGFloat, CGFloat) = ^(CGFloat x, CGFloat y, CGFloat r) {
+		return [UIBezierPath bezierPathWithOvalInRect:CGRectMake((x - r) * z, (y - r) * z, 2 * r * z, 2 * r * z)];
+	};
+	// the body's line, open at the bottom unless it is the whole phone
+	void (^body)(CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, BOOL) = ^(CGFloat x0, CGFloat y0, CGFloat x1, CGFloat y1, CGFloat w, CGFloat r, BOOL whole) {
+		CGFloat h = w / 2;
+		CGContextRef g = UIGraphicsGetCurrentContext();
+		CGContextSaveGState(g);
+		UIRectClip(CGRectMake(0, 0, z, y1 * z));
+		UIBezierPath *b = box(x0 + h, y0 + h, x1 - h, whole ? y1 - h : y1 + 0.5, r - h);
+		b.lineWidth = w * z;
+		[line setStroke];
+		[b stroke];
+		CGContextRestoreGState(g);
+	};
+	if (_drawing == HKDrawHalf || _drawing == HKDrawWhole) {
+		NSString *cid = rear_option_str(@"screenshotColor", @"auto");
+		UIColor *hi, *mid, *lo, *rim;
+		BOOL isLight = [cid isEqualToString:@"white"];
+		if (isLight) {
+			hi = [UIColor colorWithRed:0.96 green:0.96 blue:0.97 alpha:1];
+			mid = [UIColor colorWithRed:0.86 green:0.87 blue:0.89 alpha:1];
+			lo = [UIColor colorWithRed:0.75 green:0.77 blue:0.80 alpha:1];
+			rim = [UIColor colorWithRed:0.99 green:0.99 blue:1.0 alpha:0.9];
+		} else if ([cid isEqualToString:@"purple"]) {
+			hi = [UIColor colorWithRed:0.62 green:0.60 blue:0.69 alpha:1];
+			mid = [UIColor colorWithRed:0.48 green:0.46 blue:0.55 alpha:1];
+			lo = [UIColor colorWithRed:0.34 green:0.32 blue:0.40 alpha:1];
+			rim = [UIColor colorWithRed:0.76 green:0.74 blue:0.83 alpha:0.75];
+		} else if ([cid isEqualToString:@"green"]) {
+			hi = [UIColor colorWithRed:0.46 green:0.55 blue:0.49 alpha:1];
+			mid = [UIColor colorWithRed:0.33 green:0.41 blue:0.35 alpha:1];
+			lo = [UIColor colorWithRed:0.22 green:0.28 blue:0.24 alpha:1];
+			rim = [UIColor colorWithRed:0.60 green:0.69 blue:0.62 alpha:0.75];
+		} else if ([cid isEqualToString:@"orange"]) {
+			hi = [UIColor colorWithRed:0.88 green:0.64 blue:0.43 alpha:1];
+			mid = [UIColor colorWithRed:0.75 green:0.51 blue:0.31 alpha:1];
+			lo = [UIColor colorWithRed:0.56 green:0.36 blue:0.21 alpha:1];
+			rim = [UIColor colorWithRed:0.95 green:0.76 blue:0.58 alpha:0.80];
+		} else {
+			hi = [UIColor colorWithRed:0.28 green:0.29 blue:0.31 alpha:1];
+			mid = [UIColor colorWithRed:0.18 green:0.19 blue:0.21 alpha:1];
+			lo = [UIColor colorWithRed:0.10 green:0.11 blue:0.12 alpha:1];
+			rim = [UIColor colorWithRed:0.45 green:0.46 blue:0.49 alpha:0.75];
+		}
+		CGContextRef g = UIGraphicsGetCurrentContext();
+		CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+		CGFloat r0, g0, b0, a0, r1, g1, b1, a1, r2, g2, b2, a2;
+		[hi getRed:&r0 green:&g0 blue:&b0 alpha:&a0];
+		[mid getRed:&r1 green:&g1 blue:&b1 alpha:&a1];
+		[lo getRed:&r2 green:&g2 blue:&b2 alpha:&a2];
+		CGFloat comps[12] = { r0,g0,b0,1, r1,g1,b1,1, r2,g2,b2,1 }, locs[3] = { 0, 0.5, 1 };
+		CGGradientRef grad = CGGradientCreateWithColorComponents(rgb, comps, locs, 3);
+		BOOL isHalf = (_drawing == HKDrawHalf);
+		CGRect br = isHalf ? CGRectMake(0.143 * z, 0.094 * z, 0.724 * z, 1.30 * z)
+		                   : CGRectMake(0.299 * z, 0.094 * z, 0.402 * z, 0.812 * z);
+		CGFloat bcr = (isHalf ? 0.125 : 0.072) * z;
+		CGContextSaveGState(g);
+		UIRectClip(CGRectMake(0, 0, z, 0.906 * z));
+		UIBezierPath *bpath = [UIBezierPath bezierPathWithRoundedRect:br cornerRadius:bcr];
+		CGContextAddPath(g, bpath.CGPath); CGContextClip(g);
+		CGContextDrawLinearGradient(g, grad, br.origin, CGPointMake(CGRectGetMaxX(br), isHalf ? 0.95 * z : CGRectGetMaxY(br)), 0);
+		bpath.lineWidth = 0.015 * z; [rim setStroke]; [bpath stroke];
+		CGContextRestoreGState(g);
+		CGGradientRelease(grad);
+		CGColorSpaceRelease(rgb);
+		CGRect deco = isHalf ? CGRectMake(0.195 * z, 0.145 * z, 0.620 * z, 0.382 * z)
+		                     : CGRectMake(0.328 * z, 0.123 * z, 0.344 * z, 0.205 * z);
+		UIBezierPath *dp = [UIBezierPath bezierPathWithRoundedRect:deco cornerRadius:(isHalf ? 0.072 : 0.039) * z];
+		CGContextSaveGState(g);
+		CGContextSetShadowWithColor(g, CGSizeMake(0, (isHalf ? 0.014 : 0.008) * z), (isHalf ? 0.024 : 0.014) * z,
+		    [UIColor colorWithWhite:0 alpha:(isLight ? 0.28 : 0.50)].CGColor);
+		[[UIColor colorWithRed:0.03 green:0.03 blue:0.035 alpha:1] setFill];
+		[dp fill];
+		CGContextRestoreGState(g);
+		dp.lineWidth = 0.01 * z;
+		[[UIColor colorWithWhite:1 alpha:0.20] setStroke];
+		[dp stroke];
+		CGFloat lx = (isHalf ? 0.309 : 0.391) * z, lr = (isHalf ? 0.068 : 0.037) * z;
+		CGFloat ly[2] = { (isHalf ? 0.238 : 0.175) * z, (isHalf ? 0.435 : 0.275) * z };
+		for (int i = 0; i < 2; i++) {
+			UIBezierPath *ring = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(lx - lr, ly[i] - lr, lr * 2, lr * 2)];
+			[[UIColor colorWithRed:0.10 green:0.10 blue:0.11 alpha:1] setFill]; [ring fill];
+			ring.lineWidth = 0.008 * z; [[UIColor colorWithWhite:1 alpha:0.18] setStroke]; [ring stroke];
+			CGFloat ir = lr * 0.45;
+			[[UIColor colorWithRed:0.01 green:0.01 blue:0.015 alpha:1] setFill];
+			[[UIBezierPath bezierPathWithOvalInRect:CGRectMake(lx - ir, ly[i] - ir, ir * 2, ir * 2)] fill];
+		}
+		[[UIColor colorWithRed:0.03 green:0.03 blue:0.035 alpha:1] setFill];
+		[box(isHalf ? 0.244 : 0.355, isHalf ? 0.594 : 0.363, isHalf ? 0.374 : 0.427, isHalf ? 0.642 : 0.389, isHalf ? 0.024 : 0.013) fill];
+		[[UIColor colorWithRed:0.97 green:0.93 blue:0.80 alpha:0.95] setFill];
+		[dot(isHalf ? 0.422 : 0.454, isHalf ? 0.618 : 0.376, isHalf ? 0.024 : 0.013) fill];
+		[[UIColor colorWithWhite:(isLight ? 0.25 : 0.92) alpha:0.65] setFill];
+		[box(isHalf ? 0.464 : 0.478, isHalf ? 0.608 : 0.370, isHalf ? 0.548 : 0.526, isHalf ? 0.620 : 0.377, 0.004) fill];
+		if (!isHalf) {
+			[[UIColor colorWithWhite:(isLight ? 0.25 : 0.92) alpha:0.55] setFill];
+			[box(0.448, 0.752, 0.552, 0.770, 0.005) fill];
+		}
+	} else {
+		body(0, 0, 1, 1, 0.0252, 0.19, NO);
+		[[faint colorWithAlphaComponent:0.6] setFill];
+		[box(0.0626, 0.0627, 0.937, 0.618, 0.1) fill];
+		[faint setStroke];
+		for (int i = 0; i < 2; i++) {
+			UIBezierPath *lens = dot(0.209, i == 0 ? 0.209 : 0.472, 0.115);
+			lens.lineWidth = 0.0104 * z;
+			[lens stroke];
+		}
+		[line setFill];
+		if (_drawing == HKDrawNote) {
+			[box(0.5426, 0.1655, 0.725, 0.348, 0.045) fill];
+			[box(0.53, 0.378, 0.737, 0.425, 0.01) fill];
+			[[line colorWithAlphaComponent:0.7] setFill];
+			[box(0.428, 0.451, 0.84, 0.488, 0.01) fill];
+		} else {
+			UIImage *note = [[UIImage systemImageNamed:@"music.note" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:0.17 * z weight:UIImageSymbolWeightSemibold]]
+			    imageWithTintColor:line renderingMode:UIImageRenderingModeAlwaysOriginal];
+			[note drawAtPoint:CGPointMake(0.405 * z, 0.125 * z)];
+			[[line colorWithAlphaComponent:0.5] setFill];
+			[box(0.4, 0.365, 0.555, 0.402, 0.01) fill];
+			[line setFill];
+			[box(0.4, 0.425, 0.84, 0.445, 0.01) fill];
+			[box(0.4, 0.49, 0.687, 0.537, 0.01) fill];
+		}
+	}
+}
+@end
+
+// a square card with one of the two styles, a blue frame round the chosen one, its name below
+@interface HKStyleCard : UIControl
+- (instancetype)initWithDrawing:(HKDrawing)drawing name:(NSString *)name chosen:(BOOL)chosen;
+@end
+
+@implementation HKStyleCard
+- (instancetype)initWithDrawing:(HKDrawing)drawing name:(NSString *)name chosen:(BOOL)chosen
+{
+	self = [super initWithFrame:CGRectZero];
+	if (self) {
+		UIView *frame = [UIView new], *card = [UIView new];
+		HKBackView *back = [[HKBackView alloc] initWithDrawing:drawing];
+		UILabel *l = [UILabel new];
+		frame.layer.cornerRadius = 25;
+		frame.layer.cornerCurve = @"continuous";
+		frame.layer.borderWidth = chosen ? 3 : 0;
+		frame.layer.borderColor = UIColor.systemBlueColor.CGColor;
+		card.layer.cornerRadius = 19;
+		card.layer.cornerCurve = @"continuous";
+		card.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+		l.text = name;
+		l.textAlignment = NSTextAlignmentCenter;
+		l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+		l.textColor = chosen ? UIColor.systemBlueColor : UIColor.labelColor;
+		for (UIView *v in @[ frame, card, back, l ]) {
+			v.translatesAutoresizingMaskIntoConstraints = NO;
+			v.userInteractionEnabled = NO;
+			[self addSubview:v];
+		}
+		[NSLayoutConstraint activateConstraints:@[
+			[frame.topAnchor constraintEqualToAnchor:self.topAnchor], [frame.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+			[frame.trailingAnchor constraintEqualToAnchor:self.trailingAnchor], [frame.heightAnchor constraintEqualToAnchor:frame.widthAnchor],
+			[card.topAnchor constraintEqualToAnchor:frame.topAnchor constant:6.5], [card.leadingAnchor constraintEqualToAnchor:frame.leadingAnchor constant:6.5],
+			[card.trailingAnchor constraintEqualToAnchor:frame.trailingAnchor constant:-6.5], [card.bottomAnchor constraintEqualToAnchor:frame.bottomAnchor constant:-6.5],
+			[back.topAnchor constraintEqualToAnchor:card.topAnchor], [back.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+			[back.leadingAnchor constraintEqualToAnchor:card.leadingAnchor], [back.trailingAnchor constraintEqualToAnchor:card.trailingAnchor],
+			[l.topAnchor constraintEqualToAnchor:frame.bottomAnchor constant:9], [l.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+			[l.trailingAnchor constraintEqualToAnchor:self.trailingAnchor], [l.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+		]];
+		self.isAccessibilityElement = YES;
+		self.accessibilityLabel = name;
+		self.accessibilityTraits = UIAccessibilityTraitButton | (chosen ? UIAccessibilityTraitSelected : 0);
+	}
+	return self;
+}
+@end
+
+// a row's picture in the way of the others: a symbol on a coloured square
+static UIImage *
+symbol_icon(NSString *symbol, UIColor *under)
+{
+	const CGFloat z = REAR_ICON_PT;
+	return [[[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(z, z)] imageWithActions:^(UIGraphicsImageRendererContext *c) {
+		(void)c;
+		[under setFill];
+		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, z, z) cornerRadius:0.235 * z] fill];
+		UIImage *s = [[UIImage systemImageNamed:symbol withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:0.55 * z weight:UIImageSymbolWeightMedium]]
+		    imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+		[s drawInRect:CGRectMake((z - s.size.width) / 2, (z - s.size.height) / 2, s.size.width, s.size.height)];
+	}] imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
+// a push onto Settings' stack from a page of ours; a sheet where SwiftUI drops it
+static void
+push_ours(UIViewController *from, UIViewController *page)
+{
+	UINavigationController *nav = from.navigationController;
+	if (nav == nil || nav.transitionCoordinator != nil) {
+		return;
+	}
+	page.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+	hook_stack();
+	push_direct(nav, page, YES);
+	dispatch_async(dispatch_get_main_queue(), ^{
+		if (page.parentViewController == nil && ![nav.viewControllers containsObject:page]) {
+			say(@"SwiftUI dropped %@", page.title);
+			[HKTweaksTarget present:page over:from sender:from.view];
+		}
+	});
+}
+
+// a page is a list of groups: { rows, header, footer }; a row: { title, detail, icon, a view at its end, what a tap does }
+@interface HKRow : NSObject
+@property (nonatomic, copy) NSString *title, *detail;
+@property (nonatomic, strong) UIImage *icon;
+@property (nonatomic, strong) UIView *end, *whole;
+@property (nonatomic, copy) void (^tap)(void);
+@property (nonatomic) BOOL arrow, bare;                    // bare: on the page itself, no card, no line
+@end
+@implementation HKRow
+@end
+
+@interface HKGroup : NSObject
+@property (nonatomic, copy) NSString *header, *footer;
+@property (nonatomic, strong) NSMutableArray<HKRow *> *rows;
+@end
+@implementation HKGroup
+@end
+
+@interface HKRearController : UITableViewController
+- (instancetype)initWithPage:(HKRearPage)page;
+@end
+
+@implementation HKRearController {
+	HKRearPage _page;
+	BOOL _zh;
+	NSArray<HKGroup *> *_groups;
+}
+
+- (instancetype)initWithPage:(HKRearPage)page
 {
 	self = [super initWithStyle:UITableViewStyleInsetGrouped];
 	if (self) {
-		_presets = @[ @5, @10, @15, @30, @60, @180, @0 ];
-		_zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
-		_timeoutSecs = rear_read_timeout();
-		_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 1);
-		_netLyrics = rear_read_net_lyrics_enabled();
-		_expandTimeout = NO;
-		_expandGate = NO;
-		_expandLyrics = NO;
+		_page = page;
+		_zh = chinese();
+		self.title = rear_page_title(page);
 	}
 	return self;
 }
@@ -542,180 +1049,472 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 - (void)viewWillAppear:(BOOL)animated
 {
 	[super viewWillAppear:animated];
-	_timeoutSecs = rear_read_timeout();
-	_gateMode = rear_sysctl_get("kern.hakios.rear_face_gate", 1);
-	_netLyrics = rear_read_net_lyrics_enabled();
+	[self build];
+}
+
+- (HKGroup *)group:(NSArray<HKRow *> *)rows header:(NSString *)header footer:(NSString *)footer
+{
+	HKGroup *g = [HKGroup new];
+	g.rows = [rows mutableCopy];
+	g.header = header;
+	g.footer = footer;
+	return g;
+}
+
+- (HKRow *)row:(NSString *)title
+{
+	HKRow *r = [HKRow new];
+	r.title = title;
+	return r;
+}
+
+- (HKRow *)row:(NSString *)title on:(BOOL)on changed:(void (^)(BOOL))changed
+{
+	HKRow *r = [self row:title];
+	UISwitch *s = [UISwitch new];
+	s.on = on;
+	__weak UISwitch *ws = s;
+	[s addAction:[UIAction actionWithHandler:^(UIAction *a) {
+		(void)a;
+		changed(ws.isOn);
+	}] forControlEvents:UIControlEventValueChanged];
+	r.end = s;
+	return r;
+}
+
+- (HKRow *)row:(NSString *)title option:(NSString *)key otherwise:(BOOL)otherwise
+{
+	return [self row:title on:rear_option(key, otherwise) changed:^(BOOL on) {
+		rear_option_set(key, on);
+	}];
+}
+
+- (HKRow *)row:(NSString *)title detail:(NSString *)detail option:(NSString *)key otherwise:(BOOL)otherwise
+{
+	HKRow *r = [self row:title option:key otherwise:otherwise];
+	r.detail = detail;
+	return r;
+}
+
+// the drawing at the top of a page and the text under it
+- (HKGroup *)drawing:(HKDrawing)drawing text:(NSString *)text
+{
+	UIView *all = [UIView new];
+	HKBackView *back = [[HKBackView alloc] initWithDrawing:drawing];
+	UILabel *l = [UILabel new];
+	l.text = text;
+	l.numberOfLines = 0;
+	l.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+	l.textColor = UIColor.secondaryLabelColor;
+	for (UIView *v in @[ back, l ]) {
+		v.translatesAutoresizingMaskIntoConstraints = NO;
+		[all addSubview:v];
+	}
+	[NSLayoutConstraint activateConstraints:@[
+		[back.topAnchor constraintEqualToAnchor:all.topAnchor constant:8], [back.centerXAnchor constraintEqualToAnchor:all.centerXAnchor],
+		[back.widthAnchor constraintEqualToConstant:196], [back.heightAnchor constraintEqualToConstant:196],
+		[l.topAnchor constraintEqualToAnchor:back.bottomAnchor constant:18], [l.leadingAnchor constraintEqualToAnchor:all.leadingAnchor constant:8],
+		[l.trailingAnchor constraintEqualToAnchor:all.trailingAnchor constant:-8], [l.bottomAnchor constraintEqualToAnchor:all.bottomAnchor],
+	]];
+	HKRow *r = [HKRow new];
+	r.whole = all;
+	r.bare = YES;
+	return [self group:@[ r ] header:nil footer:nil];
+}
+
+- (HKRow *)rowTo:(HKRearPage)page
+{
+	HKRow *r = [self row:rear_title(page)];
+	__weak HKRearController *me = self;
+	r.icon = rear_icon(page);
+	r.arrow = YES;
+	r.tap = ^{
+		push_ours(me, [[HKRearController alloc] initWithPage:page]);
+	};
+	return r;
+}
+
+// a value at the row's end that opens a menu, as in Apple's own pages
+- (HKRow *)row:(NSString *)title value:(int)now of:(NSArray<NSNumber *> *)values text:(NSString *(^)(int))text chosen:(void (^)(int))chosen
+{
+	HKRow *r = [self row:title];
+	NSMutableArray *options = [NSMutableArray array];
+	__weak HKRearController *me = self;
+	for (NSNumber *v in values) {
+		UIAction *a = [UIAction actionWithTitle:text(v.intValue) image:nil identifier:nil handler:^(UIAction *x) {
+			(void)x;
+			chosen(v.intValue);
+			[me build];
+		}];
+		a.state = v.intValue == now ? UIMenuElementStateOn : UIMenuElementStateOff;
+		[options addObject:a];
+	}
+	UIButtonConfiguration *c = [UIButtonConfiguration plainButtonConfiguration];
+	c.title = text(now);
+	c.image = [UIImage systemImageNamed:@"chevron.up.chevron.down"
+	                  withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightMedium]];
+	c.imagePlacement = NSDirectionalRectEdgeTrailing;
+	c.imagePadding = 5;
+	c.baseForegroundColor = UIColor.secondaryLabelColor;
+	c.contentInsets = NSDirectionalEdgeInsetsMake(8, 12, 8, 0);
+	c.titleTextAttributesTransformer = ^NSDictionary *(NSDictionary *in) {
+		NSMutableDictionary *o = [in mutableCopy];
+		o[NSFontAttributeName] = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+		return o;
+	};
+	UIButton *b = [UIButton buttonWithConfiguration:c primaryAction:nil];
+	b.menu = [UIMenu menuWithTitle:@"" children:options];
+	b.showsMenuAsPrimaryAction = YES;
+	[b sizeToFit];
+	r.end = b;
+	return r;
+}
+
+- (NSString *)secondsText:(int)secs
+{
+	if (secs == 0) {
+		return _zh ? @"永不" : @"Never";
+	}
+	if (secs % 60 == 0) {
+		int m = secs / 60;
+		return [NSString stringWithFormat:_zh ? @"%d 分钟" : m == 1 ? @"%d minute" : @"%d minutes", m];
+	}
+	return [NSString stringWithFormat:_zh ? @"%d 秒" : @"%d seconds", secs];
+}
+
+// the slider as Control Center's: 8..4095 on a squared curve, live in the kernel, kept when the finger lifts
+- (HKRow *)brightnessRow
+{
+	HKRow *r = [HKRow new];
+	UISlider *s = [UISlider new];
+	NSNumber *kept = [NSDictionary dictionaryWithContentsOfFile:REAR_PREFS_FILE][@"brightness"];
+	int level = rear_sysctl_get("kern.hakios.rear_brightness", 0x300);
+	BOOL own = !rear_option(@"autoBrightness", YES) && [kept isKindOfClass:[NSNumber class]];
+	s.value = own ? kept.floatValue : sqrtf(MAX(0, level - 8) / 4087.0f);
+	__weak UISlider *ws = s;
+	__weak HKRearController *me = self;
+	[s addAction:[UIAction actionWithHandler:^(UIAction *a) {
+		(void)a;
+		float v = ws.value;
+		rear_sysctl_set("kern.hakios.rear_brightness", 8 + (int)lroundf(4087.0f * v * v));
+	}] forControlEvents:UIControlEventValueChanged];
+	[s addAction:[UIAction actionWithHandler:^(UIAction *a) {
+		(void)a;
+		NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:REAR_PREFS_FILE] ?: [NSMutableDictionary dictionary];
+		d[@"brightness"] = @(ws.value);
+		[d writeToFile:REAR_PREFS_FILE atomically:YES];
+		if (rear_option(@"autoBrightness", YES)) {               // chosen by hand: it is to stay so
+			rear_option_set(@"autoBrightness", NO);
+			[me build];
+		}
+	}] forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+	r.whole = s;
+	return r;
+}
+
+- (NSArray<HKGroup *> *)mainGroups
+{
+	HKRow *head = [self row:rear_title(HKRearBrightness)];
+	head.icon = rear_icon(HKRearBrightness);
+	return @[ [self group:@[ [self rowTo:HKRearManage], [self rowTo:HKRearNotes], [self rowTo:HKRearAlwaysOn], [self rowTo:HKRearShot],
+	                         [self rowTo:HKRearAbout] ] header:nil footer:nil],
+	    [self group:@[ head, [self brightnessRow],
+	                   [self row:_zh ? @"自动调节亮度" : @"Adjust brightness automatically" option:@"autoBrightness" otherwise:YES],
+	                   [self row:_zh ? @"阳光模式" : @"Sunlight mode"
+	                      detail:_zh ? @"在强光环境下调节亮度，避免屏幕过暗" : @"Adjust brightness to strong ambient light to prevent the screen from going too dark"
+	                      option:@"sunlight" otherwise:NO] ] header:nil footer:nil] ];
+}
+
+- (NSArray<HKGroup *> *)manageGroups
+{
+	HKRow *music = [self row:_zh ? @"音乐服务" : @"Music service" option:@"music" otherwise:YES];
+	HKRow *charging = [self row:_zh ? @"充电" : @"Charging" option:@"charging" otherwise:YES];
+	HKRow *timer = [self row:_zh ? @"计时器" : @"Timer" option:@"timer" otherwise:YES];
+	HKRow *focus = [self row:_zh ? @"番茄钟" : @"Focus timer" option:@"focus" otherwise:YES];
+	HKRow *lyrics = [self row:_zh ? @"在线查找歌词" : @"Look up lyrics online" on:rear_read_net_lyrics_enabled() changed:^(BOOL on) {
+		rear_save_net_lyrics_enabled(on);
+	}];
+	music.icon = symbol_icon(@"music.note", UIColor.systemPinkColor);
+	charging.icon = symbol_icon(@"bolt.fill", UIColor.systemGreenColor);
+	timer.icon = symbol_icon(@"timer", UIColor.systemOrangeColor);
+	focus.icon = symbol_icon(@"hourglass", UIColor.systemRedColor);
+	lyrics.detail = _zh ? @"会把当前歌曲的歌手、专辑和歌词行发送到 music.163.com"
+	                    : @"Sends the artist, album, and current line of the song to music.163.com";
+	return @[ [self drawing:HKDrawPages text:_zh ? @"在背屏上向左或向右轻扫，可切换所选页面。时钟始终显示。"
+	                                            : @"Swipe left or right on the rear display to use selected pages. The clock is always there."],
+	    [self group:@[ music, charging, timer, focus ] header:_zh ? @"页面" : @"Pages" footer:nil],
+	    [self group:@[ lyrics ] header:nil footer:nil] ];
+}
+
+- (NSArray<HKGroup *> *)alwaysOnGroups
+{
+	BOOL zh = _zh;
+	int gate = rear_sysctl_get("kern.hakios.rear_face_gate", 0);
+	HKRow *where = [self row:zh ? @"保持亮屏" : @"Stay on" value:gate of:@[ @0, @1, @2 ] text:^NSString *(int mode) {
+		return mode == 1 ? (zh ? @"仅反面朝上时" : @"Only when face down") : mode == 2 ? (zh ? @"正面朝上时除外" : @"Except when face up")
+		    : (zh ? @"任意朝向" : @"In any position");
+	} chosen:^(int mode) {
+		rear_sysctl_set("kern.hakios.rear_face_gate", mode);
+		// (kept: reard tells the kernel again after a restart)
+		[[NSString stringWithFormat:@"%d\n", mode] writeToFile:REAR_GATE_FILE atomically:YES encoding:NSUTF8StringEncoding error:nil];
+		say(@"rear settings: face_gate = %d", mode);
+	}];
+	__weak HKRearController *me = self;
+	HKRow *after = [self row:zh ? @"自动关闭" : @"Turn off after" value:rear_read_timeout() of:@[ @5, @10, @15, @30, @60, @180, @0 ]
+	    text:^NSString *(int secs) {
+		return [me secondsText:secs];
+	} chosen:^(int secs) {
+		rear_save_timeout(secs);
+	}];
+	return @[ [self group:@[ [self row:zh ? @"背屏息屏显示" : @"Rear display AOD" option:@"alwaysOn" otherwise:YES],
+	                         [self row:zh ? @"智能显示" : @"Smart display"
+	                            detail:zh ? @"使用正面屏幕时，背屏会在一段时间后自动关闭，以节省电量"
+	                                      : @"When the front display is in use, the rear display will turn off automatically after a while to save battery"
+	                            option:@"smart" otherwise:NO] ] header:nil footer:nil],
+	    [self group:@[ where, after ] header:nil
+	         footer:gate != 0 ? (zh ? @"处于其他朝向时，即使正在播放音乐或计时，背屏也会按上面的时间关闭。"
+	                               : @"In any other position, the rear display turns off after this time, even with music playing or a timer running.") : nil] ];
+}
+
+- (HKRow *)styleRow
+{
+	UIStackView *both = [UIStackView new];
+	both.distribution = UIStackViewDistributionFillEqually;
+	both.spacing = 10;
+	BOOL whole = rear_option(@"screenshotWhole", NO);
+	__weak HKRearController *me = self;
+	for (int i = 0; i < 2; i++) {
+		HKStyleCard *card = [[HKStyleCard alloc] initWithDrawing:i == 0 ? HKDrawHalf : HKDrawWhole
+		                                                    name:i == 0 ? (_zh ? @"半机身" : @"Half case") : (_zh ? @"完整背面" : @"Entire back")
+		                                                  chosen:whole == (i == 1)];
+		[card addAction:[UIAction actionWithHandler:^(UIAction *a) {
+			(void)a;
+			rear_option_set(@"screenshotWhole", i == 1);
+			[me build];
+		}] forControlEvents:UIControlEventTouchUpInside];
+		[both addArrangedSubview:card];
+	}
+	HKRow *r = [HKRow new];
+	r.whole = both;
+	r.bare = YES;
+	return r;
+}
+
+- (HKRow *)colorRow
+{
+	UIStackView *row = [UIStackView new];
+	row.distribution = UIStackViewDistributionFillEqually;
+	row.spacing = 6;
+	NSString *cur = rear_option_str(@"screenshotColor", @"auto");
+	NSArray<NSDictionary *> *opts = @[
+		@{ @"id": @"auto",   @"zh": @"自动",   @"en": @"Auto",   @"c": [UIColor colorWithRed:0.35 green:0.36 blue:0.40 alpha:1] },
+		@{ @"id": @"black",  @"zh": @"黑色",   @"en": @"Black",  @"c": [UIColor colorWithRed:0.20 green:0.21 blue:0.23 alpha:1] },
+		@{ @"id": @"white",  @"zh": @"白色",   @"en": @"White",  @"c": [UIColor colorWithRed:0.93 green:0.94 blue:0.95 alpha:1] },
+		@{ @"id": @"purple", @"zh": @"冷烟紫", @"en": @"Purple", @"c": [UIColor colorWithRed:0.49 green:0.47 blue:0.55 alpha:1] },
+		@{ @"id": @"green",  @"zh": @"森野绿", @"en": @"Green",  @"c": [UIColor colorWithRed:0.22 green:0.29 blue:0.25 alpha:1] },
+		@{ @"id": @"orange", @"zh": @"琥珀橙", @"en": @"Orange", @"c": [UIColor colorWithRed:0.78 green:0.53 blue:0.32 alpha:1] },
+	];
+	__weak HKRearController *me = self;
+	for (NSDictionary *o in opts) {
+		NSString *cid = o[@"id"];
+		BOOL sel = [cur isEqualToString:cid];
+		UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+		b.backgroundColor = [UIColor secondarySystemGroupedBackgroundColor];
+		b.layer.cornerRadius = 12;
+		b.layer.borderWidth = sel ? 2.0 : 0.75;
+		b.layer.borderColor = (sel ? [UIColor systemBlueColor] : [UIColor separatorColor]).CGColor;
+		UIStackView *vs = [UIStackView new];
+		vs.axis = UILayoutConstraintAxisVertical;
+		vs.alignment = UIStackViewAlignmentCenter;
+		vs.spacing = 4;
+		vs.userInteractionEnabled = NO;
+		vs.translatesAutoresizingMaskIntoConstraints = NO;
+		UIView *dot = [UIView new];
+		dot.backgroundColor = o[@"c"];
+		dot.layer.cornerRadius = 11;
+		dot.layer.borderWidth = 0.75;
+		dot.layer.borderColor = [UIColor colorWithWhite:0 alpha:0.18].CGColor;
+		dot.translatesAutoresizingMaskIntoConstraints = NO;
+		[dot.widthAnchor constraintEqualToConstant:22].active = YES;
+		[dot.heightAnchor constraintEqualToConstant:22].active = YES;
+		UILabel *lbl = [UILabel new];
+		lbl.text = _zh ? o[@"zh"] : o[@"en"];
+		lbl.font = [UIFont systemFontOfSize:11 weight:(sel ? UIFontWeightSemibold : UIFontWeightRegular)];
+		lbl.textColor = sel ? [UIColor labelColor] : [UIColor secondaryLabelColor];
+		[vs addArrangedSubview:dot];
+		[vs addArrangedSubview:lbl];
+		[b addSubview:vs];
+		[NSLayoutConstraint activateConstraints:@[
+			[b.heightAnchor constraintEqualToConstant:58],
+			[vs.centerXAnchor constraintEqualToAnchor:b.centerXAnchor],
+			[vs.centerYAnchor constraintEqualToAnchor:b.centerYAnchor],
+		]];
+		[b addAction:[UIAction actionWithHandler:^(UIAction *a) {
+			(void)a;
+			rear_option_set_str(@"screenshotColor", cid);
+			[me build];
+		}] forControlEvents:UIControlEventTouchUpInside];
+		[row addArrangedSubview:b];
+	}
+	HKRow *r = [HKRow new];
+	r.whole = row;
+	r.bare = YES;
+	return r;
+}
+
+- (NSArray<HKGroup *> *)shotGroups
+{
+	__weak HKRearController *me = self;
+	BOOL on = rear_option(@"screenshot", YES), framed = rear_option(@"screenshotCase", YES);
+	NSMutableArray *groups = [NSMutableArray array];
+	HKRow *shot = [self row:rear_title(HKRearShot) on:on changed:^(BOOL v) {
+		rear_option_set(@"screenshot", v);
+		[me performSelector:@selector(build) withObject:nil afterDelay:0.35];     // (after the switch's own movement)
+	}];
+	shot.detail = _zh ? @"三指下滑即可截取背屏" : @"Swipe down with three fingers to take a rear display screenshot";
+	[groups addObject:[self group:@[ shot ] header:nil footer:nil]];
+	if (on) {
+		HKRow *with = [self row:_zh ? @"带壳截屏" : @"Screenshot with case" on:framed changed:^(BOOL v) {
+			rear_option_set(@"screenshotCase", v);
+			[me performSelector:@selector(build) withObject:nil afterDelay:0.35];
+		}];
+		with.detail = _zh ? @"显示所选的截屏样式" : @"Display the selected screenshot style";
+		[groups addObject:[self group:@[ with ] header:nil footer:nil]];
+	}
+	if (on && framed) {
+		[groups addObject:[self group:@[ [self styleRow] ] header:_zh ? @"截屏样式" : @"Screenshot style" footer:nil]];
+		[groups addObject:[self group:@[ [self colorRow] ]
+		                       header:_zh ? @"机身颜色" : @"Phone finish"
+		                       footer:_zh ? @"配色参考小米 17 Pro Max 官方机身色（自动模式默认黑色）。" : @"Matches official Xiaomi 17 Pro Max finishes (Auto defaults to Black)."]];
+	}
+	return groups;
+}
+
+- (NSArray<HKGroup *> *)aboutGroups
+{
+	NSArray *all = _zh ? @[ @[ @"唤醒", @"轻点两下背屏。" ], @[ @"切换页面", @"向左或向右轻扫。" ], @[ @"调暗", @"轻点两下空白处。" ],
+	                        @[ @"截屏", @"用三根手指向下轻扫。" ], @[ @"开关背屏", @"使用控制中心里的背屏按钮。按住可调节亮度。" ] ]
+	                   : @[ @[ @"Wake", @"Double-tap the rear display." ], @[ @"Switch pages", @"Swipe left or right." ],
+	                        @[ @"Dim", @"Double-tap an empty area." ], @[ @"Take a screenshot", @"Swipe down with three fingers." ],
+	                        @[ @"Turn on or off", @"Use the Rear Display button in Control Center. Touch and hold it to change the brightness." ] ];
+	NSMutableArray *rows = [NSMutableArray array];
+	for (NSArray *t in all) {
+		HKRow *r = [self row:t[0]];
+		r.detail = t[1];
+		[rows addObject:r];
+	}
+	return @[ [self group:rows header:nil footer:nil] ];
+}
+
+- (NSArray<HKGroup *> *)accessGroups
+{
+	return @[ [self group:@[
+		[self row:_zh ? @"返回手势" : @"Back gesture" on:edge_back_on() changed:^(BOOL on) { edge_back_set(on); }],
+		[self row:_zh ? @"悬浮球" : @"Quick ball" on:edge_tool_on(@"quickBall") changed:^(BOOL on) { edge_tool_set(@"quickBall", on); }],
+		[self row:_zh ? @"侧边工具箱" : @"Side toolbox" on:edge_tool_on(@"sideToolbox") changed:^(BOOL on) { edge_tool_set(@"sideToolbox", on); }],
+	] header:nil footer:nil] ];
+}
+
+- (NSArray<HKGroup *> *)cameraGroups
+{
+	BOOL zh = _zh;
+	NSMutableArray<HKRow *> *rows = [NSMutableArray array];
+	for (NSArray<NSString *> *t in zh ? @[
+		@[ @"切换至背屏相机", @"打开“相机”，然后在背屏上向右滑动。" ],
+		@[ @"更换模式", @"在背屏上向左或向右滑动，或轻点模式名称。" ],
+		@[ @"倒计时", @"轻点计时器选择 3 秒或 10 秒，然后轻点快门。" ],
+		@[ @"切换回正面屏幕", @"在正面屏幕上向右滑动，或轻点背屏顶部的箭头。" ] ] : @[
+		@[ @"Switch to rear display camera", @"Open Camera, then swipe right on the rear display." ],
+		@[ @"Change the mode", @"Swipe left or right on the rear display, or tap the name of a mode." ],
+		@[ @"Timer", @"Tap the timer to choose 3 or 10 seconds, then tap the shutter." ],
+		@[ @"Switch to front display camera", @"Slide right on the front display, or tap the arrow at the top of the rear display." ] ]) {
+		HKRow *r = [HKRow new];
+		r.title = t[0];
+		r.detail = t[1];
+		[rows addObject:r];
+	}
+	return @[ [self group:@[ [self row:zh ? @"背屏相机" : @"Rear display camera"
+	                            detail:zh ? @"使用主摄像头自拍时，在背屏上查看自己"
+	                                      : @"See yourself on the rear display while you take photos and videos with the main cameras"
+	                            option:@"camera" otherwise:NO] ] header:nil footer:nil],
+	    [self group:rows header:nil footer:nil] ];
+}
+
+- (void)build
+{
+	switch (_page) {
+	case HKRearCamera: _groups = [self cameraGroups]; break;
+	case HKRearManage: _groups = [self manageGroups]; break;
+	case HKRearNotes:
+		_groups = @[ [self drawing:HKDrawNote text:_zh ? @"开启后，手机锁定时可在背屏上查看锁屏通知。只有当 App 的通知预览设为“始终”时才显示内容。"
+		                                                 : @"Turn on to get Lock Screen notifications on the rear display while the device is locked. The text appears only for apps whose previews are set to Always."],
+		    [self group:@[ [self row:rear_page_title(HKRearNotes) option:@"notifications" otherwise:NO] ] header:nil footer:nil] ];
+		break;
+	case HKRearAlwaysOn: _groups = [self alwaysOnGroups]; break;
+	case HKRearShot: _groups = [self shotGroups]; break;
+	case HKRearAbout: _groups = [self aboutGroups]; break;
+	case HKAccess: _groups = [self accessGroups]; break;
+	default: _groups = [self mainGroups]; break;
+	}
 	[self.tableView reloadData];
-}
-
-- (NSString *)timeoutSummary
-{
-	if (_timeoutSecs == 0) {
-		return _zh ? @"常亮" : @"Never";
-	}
-	return [NSString stringWithFormat:_zh ? @"%d 秒" : @"%ds", _timeoutSecs];
-}
-
-- (NSString *)gateSummary
-{
-	if (_gateMode == 1) {
-		return _zh ? @"严格模式" : @"Strict";
-	}
-	if (_gateMode == 2) {
-		return _zh ? @"仅正面息屏" : @"Block Face Up";
-	}
-	return _zh ? @"已关闭" : @"Disabled";
-}
-
-- (UIView *)chevronViewExpanded:(BOOL)expanded
-{
-	UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
-	UIImage *img = [UIImage systemImageNamed:(expanded ? @"chevron.down" : @"chevron.right") withConfiguration:cfg];
-	if (img == nil) {
-		return nil;
-	}
-	UIImageView *iv = [[UIImageView alloc] initWithImage:img];
-	iv.tintColor = UIColor.tertiaryLabelColor;
-	[iv sizeToFit];
-	return iv;
-}
-
-- (void)onNetLyricsSwitch:(UISwitch *)sender
-{
-	_netLyrics = sender.isOn;
-	rear_save_net_lyrics_enabled(_netLyrics);
-	UITableViewCell *hdr = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:2]];
-	if (hdr != nil) {
-		hdr.detailTextLabel.text = _netLyrics ? (_zh ? @"开启" : @"On") : (_zh ? @"关闭" : @"Off");
-	}
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
 {
 	(void)tableView;
-	return 3;
+	return (NSInteger)_groups.count;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
 	(void)tableView;
-	if (section == 0) {
-		return _expandTimeout ? (1 + (NSInteger)_presets.count + 1) : 1; /* header + presets + custom input */
-	}
-	if (section == 1) {
-		return _expandGate ? (1 + 3) : 1;                               /* header + 3 gate modes (1, 2, 0) */
-	}
-	return _expandLyrics ? 2 : 1;                                           /* header + online lyrics switch */
+	return (NSInteger)_groups[(NSUInteger)section].rows.count;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section
 {
 	(void)tableView;
-	(void)section;
-	return nil;
+	return _groups[(NSUInteger)section].header;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	(void)tableView;
-	if (section == 0) {
-		if (!_expandTimeout) { return nil; }
-		return _zh ? @"正面朝上时，主动亮屏/双击/音乐/充电/定时触发背屏点亮，按此时间自动息屏；反面朝上则正常亮起并进入 AOD 模式。设为常亮（0）不自动息屏。"
-		           : @"When face-up, active wakes (front on, double-tap, music, charger, timer) turn off after this timeout; when face-down, the rear display lights normally and enters AOD. Set 0 for always-on.";
-	}
-	if (section == 1) {
-		if (!_expandGate) { return nil; }
-		return _zh ? @"默认严格模式：仅反面朝上常亮，正面朝上等其他朝向受自动息屏时间限制。"
-		           : @"Default strict mode: stays on when face-down; face-up and other orientations follow the auto-off timeout.";
-	}
-	if (!_expandLyrics) { return nil; }
-	return _zh ? @"默认开启：播放音乐时自动联网提取并显示歌词；关闭后仅使用本地歌词文件。"
-	           : @"On by default: looks up synced lyrics online while playing music. Turn off to use local lyric files only.";
+	return _groups[(NSUInteger)section].footer;
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
-	if (indexPath.row == 0) {
-		UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"HKRearHeaderCell"];
-		if (cell == nil) {
-			cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"HKRearHeaderCell"];
+	(void)tableView;
+	HKRow *r = _groups[(NSUInteger)indexPath.section].rows[(NSUInteger)indexPath.row];
+	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:r.detail != nil ? UITableViewCellStyleSubtitle : UITableViewCellStyleDefault
+	                                               reuseIdentifier:nil];     // (a few rows)
+	cell.selectionStyle = r.tap != nil ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+	if (r.whole != nil) {
+		UIView *v = r.whole, *in = cell.contentView;
+		if (r.bare) {
+			cell.backgroundConfiguration = [UIBackgroundConfiguration clearConfiguration];
 		}
-		BOOL expanded = NO;
-		if (indexPath.section == 0) {
-			cell.textLabel.text = _zh ? @"自动息屏时间" : @"Auto-Off Timeout";
-			cell.detailTextLabel.text = [self timeoutSummary];
-			expanded = _expandTimeout;
-		} else if (indexPath.section == 1) {
-			cell.textLabel.text = _zh ? @"朝向" : @"Orientation";
-			cell.detailTextLabel.text = [self gateSummary];
-			expanded = _expandGate;
-		} else {
-			cell.textLabel.text = _zh ? @"提取歌词" : @"Fetch Lyrics Online";
-			cell.detailTextLabel.text = _netLyrics ? (_zh ? @"开启" : @"On") : (_zh ? @"关闭" : @"Off");
-			expanded = _expandLyrics;
-		}
-		UIView *chev = [self chevronViewExpanded:expanded];
-		cell.accessoryView = chev;
-		cell.accessoryType = (chev != nil) ? UITableViewCellAccessoryNone : UITableViewCellAccessoryDisclosureIndicator;
-		cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+		v.translatesAutoresizingMaskIntoConstraints = NO;
+		[in addSubview:v];
+		[NSLayoutConstraint activateConstraints:@[
+			[v.leadingAnchor constraintEqualToAnchor:r.bare ? in.leadingAnchor : in.layoutMarginsGuide.leadingAnchor],
+			[v.trailingAnchor constraintEqualToAnchor:r.bare ? in.trailingAnchor : in.layoutMarginsGuide.trailingAnchor],
+			[v.topAnchor constraintEqualToAnchor:in.topAnchor constant:8],
+			[v.bottomAnchor constraintEqualToAnchor:in.bottomAnchor constant:-8],
+		]];
 		return cell;
 	}
-
-	if (indexPath.section == 2) {
-		UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"HKRearSwitchCell"];
-		if (cell == nil) {
-			cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"HKRearSwitchCell"];
-			UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectZero];
-			[sw addTarget:self action:@selector(onNetLyricsSwitch:) forControlEvents:UIControlEventValueChanged];
-			cell.accessoryView = sw;
-		}
-		cell.textLabel.text = _zh ? @"在线提取歌词" : @"Fetch Lyrics Online";
-		cell.selectionStyle = UITableViewCellSelectionStyleNone;
-		cell.accessoryType = UITableViewCellAccessoryNone;
-		if ([cell.accessoryView isKindOfClass:[UISwitch class]]) {
-			((UISwitch *)cell.accessoryView).on = _netLyrics;
-		}
-		return cell;
-	}
-
-	UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"HKRearOptionCell"];
-	if (cell == nil) {
-		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"HKRearOptionCell"];
-	}
-	cell.detailTextLabel.text = nil;
-	cell.accessoryView = nil;
-	cell.accessoryType = UITableViewCellAccessoryNone;
-	cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-
-	if (indexPath.section == 0) {
-		NSInteger optIdx = indexPath.row - 1;
-		if (optIdx < (NSInteger)_presets.count) {
-			int val = _presets[(NSUInteger)optIdx].intValue;
-			if (val == 0) {
-				cell.textLabel.text = _zh ? @"常亮（不自动息屏）" : @"Never (Always On)";
-			} else if (val == REAR_TIMEOUT_DEFAULT) {
-				cell.textLabel.text = _zh ? @"10 秒（默认）" : @"10 Seconds (Default)";
-			} else {
-				cell.textLabel.text = [NSString stringWithFormat:_zh ? @"%d 秒" : @"%d Seconds", val];
-			}
-			cell.accessoryType = (_timeoutSecs == val) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-		} else {
-			BOOL isCustom = ![_presets containsObject:@(_timeoutSecs)];
-			cell.textLabel.text = _zh ? @"自定义秒数…" : @"Custom Seconds…";
-			cell.detailTextLabel.text = isCustom ? [NSString stringWithFormat:_zh ? @"%d 秒" : @"%ds", _timeoutSecs] : nil;
-			cell.accessoryType = isCustom ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryDisclosureIndicator;
-		}
-	} else {
-		static const int modes[3] = { 1, 2, 0 };
-		int m = modes[indexPath.row - 1];
-		if (m == 1) {
-			cell.textLabel.text = _zh ? @"严格模式（仅反面朝上常亮，默认）" : @"Strict (Face Down Only, Default)";
-		} else if (m == 2) {
-			cell.textLabel.text = _zh ? @"仅正面朝上息屏" : @"Block Face Up Only";
-		} else {
-			cell.textLabel.text = _zh ? @"关闭朝向门控" : @"Disabled";
-		}
-		cell.accessoryType = (_gateMode == m) ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+	cell.textLabel.text = r.title;
+	cell.textLabel.numberOfLines = 0;
+	cell.detailTextLabel.text = r.detail;
+	cell.detailTextLabel.numberOfLines = 0;
+	cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+	cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+	cell.imageView.image = r.icon;
+	cell.accessoryView = r.end;
+	if (r.arrow) {
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 	}
 	return cell;
 }
@@ -723,69 +1522,114 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	if (indexPath.row == 0) {
-		if (indexPath.section == 0) {
-			_expandTimeout = !_expandTimeout;
-		} else if (indexPath.section == 1) {
-			_expandGate = !_expandGate;
-		} else {
-			_expandLyrics = !_expandLyrics;
-		}
-		[tableView reloadSections:[NSIndexSet indexSetWithIndex:(NSUInteger)indexPath.section] withRowAnimation:UITableViewRowAnimationAutomatic];
-		return;
-	}
-	if (indexPath.section == 0) {
-		NSInteger optIdx = indexPath.row - 1;
-		if (optIdx < (NSInteger)_presets.count) {
-			int val = _presets[(NSUInteger)optIdx].intValue;
-			_timeoutSecs = val;
-			rear_save_timeout(val);
-			[tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
-		} else {
-			UIAlertController *ac = [UIAlertController
-			    alertControllerWithTitle:_zh ? @"自定义自动息屏时间" : @"Custom Auto-Off Timeout"
-			                     message:_zh ? @"请输入 5–3600 秒（输入 0 表示常亮）" : @"Enter 5–3600 seconds (0 for always-on)"
-			              preferredStyle:UIAlertControllerStyleAlert];
-			[ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-				tf.keyboardType = UIKeyboardTypeNumberPad;
-				tf.placeholder = @"10";
-				tf.text = [NSString stringWithFormat:@"%d", self->_timeoutSecs];
-			}];
-			[ac addAction:[UIAlertAction actionWithTitle:_zh ? @"取消" : @"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-			[ac addAction:[UIAlertAction actionWithTitle:_zh ? @"确定" : @"Save" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-				(void)a;
-				NSString *raw = ac.textFields.firstObject.text;
-				if (raw.length == 0) {
-					return;
-				}
-				int v = raw.intValue;
-				v = (v <= 0) ? 0 : (v < 5 ? 5 : (v > 3600 ? 3600 : v));
-				self->_timeoutSecs = v;
-				rear_save_timeout(v);
-				[self.tableView reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
-			}]];
-			[self presentViewController:ac animated:YES completion:nil];
-		}
-	} else if (indexPath.section == 1) {
-		static const int modes[3] = { 1, 2, 0 };
-		int m = modes[indexPath.row - 1];
-		_gateMode = m;
-		rear_sysctl_set("kern.hakios.rear_face_gate", m);
-		say(@"rear settings: face_gate = %d", m);
-		[tableView reloadSections:[NSIndexSet indexSetWithIndex:1] withRowAnimation:UITableViewRowAnimationNone];
+	HKRow *r = _groups[(NSUInteger)indexPath.section].rows[(NSUInteger)indexPath.row];
+	if (r.tap != nil) {
+		r.tap();
 	}
 }
 @end
 
-@interface HKTweaksTarget : NSObject
-+ (void)open:(UIControl *)sender;
-+ (void)openPort:(UIControl *)sender;
-+ (void)switchToHyperOS:(UIControl *)sender;
-+ (void)openRear:(UIControl *)sender;
-+ (void)openEdgeBack:(UIControl *)sender;
-+ (void)present:(UIViewController *)list over:(UIViewController *)host sender:(UIView *)sender;
-+ (void)close:(id)sender;
+// ---------- Xiaomi ----------
+
+typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartAccess };
+
+@interface HKXiaomiController : UITableViewController
 @end
+
+@implementation HKXiaomiController {
+	NSArray<NSArray<NSNumber *> *> *_parts;         // the groups, and the rows in each
+	BOOL _zh;
+}
+
+- (instancetype)init
+{
+	self = [super initWithStyle:UITableViewStyleInsetGrouped];
+	if (self) {
+		NSMutableArray *parts = [NSMutableArray arrayWithObject:@[ @(HKPartHyperOS) ]];
+		NSMutableArray *pages = [NSMutableArray array];
+		if (rear_sysctl_get("kern.hakios.rear_face_gate", -1) >= 0) {
+			[pages addObjectsFromArray:@[ @(HKPartRear), @(HKPartCamera) ]];
+		}
+		if (rear_sysctl_get("hw.nx789j_edgeback_enable", -1) >= 0) {
+			[pages addObject:@(HKPartAccess)];
+		}
+		if (pages.count != 0) {
+			[parts addObject:pages];
+		}
+		_parts = parts;
+		_zh = chinese();
+	}
+	return self;
+}
+
+- (HKPart)part:(NSIndexPath *)at
+{
+	return (HKPart)_parts[(NSUInteger)at.section][(NSUInteger)at.row].integerValue;
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
+{
+	(void)tableView;
+	return (NSInteger)_parts.count;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
+{
+	(void)tableView;
+	return (NSInteger)_parts[(NSUInteger)section].count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
+{
+	(void)tableView;
+	return section != 0 ? nil : _zh ? @"手机会重新启动并直接进入澎湃 OS。" : @"Your phone restarts straight into HyperOS.";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	(void)tableView;
+	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];     // (a few rows)
+	switch ([self part:indexPath]) {
+	case HKPartHyperOS:
+		cell.textLabel.text = _zh ? @"切换到澎湃 OS" : @"Switch to HyperOS";
+		cell.textLabel.textColor = UIColor.systemBlueColor;
+		break;
+	case HKPartRear:
+	case HKPartCamera:
+	case HKPartAccess: {
+		HKPart part = [self part:indexPath];
+		HKRearPage page = part == HKPartCamera ? HKRearCamera : part == HKPartAccess ? HKAccess : HKRearMain;
+		cell.textLabel.text = rear_title(page);
+		cell.imageView.image = rear_icon(page);
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		break;
+	}
+	}
+	return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	switch ([self part:indexPath]) {
+	case HKPartHyperOS:
+		[HKTweaksTarget switchToHyperOS:(UIView *)[tableView cellForRowAtIndexPath:indexPath] ?: tableView];
+		break;
+	case HKPartRear:
+		push_ours(self, [[HKRearController alloc] initWithPage:HKRearMain]);
+		break;
+	case HKPartCamera:
+		push_ours(self, [[HKRearController alloc] initWithPage:HKRearCamera]);
+		break;
+	case HKPartAccess:
+		push_ours(self, [[HKRearController alloc] initWithPage:HKAccess]);
+		break;
+	default:
+		break;
+	}
+}
+@end
+
 
 @implementation HKTweaksTarget
 + (void)open:(UIControl *)sender
@@ -840,9 +1684,8 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 	[UIApplication.sharedApplication openURL:[NSURL URLWithString:PORT_URL] options:@{} completionHandler:nil];
 }
 
-+ (void)openRear:(UIControl *)sender
++ (void)openXiaomi:(UIControl *)sender
 {
-	BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
 	UIViewController *host = owner_of(sender);
 	UINavigationController *nav = host.navigationController;
 	for (UIViewController *p = host; nav == nil && p != nil; p = p.parentViewController) {
@@ -850,11 +1693,11 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 			nav = (UINavigationController *)p;
 		}
 	}
-	if (nav != nil && (nav.transitionCoordinator != nil || [nav.topViewController isKindOfClass:[HKRearDisplaySettingsViewController class]])) {
+	if (nav != nil && (nav.transitionCoordinator != nil || [nav.topViewController isKindOfClass:[HKXiaomiController class]])) {
 		return;
 	}
-	UIViewController *list = [[HKRearDisplaySettingsViewController alloc] init];
-	list.title = zh ? @"背屏" : @"Rear Display";
+	UIViewController *list = [[HKXiaomiController alloc] init];
+	list.title = xiaomi_title();
 	list.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
 	if (nav != nil && hook_stack()) {
 		push_direct(nav, list, YES);
@@ -862,7 +1705,7 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 			__weak UINavigationController *wnav = nav;
 			dispatch_async(dispatch_get_main_queue(), ^{
 				if (wnav != nil && list.parentViewController == nil && ![wnav.viewControllers containsObject:list]) {
-					say(@"SwiftUI dropped Rear Display list");
+					say(@"SwiftUI dropped the Xiaomi page");
 					[HKTweaksTarget present:list over:host sender:sender];
 				}
 			});
@@ -871,45 +1714,7 @@ rear_save_net_lyrics_enabled(BOOL enabled)
 	}
 	[HKTweaksTarget present:list over:host sender:sender];
 }
-
-+ (void)openEdgeBack:(UIControl *)sender
-{
-	Class vcCls = NSClassFromString(@"RWEdgeBackSettingsViewController");
-	if (vcCls == Nil) {
-		say(@"RWEdgeBackSettingsViewController missing");
-		return;
-	}
-	BOOL zh = [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
-	UIViewController *host = owner_of(sender);
-	UINavigationController *nav = host.navigationController;
-	for (UIViewController *p = host; nav == nil && p != nil; p = p.parentViewController) {
-		if ([p isKindOfClass:[UINavigationController class]]) {
-			nav = (UINavigationController *)p;
-		}
-	}
-	if (nav != nil && (nav.transitionCoordinator != nil || [nav.topViewController isKindOfClass:vcCls])) {
-		return;
-	}
-	UIViewController *list = [[vcCls alloc] init];
-	list.title = zh ? @"侧滑返回" : @"EdgeBack";
-	list.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
-	if (nav != nil && hook_stack()) {
-		push_direct(nav, list, YES);
-		if ([nav.viewControllers containsObject:list]) {
-			__weak UINavigationController *wnav = nav;
-			dispatch_async(dispatch_get_main_queue(), ^{
-				if (wnav != nil && list.parentViewController == nil && ![wnav.viewControllers containsObject:list]) {
-					say(@"SwiftUI dropped EdgeBack list");
-					[HKTweaksTarget present:list over:host sender:sender];
-				}
-			});
-			return;
-		}
-	}
-	[HKTweaksTarget present:list over:host sender:sender];
-}
-
-+ (void)switchToHyperOS:(UIControl *)sender
++ (void)switchToHyperOS:(UIView *)sender
 {
 	UIViewController *host = owner_of(sender);
 	UIViewController *top = host ?: sender.window.rootViewController;
@@ -1077,59 +1882,14 @@ hyperos_icon(void)
 	}];
 }
 
-static NSString *
-rear_title(void)
+// started without tweaks (boot-arg notweaks=1)? Their switches would do nothing then: no row for them
+static BOOL
+tweaks_off(void)
 {
-	return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? @"背屏" : @"Rear Display";
-}
+	char args[1024] = " ";
+	size_t size = sizeof(args) - 2;
 
-static UIImage *
-rear_icon(void)
-{
-	UIImage *base = [UIImage systemImageNamed:@"iphone.rear.camera"];
-	if (base == nil) {
-		base = [UIImage systemImageNamed:@"rectangle.inset.filled"];
-	}
-	if (base == nil) {
-		base = [UIImage systemImageNamed:@"display"];
-	}
-	return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(ICON_PT, ICON_PT)]
-	    imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-		(void)ctx;
-		[[UIColor systemTealColor] setFill];
-		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, ICON_PT, ICON_PT) cornerRadius:6.5] fill];
-		if (base != nil) {
-			UIImage *white = [base imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
-			CGFloat pad = 5.5;
-			[white drawInRect:CGRectMake(pad, pad, ICON_PT - pad * 2, ICON_PT - pad * 2)];
-		}
-	}];
-}
-
-static NSString *
-edgeback_title(void)
-{
-	return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"] ? @"侧滑返回" : @"EdgeBack";
-}
-
-static UIImage *
-edgeback_icon(void)
-{
-	UIImage *base = [UIImage systemImageNamed:@"arrow.uturn.backward"];
-	if (base == nil) {
-		base = [UIImage systemImageNamed:@"chevron.backward"];
-	}
-	return [[[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(ICON_PT, ICON_PT)]
-	    imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-		(void)ctx;
-		[[UIColor systemIndigoColor] setFill];
-		[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, ICON_PT, ICON_PT) cornerRadius:6.5] fill];
-		if (base != nil) {
-			UIImage *white = [base imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
-			CGFloat pad = 5.5;
-			[white drawInRect:CGRectMake(pad, pad, ICON_PT - pad * 2, ICON_PT - pad * 2)];
-		}
-	}];
+	return sysctlbyname("kern.bootargs", args + 1, &size, NULL, 0) == 0 && strstr(args, " notweaks=1") != NULL;
 }
 
 // one section of the list, as Apple's: rounded, its rows below each other with lines between them
@@ -1166,13 +1926,13 @@ make_card(void)
 	card.layer.cornerRadius = ROW_RADIUS;
 	card.layer.cornerCurve = @"continuous";                      // (kCACornerCurveContinuous, without QuartzCore)
 	card.clipsToBounds = YES;
-	card.rows = @[
-		make_row(@"Tweaks", row_icon(), @selector(open:)),
-		make_row(@"HyperOS", hyperos_icon(), @selector(switchToHyperOS:)),
-		make_row(rear_title(), rear_icon(), @selector(openRear:)),
-		make_row(edgeback_title(), edgeback_icon(), @selector(openEdgeBack:)),
-		make_row(@"GitHub", port_icon(), @selector(openPort:)),
-	];
+	NSMutableArray<UIButton *> *rows = [NSMutableArray array];
+	if (!tweaks_off()) {
+		[rows addObject:make_row(@"Tweaks", row_icon(), @selector(open:))];
+	}
+	[rows addObject:make_row(xiaomi_title(), hyperos_icon(), @selector(openXiaomi:))];
+	[rows addObject:make_row(@"GitHub", port_icon(), @selector(openPort:))];
+	card.rows = rows;
 	for (UIButton *row in card.rows) {
 		[card addSubview:row];
 	}
