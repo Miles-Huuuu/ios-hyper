@@ -36,6 +36,7 @@ extern void hakios_rtc_init(void);              /* bsd/dev/board/rtc.c */
 extern void hakios_peach_init(void);            /* bsd/dev/board/nw.c */
 extern void hakios_cam8_init(void);             /* bsd/dev/board/camera_sm8850.c */
 extern void hakios_haptic_cs40l26_init(void);   /* bsd/dev/board/haptic_cs40l26.c */
+extern void hakios_ir_init(void);               /* bsd/dev/board/ir.c */
 
 /* The touch screen: the driver of the controller this board has, if it lists one. */
 static void
@@ -174,6 +175,7 @@ hakios_drivers_init(void)
 	hakios_vbat_init();  /* boot-arg vbat=1: popsicle's battery level from its voltage (after the buttons' SPMI lock exists) */
 	hakios_usbmux_init(); /* SM8850 DWC3 Apple Mode 1 (0x05AC:0x12A8) /dev/hakios-usbmux */
 	hakios_soccp_init(); /* boot-arg soccp=1: popsicle's SoCCP GLINK/battmgr probe (opt-in) */
+	hakios_ir_init(); /* SM8850 QUP1 SE0 /dev/hakios-ir (lazy; disable via ir=0) */
 	if (CONFIG_CAMERA_SM7325) {
 		hakios_camera_init();  /* boot-arg cam=N: the cameras */
 	}

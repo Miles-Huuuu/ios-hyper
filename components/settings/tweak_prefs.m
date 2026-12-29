@@ -44,6 +44,7 @@
  * is as far from the list as Apple's: that is read from the list's layout now. Before, a rounded view was looked for to copy,
  * none was ever found on iOS 27, and fixed numbers were used (16 pt from the sides, 24 pt apart): a little too wide and too far.
  */
+#import "ir_remote_vc.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -1391,7 +1392,7 @@ push_ours(UIViewController *from, UIViewController *page)
 
 // ---------- Xiaomi ----------
 
-typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartAccess };
+typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartAccess, HKPartIR };
 
 @interface HKXiaomiController : UITableViewController
 @end
@@ -1412,6 +1413,9 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 		}
 		if (rear_sysctl_get("hw.nx789j_edgeback_enable", -1) >= 0) {
 			[pages addObject:@(HKPartAccess)];
+		}
+		if (rear_sysctl_get("kern.hakios.rear_face_gate", -1) >= 0 && access("/hakios/bin/irtool", X_OK) == 0) {
+			[pages addObject:@(HKPartIR)];
 		}
 		if (pages.count != 0) {
 			[parts addObject:pages];
@@ -1464,6 +1468,12 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		break;
 	}
+	case HKPartIR:
+		cell.textLabel.text = _zh ? @"红外遥控" : @"IR Remote";
+		cell.imageView.image = symbol_icon(@"dot.radiowaves.left.and.right",
+		    [UIColor colorWithRed:0.96 green:0.46 blue:0.16 alpha:1]);
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		break;
 	}
 	return cell;
 }
@@ -1483,6 +1493,9 @@ typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HK
 		break;
 	case HKPartAccess:
 		push_ours(self, [[HKRearController alloc] initWithPage:HKAccess]);
+		break;
+	case HKPartIR:
+		push_ours(self, [[HKIRRemoteController alloc] initWithChinese:_zh]);
 		break;
 	default:
 		break;
