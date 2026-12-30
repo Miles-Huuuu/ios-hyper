@@ -202,6 +202,7 @@ struct ramfs_flash {
 static LCK_MTX_DECLARE(ramfs_flash_mount_lock, &ramfs_lck_grp);
 static struct ramfs_mount *ramfs_flash_mount;  /* the one flash mount */
 static TUNABLE(uint32_t, ramfs_flash_secs, "ramfs_flash_secs", 30);
+/* ramfs_rcache_mb=N: the clean blocks kept in memory, in MB (default 64, at most 256); 0 = no cache and no read-ahead */
 static TUNABLE(uint32_t, ramfs_rcache_mb, "ramfs_rcache_mb", 64);
 
 /* ---- the device & clean block read cache ---- */

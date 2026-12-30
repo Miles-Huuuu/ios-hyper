@@ -231,8 +231,11 @@ if ! outdated ramfs_flash_test; then
 	: > "$WORK/ramfs/stub/kern/thread.h"
 	: > "$WORK/ramfs/stub/sys/sysctl.h"
 	sed -n '/^#define RAMFS_MAX_NAME/,/^#include "ramfs_flash.h"/p' "$HERE/../fs/ramfs/ramfs.c" | sed '$d' > "$WORK/ramfs/ramfs_nodes.inc"
+	# (its reads too, function by function)
+	awk '/^ramfs_fetch\(|^ramfs_flash_run_len\(|^ramfs_read\(|^ramfs_pagein\(/ { print prev; on = 1 } { prev = $0 } on { print } on && /^}/ { on = 0 }' \
+	    "$HERE/../fs/ramfs/ramfs.c" > "$WORK/ramfs/ramfs_reads.inc"
 	echo "== ramfs_flash_test (host${SANITIZE[0]:+, sanitizers})"
-	if "$CC" -std=gnu11 -Wall -Wextra -O1 "${SANITIZE[@]}" -I"$WORK/ramfs/stub" -I"$WORK/ramfs" -I"$HERE/../fs/ramfs" \
+	if "$CC" -std=gnu11 -Wall -Wextra -O1 -pthread "${SANITIZE[@]}" -I"$WORK/ramfs/stub" -I"$WORK/ramfs" -I"$HERE/../fs/ramfs" \
 	    "$HERE/ramfs_flash_test.c" -o "$WORK/ramfs_flash_test"; then
 		scenarios "" "$WORK/ramfs_flash_test"
 	else

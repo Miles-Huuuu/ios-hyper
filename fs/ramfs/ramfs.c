@@ -1705,8 +1705,8 @@ ramfs_read(struct vnop_read_args *ap)
 					} else {
 						bzero(dst, PAGE_SIZE);
 					}
-				} else if (r != 0) {
-					bzero(dst, PAGE_SIZE);
+				} else if (r != 0 && rf_io(f, first_blk + k, dst, false) != 0) {
+					bzero(dst, PAGE_SIZE);  /* (the whole request failed: this page alone, and it does too) */
 				}
 			}
 			if (--f->rf_readers == 0 && f->rf_committing) {
@@ -2141,8 +2141,8 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 						} else {
 							bzero(dst, PAGE_SIZE);
 						}
-					} else if (r != 0) {
-						bzero(dst, PAGE_SIZE);
+					} else if (r != 0 && rf_read_nocache(f, first_blk + k, dst, 1) != 0) {
+						bzero(dst, PAGE_SIZE);  /* (as ramfs_read: no more is lost than cannot be read) */
 					}
 					if (len < PAGE_SIZE) {
 						bzero((char *)dst + len, PAGE_SIZE - len);

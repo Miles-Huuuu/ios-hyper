@@ -254,7 +254,7 @@ static bool ufs_dsu_native;                     /* its reads go through the exte
 /* (core8) printf goes to the message buffer alone, which the PC sees only after the run: these lines to the log it follows too */
 extern void loader_log_line(const char *line);
 #define ufs_say(...) do { char say_[512]; printf(__VA_ARGS__); snprintf(say_, sizeof(say_), __VA_ARGS__); loader_log_line(say_); } while (0)
-static uint32_t ufs_nw, ufs_nwr, ufs_nw_verify = 2, ufs_own, ufs_klog, ufs_klog_secs = 5, ufs_c8;   /* (ufs_c8: boot-arg c8=, see hakios_ufs_init) */
+static uint32_t ufs_nw, ufs_nwr, ufs_nw_verify = 1, ufs_own, ufs_klog, ufs_klog_secs = 5, ufs_c8;   /* (ufs_c8: boot-arg c8=, see hakios_ufs_init) */
 static bool ufs_nwr_on, ufs_own_on, ufs_poller = true;
 static struct ufshc_window *ufs_plan;            /* the var store's windows, as a ufs_nwr=1 run has them (sorted) */
 static uint32_t ufs_plan_n;
@@ -946,7 +946,7 @@ ufs_nw_real_piece(void *arg, uint8_t lun, uint64_t lba, uint64_t blocks, uint64_
 
 /*
  * Whole blocks [offset, offset + len) of darwin (the DSU image) from src, natively: the pieces written, the unit's cache
- * flushed, and verified per ufs_nw_verify (0=off, 1=full readback, 2=default tiered: full for <=64 KB small/metadata writes,
+ * flushed, and verified per ufs_nw_verify (0=off, 1=default, full readback, 2=tiered: full for <=64 KB small/metadata writes,
  * first+last 4 KB edge readback for >64 KB bulk writes). 0, or an error (EIO for a read back that differs).
  */
 static int
@@ -3581,9 +3581,10 @@ hakios_ufs_init(void)
 			ufs_klog = (ufs_c8 & 16) ? 1 : (ufs_c8 & 32) ? 2 : 0;
 			PE_parse_boot_argn("ufs_nw", &ufs_nw, sizeof(ufs_nw));
 			PE_parse_boot_argn("ufs_nwr", &ufs_nwr, sizeof(ufs_nwr));
+			/* boot-arg ufs_nw_verify=N: what is read back of a native write: 1 (default) all of it, 2 both ends only when over 64 KB, 0 nothing */
 			PE_parse_boot_argn("ufs_nw_verify", &ufs_nw_verify, sizeof(ufs_nw_verify));
 			if (ufs_nw_verify > 2) {
-				ufs_nw_verify = 2;
+				ufs_nw_verify = 1;
 			}
 			PE_parse_boot_argn("ufs_own", &ufs_own, sizeof(ufs_own));
 			PE_parse_boot_argn("ufs_klog", &ufs_klog, sizeof(ufs_klog));
