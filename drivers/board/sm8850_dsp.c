@@ -4731,7 +4731,12 @@ spk_sink(const int16_t *frames, uint32_t count)
 	spk_in.burst_frames += count;
 	spk_last_write_us = now;
 	if (sound) {
+		bool first = now - spk_last_sound_us > 1000000;
+
 		spk_last_sound_us = now;
+		if (first) {
+			thread_wakeup((event_t)(uintptr_t)&spk_last_sound_us);  /* (the feeder looks rarely in a silence) */
+		}
 	}
 	return taken;
 }
@@ -5099,7 +5104,17 @@ spk_thread(__unused void *parameter, __unused wait_result_t result)
 			spk_amp_ask(SPK_AMP_VOLUME, -(int32_t)MIN(below + extra, 800u), false);
 			busy = true;
 		}
-		sleep_ms(2);
+		if (!on && !busy && (sounded == 0 || now - sounded > SPK_QUIET_BEFORE_OFF_US)) {
+			/* (12-30) a silence: the DSP has 80 ms of it, one look in 20 ms keeps it fed; the first sound ends the wait */
+			assert_wait_timeout((event_t)(uintptr_t)&spk_last_sound_us, THREAD_UNINT, 20, NSEC_PER_MSEC);
+			if (spk_last_sound_us != sounded) {
+				clear_wait(current_thread(), THREAD_AWAKENED);
+			} else {
+				(void)thread_block(THREAD_CONTINUE_NULL);
+			}
+		} else {
+			sleep_ms(2);
+		}
 		{
 			/* how long the feeder stood still between two looks (2 ms asked): over 60 ms the DSP runs out */
 			uint64_t pause = now_us() - now;
