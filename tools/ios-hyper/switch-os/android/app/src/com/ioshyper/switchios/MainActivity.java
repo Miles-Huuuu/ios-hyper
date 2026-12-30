@@ -1217,9 +1217,9 @@ public class MainActivity extends Activity {
         creditsCard.addView(crDesc);
         creditsCard.addView(creditItem(
             "1",
-            "chashaochang / nx789j-hackios",
-            "https://github.com/chashaochang/nx789j-hackios",
-            "https://github.com/chashaochang/nx789j-hackios"));
+            "chashaochang (nx789j port)",
+            "https://github.com/chashaochang",
+            "https://github.com/chashaochang"));
         creditsCard.addView(creditItem(
             "2",
             "melvincarroz / ios-hyper",
