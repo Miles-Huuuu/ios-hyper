@@ -3864,10 +3864,11 @@ hakios_gen8_quiesce(void)
 }
 
 /*
- * Boot-arg gpu8_cg=0 (default 1): switch off the 3D core's clock gating -- Linux's a8xx_set_hwcg(true),
- * the last thing of its hw_init. After a recovery it stays off.
+ * Boot-arg gpu8_cg=1 (default 0): switch on the 3D core's hardware clock gating -- Linux's a8xx_set_hwcg(true),
+ * the last thing of its hw_init. Off by default while idle preemption polling still reads G8_CP_RB_RPTR directly
+ * instead of the memory shadow; after a recovery it stays off.
  */
-static TUNABLE(uint32_t, gpu_clock_gating, "gpu8_cg", 1);
+static TUNABLE(uint32_t, gpu_clock_gating, "gpu8_cg", 0);
 
 static void
 clock_gating_on(void)
