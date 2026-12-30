@@ -64,8 +64,11 @@ static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
  * cooled to 66 in a second, given back, 101 again. So their domain is also given a ceiling through PERFORMANCE_LIMITS_SET
  * (the range's top; the floor its own): SCMI_PRIME_LIMIT_KHZ less 300 MHz a step of the thermal guard. Boot-arg
  * scmi_prime_max=KHZ another, 0: no limits sent (as before). At the run's end the range is given back whole.
+ * (2026-12-30) Through the fast channel, where the firmware does take a level, the ceiling is the highest level asked for,
+ * SCMI_PRIME_FC_MAX_KHZ: 3.65 GHz costs half the power of the top's 4.61 GHz. 0: the top.
  */
 #define SCMI_PRIME_LIMIT_KHZ    3800000
+#define SCMI_PRIME_FC_MAX_KHZ   3648000
 static uint32_t scmi_prime_limit_khz = SCMI_PRIME_LIMIT_KHZ;
 static uint32_t scmi_limit_now[SCMI_DOMAINS_MAX];       /* the range's top as we last set it (0: never set) */
 static uint32_t scmi_limit_floor[SCMI_DOMAINS_MAX];     /* the range's bottom, as found */
@@ -706,6 +709,9 @@ scmi_govern_start(void)
 	}
 	(void)PE_parse_boot_argn("scmi_main", &main_khz, sizeof(main_khz));
 	scmi_main_khz = main_khz == 1 ? SCMI_MAIN_KHZ : main_khz;
+	if (scmi_fc_level[scmi_domains - 1] != NULL) {
+		scmi_prime_limit_khz = SCMI_PRIME_FC_MAX_KHZ;
+	}
 	(void)PE_parse_boot_argn("scmi_prime_max", &scmi_prime_limit_khz, sizeof(scmi_prime_limit_khz));
 	(void)PE_parse_boot_argn("scmi_prime_least", &gov_prime_least_khz, sizeof(gov_prime_least_khz));
 	(void)PE_parse_boot_argn("scmi_main_least", &gov_main_least_khz, sizeof(gov_main_least_khz));
@@ -736,9 +742,8 @@ scmi_govern_start(void)
 				}
 			}
 		} else if (scmi_fc_level[d] != NULL) {
-			/* (12-14) the fast channel governs: its whole range, and no ceiling as a limit (the guard's steps lower it) */
+			/* (12-14) the fast channel governs: its range up to the ceiling (below), none sent as a limit (the guard's steps lower it) */
 			scmi_top[d] = scmi_limit_top[d];
-			scmi_prime_limit_khz = 0;
 		}
 		known = 0;
 		for (unsigned i = 0; i < SCMI_LEVELS_MAX && i <= scmi_top[d]; i++) {
@@ -750,6 +755,14 @@ scmi_govern_start(void)
 				scmi_floor[d] = scmi_top[d] = scmi_found[d];
 			}
 			continue;
+		}
+		if (prime && scmi_fc_level[d] != NULL) {
+			if (scmi_prime_limit_khz != 0) {
+				scmi_top[d] = govern_level_under(d, scmi_prime_limit_khz);
+				hakios_say("scmi-perf: domain %u: at most level %u (%u kHz) asked for (scmi_prime_max)\n", d, scmi_top[d],
+				    scmi_khz[d][scmi_top[d]]);
+			}
+			scmi_prime_limit_khz = 0;
 		}
 		hakios_say("scmi-perf: domain %u by its cores' load (scmi_perf=2): found at level %u (%u kHz), now %u kHz..level %u\n", d,
 		    scmi_found[d], scmi_khz[d][scmi_found[d]], prime ? GOV_LEAST_KHZ : scmi_khz[d][scmi_floor[d]],
