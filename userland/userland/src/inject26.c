@@ -429,6 +429,143 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 }
 
 /*
+ * Volume Down + Power screenshot chord (Settings > Xiaomi > Accessibility -> volDownPowerShot in com.redwood.edgetools.plist,
+ * default ON). Buffers the first DOWN event of either key for 140 ms so pressing both together posts
+ * "com.hakios.action.screenshot" (handled in SpringBoard by components/rear/sb_rear.c) without locking or changing volume.
+ */
+static bool
+shot_chord_enabled(void)
+{
+	static int token = NOTIFY_TOKEN_INVALID;
+	static bool on = true;
+	int changed = 0;
+
+	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.redwood.edgetools/reload", &token) != NOTIFY_STATUS_OK) {
+		return true;
+	}
+	if (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed) {
+		static UInt8 buf[8192];
+		int fd = open("/var/mobile/Library/Preferences/com.redwood.edgetools.plist", O_RDONLY | O_CLOEXEC);
+		ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf)) : 0;
+		if (fd >= 0) {
+			close(fd);
+		}
+		on = true;
+		if (n > 0) {
+			CFDataRef data = CFDataCreate(NULL, buf, n);
+			CFPropertyListRef d = data != NULL ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
+			if (d != NULL && CFGetTypeID(d) == CFDictionaryGetTypeID()) {
+				CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)d, CFSTR("volDownPowerShot"));
+				if (v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID()) {
+					on = CFBooleanGetValue((CFBooleanRef)v);
+				}
+			}
+			if (d != NULL) {
+				CFRelease(d);
+			}
+			if (data != NULL) {
+				CFRelease(data);
+			}
+		}
+	}
+	return on;
+}
+
+static os_unfair_lock shot_lock = OS_UNFAIR_LOCK_INIT;
+static bool shot_pwr_down, shot_vd_down, shot_suppressed, shot_pending_active;
+static uint32_t shot_pending_gen;
+static struct hakios_touch shot_pending_ev;
+static IOHIDServiceClientRef shot_buttons_ref;
+
+static void
+handle_button_with_shot_chord(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
+{
+	if ((t->finger != HAKIOS_BUTTON_LOCK && t->finger != HAKIOS_BUTTON_VOLUME_DOWN) || !shot_chord_enabled()) {
+		send_button(buttons, t);
+		return;
+	}
+	bool is_pwr = (t->finger == HAKIOS_BUTTON_LOCK);
+	bool is_down = (t->type == HAKIOS_BUTTON_DOWN);
+	bool fire_shot = false;
+	bool flush_now = false;
+	bool send_cur = false;
+	struct hakios_touch flush_ev;
+
+	os_unfair_lock_lock(&shot_lock);
+	shot_buttons_ref = buttons;
+	if (is_down) {
+		if (is_pwr) {
+			shot_pwr_down = true;
+		} else {
+			shot_vd_down = true;
+		}
+		if (shot_pwr_down && shot_vd_down) {
+			shot_pending_active = false;
+			shot_pending_gen++;
+			if (!shot_suppressed) {
+				shot_suppressed = true;
+				fire_shot = true;
+			}
+		} else if (!shot_suppressed) {
+			shot_pending_ev = *t;
+			shot_pending_active = true;
+			uint32_t gen = ++shot_pending_gen;
+			os_unfair_lock_unlock(&shot_lock);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 140 * NSEC_PER_MSEC),
+			    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+				bool do_flush = false;
+				struct hakios_touch ev;
+				IOHIDServiceClientRef b = NULL;
+				os_unfair_lock_lock(&shot_lock);
+				if (shot_pending_active && shot_pending_gen == gen && !shot_suppressed) {
+					shot_pending_active = false;
+					ev = shot_pending_ev;
+					b = shot_buttons_ref;
+					do_flush = (b != NULL);
+				}
+				os_unfair_lock_unlock(&shot_lock);
+				if (do_flush) {
+					send_button(b, &ev);
+				}
+			});
+			return;
+		}
+	} else {
+		if (is_pwr) {
+			shot_pwr_down = false;
+		} else {
+			shot_vd_down = false;
+		}
+		if (shot_suppressed) {
+			if (!shot_pwr_down && !shot_vd_down) {
+				shot_suppressed = false;
+			}
+		} else if (shot_pending_active && shot_pending_ev.finger == t->finger) {
+			shot_pending_active = false;
+			shot_pending_gen++;
+			flush_ev = shot_pending_ev;
+			flush_now = true;
+			send_cur = true;
+		} else {
+			send_cur = true;
+		}
+	}
+	os_unfair_lock_unlock(&shot_lock);
+
+	if (fire_shot) {
+		say("hakios: button chord VolDown+Power -> screenshot\n");
+		notify_post("com.hakios.action.screenshot");
+		return;
+	}
+	if (flush_now) {
+		send_button(buttons, &flush_ev);
+	}
+	if (send_cur) {
+		send_button(buttons, t);
+	}
+}
+
+/*
  * The side button pressed and let go, to wake the display. The release comes 40 ms after the press: SpringBoard sorts
  * the two by their time, and with the same time in both the release could come first, after which the side button did
  * nothing any more.
@@ -609,7 +746,7 @@ input_thread(__unused void *arg)
 		}
 		if (t.type > HAKIOS_TOUCH_UP) {
 			if (buttons != NULL) {
-				send_button(buttons, &t);
+				handle_button_with_shot_chord(buttons, &t);
 			}
 		} else if (t.type == HAKIOS_TOUCH_DOWN && (touch_mode & 0xff) == TOUCH_MODE_WAKE && buttons != NULL) {
 			/*

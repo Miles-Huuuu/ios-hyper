@@ -251,9 +251,12 @@ static int usable_timing(const struct awdl_core *c, const struct awdl_peer *p, u
     if (!p || !p->used || !(p->has_v2 || p->reachable) || !p->has_seq || !p->next_aw_tsf ||
         (now > p->next_aw_tsf && now - p->next_aw_tsf > AWDL_PEER_TIMEOUT_US))
         return 0;
-    for (unsigned i = 0; i < p->seq.count; ++i)
-        if (c->switch_legal_channels & social_bit(awdl_chan_primary(p->seq.chan[i])))
+    const uint8_t fixed = c->seq_fixed ? awdl_chan_primary(c->cfg.seq[0]) : 0;
+    for (unsigned i = 0; i < p->seq.count; ++i) {
+        const uint8_t ch = awdl_chan_primary(p->seq.chan[i]);
+        if (fixed ? ch == fixed : (c->switch_legal_channels & social_bit(ch)))
             return 1;
+    }
     return 0;
 }
 
@@ -330,7 +333,7 @@ static void build(struct awdl_core *c)
             if (slots[i] && !(social_bit(slots[i]) & c->switch_legal_channels))
                 c->cfg.seq[i] = legal_stand_in(c->switch_legal_channels, slots[i]);
     }
-    if (c->switch_channels_limited) {
+    if (c->switch_channels_limited && !c->seq_fixed) {
         for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i) {
             const uint8_t channel = awdl_chan_primary(c->cfg.seq[i]);
             const uint16_t bit = social_bit(channel);
@@ -367,6 +370,16 @@ void awdl_core_set_sequence(struct awdl_core *c, const struct awdl_chan seq[AWDL
     c->seq_fixed = 1;
     build(c);
     awdl_soft_install(c, now);
+}
+
+void switch_awdl_core_clear_sequence(struct awdl_core *c, uint64_t now)
+{
+    if (!c->seq_fixed)
+        return;
+    c->seq_fixed = 0;
+    reset_search(c, now ? now : c->last_observation);
+    build(c);
+    awdl_soft_install(c, now ? now : c->last_observation);
 }
 
 void switch_awdl_core_set_channels(struct awdl_core *c, uint16_t mask, uint64_t now)

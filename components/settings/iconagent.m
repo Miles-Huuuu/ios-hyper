@@ -395,11 +395,65 @@ my_cache(id self, SEL sel, id desc)
 static IMP orig_ph4, orig_ph5;
 
 static id
+make_fallback_placeholder(id desc)
+{
+	CGSize size = CGSizeMake(60.0, 60.0);
+	CGFloat scale = 2.0;
+	if (desc != nil) {
+		SEL s_size = sel_registerName("size"), s_scale = sel_registerName("scale");
+		if ([desc respondsToSelector:s_size]) {
+			CGSize s = ((CGSize (*)(id, SEL))objc_msgSend)(desc, s_size);
+			if (s.width >= 1.0 && s.height >= 1.0 && s.width <= 1024.0 && s.height <= 1024.0) {
+				size = s;
+			}
+		}
+		if ([desc respondsToSelector:s_scale]) {
+			CGFloat sc = ((CGFloat (*)(id, SEL))objc_msgSend)(desc, s_scale);
+			if (sc >= 1.0 && sc <= 4.0) {
+				scale = sc;
+			}
+		}
+	}
+	size_t w = (size_t)(size.width * scale + 0.5), h = (size_t)(size.height * scale + 0.5);
+	if (w == 0 || h == 0) {
+		w = 120;
+		h = 120;
+	}
+	CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+	CGContextRef c = CGBitmapContextCreate(NULL, w, h, 8, 0, rgb, kCGImageAlphaPremultipliedLast);
+	CGColorSpaceRelease(rgb);
+	if (c == NULL) {
+		return nil;
+	}
+	CGFloat side = MIN(w, h), r = side * 0.225;
+	CGRect box = CGRectMake((w - side) / 2.0, (h - side) / 2.0, side, side);
+	CGPathRef tile = CGPathCreateWithRoundedRect(box, r, r, NULL);
+	CGContextAddPath(c, tile);
+	CGContextSetRGBFillColor(c, 0.26, 0.28, 0.32, 1.0);
+	CGContextFillPath(c);
+	CGPathRelease(tile);
+	CGImageRef cg = CGBitmapContextCreateImage(c);
+	CGContextRelease(c);
+	if (cg == NULL) {
+		return nil;
+	}
+	Class ifimage = objc_getClass("IFImage");
+	id out = ifimage != Nil ? [(id<HKIFImageInit>)[ifimage alloc] initWithCGImage:cg scale:scale] : nil;
+	CGImageRelease(cg);
+	return out;
+}
+
+static id
 my_ph4(id self, SEL sel, id desc, BOOL mark, id fallback, id reference)
 {
 	say("PLACEHOLDER (fallback %s) for %s, icon %s", short_desc(fallback).UTF8String, short_desc(desc).UTF8String,
 	    short_desc(reference).UTF8String);
-	return ((id (*)(id, SEL, id, BOOL, id, id))orig_ph4)(self, sel, desc, mark, fallback, reference);
+	id img = ((id (*)(id, SEL, id, BOOL, id, id))orig_ph4)(self, sel, desc, mark, fallback, reference);
+	if (img == nil) {
+		img = make_fallback_placeholder(desc);
+		say("PLACEHOLDER nil -> synthesized %s", looks(img).UTF8String);
+	}
+	return img;
 }
 
 static id
@@ -407,7 +461,12 @@ my_ph5(id self, SEL sel, id desc, BOOL mark, id fallback, id reference, long var
 {
 	say("PLACEHOLDER (fallback %s, variant %ld) for %s, icon %s", short_desc(fallback).UTF8String, variant,
 	    short_desc(desc).UTF8String, short_desc(reference).UTF8String);
-	return ((id (*)(id, SEL, id, BOOL, id, id, long))orig_ph5)(self, sel, desc, mark, fallback, reference, variant);
+	id img = ((id (*)(id, SEL, id, BOOL, id, id, long))orig_ph5)(self, sel, desc, mark, fallback, reference, variant);
+	if (img == nil) {
+		img = make_fallback_placeholder(desc);
+		say("PLACEHOLDER(v%ld) nil -> synthesized %s", variant, looks(img).UTF8String);
+	}
+	return img;
 }
 
 /* (tried 11-24 and dropped: drawing an empty icon stack again as the plain glyph, -[IFSymbol _useIconStack] answered NO --
@@ -572,6 +631,10 @@ my_res_image(id self, SEL sel, NSString *name, double scale)
 	}
 	id<HKNamedImage> named = ((id (*)(id, SEL, NSString *, double, long, long))objc_msgSend)(catalog, wide, name, scale, 1, 0);
 	CGImageRef image = [(id)named respondsToSelector:@selector(image)] ? [named image] : NULL;
+	if (image == NULL) {
+		named = ((id (*)(id, SEL, NSString *, double, long, long))objc_msgSend)(catalog, wide, name, scale, 0, 0);
+		image = [(id)named respondsToSelector:@selector(image)] ? [named image] : NULL;
+	}
 	if (said++ < 8) {
 		say("%s: not there for this display; the wide-colour one %s", name.UTF8String ?: "?", image != NULL ? "taken" : "is not there either");
 	}
@@ -585,8 +648,12 @@ __attribute__((constructor)) static void
 hakios_iconagent_init(void)
 {
 	const char *me = getprogname();
-	if (strcmp(me, "iconservicesagent") != 0 && strcmp(me, "Preferences") != 0) {
+	if (strcmp(me, "iconservicesagent") != 0 && strcmp(me, "Preferences") != 0 && strcmp(me, "CarPlay") != 0) {
 		return;
+	}
+	if (strcmp(me, "CarPlay") == 0) {
+		(void)dlopen("/System/Library/PrivateFrameworks/IconFoundation.framework/IconFoundation", RTLD_LAZY);
+		(void)dlopen("/System/Library/PrivateFrameworks/IconServices.framework/IconServices", RTLD_LAZY);
 	}
 	if (strcmp(me, "iconservicesagent") == 0) {
 		empty_icon_store_once();

@@ -238,6 +238,8 @@ uint8_t awdl_master_chan(const struct awdl_core *c)
         if (p && p->sync.master_channel)
             return p->sync.master_channel;
     }
+    if (c->seq_fixed && awdl_chan_primary(c->cfg.seq[0]))
+        return awdl_chan_primary(c->cfg.seq[0]);
     for (unsigned i = 0; i < AWDL_SEQ_SLOTS; ++i) {
         const uint8_t ch = awdl_chan_primary(c->cfg.seq[i]);
         if (ch == 44 || ch == 149)

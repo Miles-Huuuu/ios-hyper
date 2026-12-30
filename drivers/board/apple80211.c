@@ -343,6 +343,92 @@ give(const struct apple80211req *request, const void *data, size_t length)
 	       request->req_len);
 }
 
+/*
+ * iOS 27's IO80211.framework (_performAssociation) unconditionally rejects (-3903) both legacy Microsoft WPA1 IEs and RSN IEs
+ * whose group cipher is TKIP (00:0f:ac:02), even when the BSS offers WPA2-PSK with CCMP unicast and the radio handles TKIP
+ * group traffic. Normalize the userland-facing scan elements copy ONLY (leaving the driver's on-air PeachWmiBss IEs untouched
+ * for authentic EAPOL M2/M3 validation) when the BSS has a valid WPA2-PSK + CCMP-pairwise RSN IE.
+ */
+static bool
+rsn_ie_is_wpa2_psk_ccmp(const uint8_t *p, unsigned n, unsigned *group_cipher_off)
+{
+	if (n < 8 || (p[0] | ((unsigned)p[1] << 8)) != 1) {
+		return false;
+	}
+	if (p[2] != 0x00 || p[3] != 0x0f || p[4] != 0xac || (p[5] != 2 && p[5] != 4)) {
+		return false;
+	}
+	*group_cipher_off = 5;
+	unsigned off = 6;
+	for (unsigned list = 0; list < 2; list++) {
+		if (n - off < 2) {
+			return false;
+		}
+		unsigned count = p[off] | ((unsigned)p[off + 1] << 8);
+		off += 2;
+		if (count == 0 || count > (n - off) / 4) {
+			return false;
+		}
+		bool ok = false;
+		for (unsigned i = 0; i < count; i++) {
+			const uint8_t *s = p + off + 4 * i;
+			if (s[0] == 0x00 && s[1] == 0x0f && s[2] == 0xac && s[3] == (list == 0 ? 4 : 2)) {
+				ok = true;
+			}
+		}
+		if (!ok) {
+			return false;
+		}
+		off += count * 4;
+	}
+	if (n - off >= 2 && ((p[off] | ((unsigned)p[off + 1] << 8)) & 0x40) != 0) {
+		return false;   /* required PMF not supported by station */
+	}
+	return true;
+}
+
+static uint16_t
+copy_scan_elements_for_ios27(uint8_t *dst, unsigned room, const uint8_t *src, unsigned elements)
+{
+	if (elements > room) {
+		return 0;
+	}
+	bool has_wpa2_ccmp = false;
+	for (unsigned at = 0; at + 2 <= elements && at + 2 + src[at + 1] <= elements; at += 2 + src[at + 1]) {
+		unsigned gc_off = 0;
+		if (src[at] == 48 && rsn_ie_is_wpa2_psk_ccmp(src + at + 2, src[at + 1], &gc_off)) {
+			has_wpa2_ccmp = true;
+			break;
+		}
+	}
+	if (!has_wpa2_ccmp) {
+		memcpy(dst, src, elements);
+		return (uint16_t)elements;
+	}
+	unsigned out = 0, at = 0;
+	while (at + 2 <= elements && at + 2 + src[at + 1] <= elements) {
+		unsigned tag = src[at], len = src[at + 1], total = 2 + len;
+		if (tag == 221 && len >= 6 && memcmp(src + at + 2, "\x00\x50\xf2\x01\x01\x00", 6) == 0) {
+			at += total;
+			continue;       /* strip redundant legacy WPA1 vendor IE when valid WPA2-PSK-CCMP RSN IE exists */
+		}
+		memcpy(dst + out, src + at, total);
+		if (tag == 48) {
+			unsigned gc_off = 0;
+			if (rsn_ie_is_wpa2_psk_ccmp(dst + out + 2, len, &gc_off) && dst[out + 2 + gc_off] == 2) {
+				dst[out + 2 + gc_off] = 4;
+			}
+		}
+		out += total;
+		at += total;
+	}
+	if (at < elements) {
+		memcpy(dst + out, src + at, elements - at);
+		out += elements - at;
+	}
+	return (uint16_t)out;
+}
+
 /* An access point in the form a scan's result has; the caller has said how much room for elements there is. */
 static int
 give_network(const struct apple80211req *request, const struct hakios_sta_bss *bss)
@@ -372,8 +458,7 @@ give_network(const struct apple80211req *request, const struct hakios_sta_bss *b
 	result->ssid_length = (uint8_t)bss_ssid_length(bss);
 	memcpy(result->ssid, bss->ssid, result->ssid_length);
 	result->age_ms = bss->age_ms;
-	result->elements_length = (uint16_t)(elements <= room ? elements : 0);
-	memcpy(result->elements, bss->elements, result->elements_length);
+	result->elements_length = copy_scan_elements_for_ios27(result->elements, room, bss->elements, elements);
 	/* the rates it says it has (elements 1 and 50: units of 500 kbit/s, the top bit marks the ones everybody must have) */
 	for (unsigned at = 0; at + 2 <= elements && at + 2 + bss->elements[at + 1] <= elements;
 	    at += 2 + bss->elements[at + 1]) {
@@ -429,7 +514,7 @@ get(struct apple80211req *request)
 		 * for a WPA2 network ("Unable to join"). Not 52 (protected management frames) nor 75 (SAE): the
 		 * station does neither, and with them Darwin would build joins of the kinds set_join() refuses.
 		 */
-		uint8_t bits[13] = { 0 };
+		uint8_t bits[21] = { 0 };
 		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
 
 		for (unsigned i = 0; i < sizeof(has); i++) {
@@ -621,21 +706,9 @@ set_scan(const struct apple80211req *request, char *said, size_t said_size)
 		error = asked == NULL || what == NULL ? ENOMEM : error;
 		goto out;
 	}
-	if (asked->ssid_length > 0 && asked->ssid_length <= sizeof(what->ssid)) {
+	if (asked->ssid_length <= sizeof(what->ssid)) {
 		what->ssid_length = (uint8_t)asked->ssid_length;
 		memcpy(what->ssid, asked->ssid, asked->ssid_length);
-	} else if (asked->name_count > 0) {
-		/* Diagnostic only: do NOT feed names[0] into directed active scan (causes firmware crash on 5 GHz). */
-		const uint8_t *n0 = asked->names[0];
-		uint32_t l0 = (uint32_t)n0[0] | ((uint32_t)n0[1] << 8) | ((uint32_t)n0[2] << 16) | ((uint32_t)n0[3] << 24);
-		uint32_t l4 = (uint32_t)n0[4] | ((uint32_t)n0[5] << 8) | ((uint32_t)n0[6] << 16) | ((uint32_t)n0[7] << 24);
-		static unsigned names_logged;
-		if (names_logged < 8) {
-			names_logged++;
-			uint32_t dlen = (l0 == 1 && l4 >= 1 && l4 <= 32) ? l4 : 0;
-			hakios_say("apple80211: scan names[0] (passive only) cnt=%u ssid=%.*s\n",
-			    asked->name_count, (int)dlen, dlen ? (const char *)(n0 + 8) : "");
-		}
 	}
 	what->passive = asked->scan_type == 2;
 	what->dwell_ms = asked->dwell_ms;
@@ -770,11 +843,6 @@ set_join(const struct apple80211req *request, char *said, size_t said_size)
 	lck_mtx_unlock(&apple80211_lock);
 	error = hakios_sta_ask_join(what);
 out:
-	if (error != 0) {
-		hakios_say("apple80211: set_join failed err=%d len=%u auth=%#x/%#x key=%u/%u\n",
-		    error, request->req_len, auth_lower, auth_upper,
-		    asked ? asked->key_length : 0, asked ? asked->key_cipher : 0);
-	}
 	if (asked != NULL) {
 		memset_s(asked, sizeof(*asked), 0, sizeof(*asked));
 		kfree_data(asked, sizeof(*asked));
@@ -868,8 +936,8 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 		return set_vif(request, said, said_size);
 	case 20:
 		return set_join(request, said, said_size);
-	case 22:                                /* leave the network (DISASSOCIATE) */
-	case 29:                                /* DEAUTH: wifid sends this before switching or on failure */
+	case 22:                                /* leave the network */
+	case 29:                                /* DEAUTH */
 		leave_who(request);
 		return hakios_sta_ask_leave();
 	case 19: {                              /* the radio's power */

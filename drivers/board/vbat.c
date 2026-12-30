@@ -88,7 +88,7 @@ static vm_offset_t vbat_tlmm;
 #define NU1671_REG_INT_HI       0x0021
 #define NU1671_REG_RX_STS       0x002f  /* 3 = normal in nuvolta_1671_interrupt_work */
 #define NU1671_REG_RX_PWR_MODE  0x232a
-#define NU1671_REG_VOUT_SETTED  0x2330
+#define NU1671_REG_VOUT_SETTED  0x2330  /* signed int8 CEP (Control Error Packet) checked by set_vout */
 #define NU1671_REG_PWROFF_ERR   0x2350  /* 16-byte shadow block (0x2350..0x235f) */
 #define NU1671_REG_VOUT_LO      0x2354
 #define NU1671_REG_IOUT_LO      0x2356
@@ -127,6 +127,7 @@ static int adc_live_volt_mv;
 #define VPH_SID                 0x01
 #define VPH_CHANNEL             0x8e            /* the PMK8850's system supply */
 #define VBAT_SECONDS            10
+#define BQ27_SLOW_LOOKS         30              /* of VBAT_SECONDS: every five minutes */
 
 /* the charger PMIC's USB input (autoboot.c cable_in(): 0x11 with the cable in, 0x04 the moment it comes out) */
 #define USBIN_ID                0x729           /* slave 7, peripheral 0x29, on the second bus */
@@ -260,6 +261,16 @@ adc_microvolts_div3(int code)
 	return code < 0 || code > 0x7fff ? -1 : (int)((int64_t)code * 1875000 * 3 / 0x70e4);
 }
 
+/* the cable as last seen: 1 in, 0 out, -1 not known (hakios_usbmux.c looks less often with it out) */
+static volatile int cable_seen = -1;
+
+int hakios_cable_seen(void);
+int
+hakios_cable_seen(void)
+{
+	return cable_seen;
+}
+
 /* Is the USB cable in? 1 in, 0 out, -1 not known (no USB input found at the start, or a read that failed). Reads only. */
 static int
 vbat_cable(void)
@@ -278,7 +289,8 @@ vbat_cable(void)
 			break;
 		}
 	}
-	return problem != NULL ? -1 : (rt & USBIN_PLUGIN) != 0;
+	cable_seen = problem != NULL ? -1 : (rt & USBIN_PLUGIN) != 0;
+	return cable_seen;
 }
 
 static uint64_t
@@ -698,11 +710,11 @@ chg_probe_nu1671_snap(const char *why, char *out, size_t out_cap)
 	unsigned uiout = (unsigned)(iout[0] | ((unsigned)iout[1] << 8));
 	unsigned uvrect = (unsigned)(vrect[0] | ((unsigned)vrect[1] << 8));
 	unsigned utemp = (unsigned)(temp[0] | ((unsigned)temp[1] << 8));
-	say("vbat: nu1671@34 (%s): 16-bit OK mode=%#x vout=%u(%d) iout=%u(%d) vrect=%u(%d) temp=%u(%d) fc=%#x(%d) ta=%#x(%d) tx=%u(%d) int=%#x/%#x(%d/%d) r2f=%#x(%d) vs=%#x(%d) e50=%02x%02x%02x%02x(%d)\n",
+	say("vbat: nu1671@34 (%s): 16-bit OK mode=%#x vout=%u(%d) iout=%u(%d) vrect=%u(%d) temp=%u(%d) fc=%#x(%d) ta=%#x(%d) tx=%u(%d) int=%#x/%#x(%d/%d) r2f=%#x(%d) cep=%d(%#x/%d) e50=%02x%02x%02x%02x(%d)\n",
 	    why ? why : "boot", mode,
 	    uvout, ok_vout, uiout, ok_iout, uvrect, ok_vrect, utemp, ok_temp,
 	    fc_sts, ok_fc, tx_ad, ok_ta, tx_max, ok_tx,
-	    int_lo, int_hi, ok_i0, ok_i1, rx_sts, ok_rs, vset, ok_vs,
+	    int_lo, int_hi, ok_i0, ok_i1, rx_sts, ok_rs, (int)(int8_t)vset, vset, ok_vs,
 	    err4[0], err4[1], err4[2], err4[3], ok_e4);
 	if (out != NULL && out_cap > 0) {
 		snprintf(out, out_cap, "m=%x vo=%u io=%u vr=%u t=%u fc=%x ta=%x i=%02x%02x r2f=%x e=%02x%02x%02x%02x",
@@ -784,6 +796,90 @@ hakios_wls_clear_int(char *out, size_t out_cap)
 		snprintf(out, out_cap, "c=%02x%02x>%02x%02x r=%x>%x fc=%x vo=%u io=%u",
 		    i0_b, i1_b, i0_a, i1_a, rs_b, rs_a, fc_a, uvo, uio);
 	}
+	return ok;
+}
+
+bool
+hakios_wls_get_live(int *mode_out, int *vout_mv, int *iout_ma, int *vrect_mv, int *temp_c, int *cep_out)
+{
+	struct i2c_gpio bus = { .sda = NU1671_SDA, .scl = NU1671_SCL };
+	uint8_t mode = 0, cep = 0;
+	uint8_t vo[2] = { 0 }, io[2] = { 0 }, vr[2] = { 0 }, tp[2] = { 0 };
+
+	if (vbat_tlmm == 0) {
+		return false;
+	}
+	if (!i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_RX_PWR_MODE, &mode, 1)) {
+		return false;
+	}
+	spin_us(80);
+	bool ok_vo = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VOUT_LO, vo, 2);
+	spin_us(80);
+	bool ok_io = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_IOUT_LO, io, 2);
+	spin_us(80);
+	bool ok_vr = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VRECT_LO, vr, 2);
+	spin_us(80);
+	bool ok_tp = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_TEMP_LO, tp, 2);
+	spin_us(80);
+	bool ok_cp = i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VOUT_SETTED, &cep, 1);
+	if (!ok_vo || !ok_io || !ok_vr || !ok_tp || !ok_cp) {
+		return false;
+	}
+	if (mode_out != NULL) *mode_out = (int)mode;
+	if (vout_mv != NULL) *vout_mv = (int)(vo[0] | ((unsigned)vo[1] << 8));
+	if (iout_ma != NULL) *iout_ma = (int)(io[0] | ((unsigned)io[1] << 8));
+	if (vrect_mv != NULL) *vrect_mv = (int)(vr[0] | ((unsigned)vr[1] << 8));
+	if (temp_c != NULL) *temp_c = (int)(tp[0] | ((unsigned)tp[1] << 8));
+	if (cep_out != NULL) *cep_out = (int)(int8_t)cep;
+	return true;
+}
+
+/*
+ * Standard Qi EPP VOUT command sequence verified from nuvolta_1671.ko
+ * (nuvolta_1671_set_vout -> rx1671_write(dev, val, reg)):
+ *   0x0000 = 0x31, 0x0001 = 0x02, 0x0002 = mv & 0xff, 0x0003 = mv >> 8, 0x0060 = 0x04
+ * Safety gates: RX mode == 1, |CEP| <= 2, temp < 55 C, clamped strictly to 6000..15000 mV.
+ */
+bool
+hakios_wls_set_vout(uint32_t vout_mv)
+{
+	struct i2c_gpio bus = { .sda = NU1671_SDA, .scl = NU1671_SCL };
+	uint8_t mode = 0, cep_raw = 0, tp[2] = { 0 };
+	bool ok;
+
+	if (vbat_tlmm == 0) {
+		return false;
+	}
+	if (vout_mv < 6000u) {
+		vout_mv = 6000u;
+	} else if (vout_mv > 15000u) {
+		vout_mv = 15000u;
+	}
+	if (!i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_RX_PWR_MODE, &mode, 1) ||
+	    mode != 1) {
+		return false;
+	}
+	if (!i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_VOUT_SETTED, &cep_raw, 1)) {
+		return false;
+	}
+	int cep = (int)(int8_t)cep_raw;
+	if (cep < -2 || cep > 2) {
+		say("vbat: nu1671@34 set_vout(%u) deferred: cep=%d\n", vout_mv, cep);
+		return false;
+	}
+	if (i2c_read_reg16_be_bus(&bus, "nu1671@34", NU1671_ADDR, NU1671_REG_TEMP_LO, tp, 2)) {
+		unsigned t = (unsigned)(tp[0] | ((unsigned)tp[1] << 8));
+		if (t >= 55u) {
+			say("vbat: nu1671@34 set_vout(%u) deferred: temp=%uC\n", vout_mv, t);
+			return false;
+		}
+	}
+	ok = i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0000, 0x31) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0001, 0x02) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0002, (uint8_t)(vout_mv & 0xffu)) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0003, (uint8_t)((vout_mv >> 8) & 0xffu)) &&
+	    i2c_write_reg16_be_u8(&bus, "nu1671@34", NU1671_ADDR, 0x0060, 0x04);
+	say("vbat: nu1671@34 set_vout(%u mV) ok=%d cep=%d\n", vout_mv, ok ? 1 : 0, cep);
 	return ok;
 }
 
@@ -1059,6 +1155,11 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 {
 	struct i2c_gpio bus = { .sda = BQ27Z561_SDA, .scl = BQ27Z561_SCL };
 	uint16_t raw_curr = 0, raw_soh = 0, raw_dc = 0;
+	/*
+	 * (2026-12-27) the bus is driven pin by pin, the processor waiting out every bit: what changes over days (the full charge,
+	 * the cycles, the health, the design capacity) is read at every BQ27_SLOW_LOOKS'th look only, and kept. a94000_lock's.
+	 */
+	static struct { uint16_t fcc, cycles, soh, dc; unsigned left; } slow;
 
 	*fail_why = "bus";
 	lck_mtx_lock(&a94000_lock);
@@ -1090,6 +1191,11 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 	}
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_TEMP, temp_dk);
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_RM, rm_mah);
+	if (slow.left > 0 && soh_pct != NULL && dc_mah != NULL) {
+		slow.left--;
+		*fcc_mah = slow.fcc, *cycles = slow.cycles, *soh_pct = slow.soh, *dc_mah = slow.dc;
+		goto read;
+	}
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_FCC, fcc_mah);
 	(void)i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_CC, cycles);
 	if (soh_pct != NULL && i2c_read_u16_le_retry(&bus, BQ27Z561_ADDR, BQ27_REG_SOH, &raw_soh)) {
@@ -1103,6 +1209,12 @@ bq27z561_read_state(uint16_t *rsoc, uint16_t *volt_mv, int16_t *curr_ma,
 			*dc_mah = raw_dc;
 		}
 	}
+	/* (kept only when all four were read: a failed one is asked for again at the next look) */
+	if (soh_pct != NULL && dc_mah != NULL && *fcc_mah >= 1000 && *fcc_mah <= 12000 && *soh_pct != 0 && *dc_mah != 0) {
+		slow.fcc = *fcc_mah, slow.cycles = *cycles, slow.soh = *soh_pct, slow.dc = *dc_mah;
+		slow.left = BQ27_SLOW_LOOKS - 1;
+	}
+read:
 	i2c_gpio_give_back(&bus);
 	lck_mtx_unlock(&a94000_lock);
 
@@ -1147,13 +1259,15 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 
 	if (bq27z561_read_state(&bq_rsoc, &bq_volt, &bq_curr, &bq_temp, &bq_rm, &bq_fcc, &bq_cyc,
 	    &bq_soh, &bq_dc, &bq_fail)) {
+		extern bool hakios_soccp_wls_active(void);
+		bool soccp_wls = hakios_soccp_wls_active();
 		bool temp_ok = (bq_temp > 2000 && bq_temp < 4000);
 		int temp_h = temp_ok ? ((int32_t)bq_temp * 10 - 27315) : 2500;
 		bool recovered = bq_warned;
-		/* Handle USB cable, wireless charging (cable==0 && curr > 50 mA), and unknown cable cleanly */
-		bool wls_chg = (cable == 0 && bq_curr > 50);
+		/* Trust active wireless receiver immediately so charging UI pops up in <1s instead of waiting for bq_curr to cross -200 mA. */
+		bool wls_chg = (cable == 0 && (bq_curr > 50 || soccp_wls));
 		bool ext = (cable > 0) || wls_chg || (cable < 0 && bq_curr > 20);
-		int chg_now = ext && (bq_curr > 20) ? 1 : 0;
+		int chg_now = ext && (bq_curr > 20 || (wls_chg && soccp_wls)) ? 1 : 0;
 
 		if (recovered) {
 			bq_warned = false;
@@ -1166,7 +1280,14 @@ vbat_look(struct vbat_looks *v, unsigned tick)
 		bq_live_temp_c = temp_h / 100;
 		lck_mtx_unlock(&chg_state_lock);
 
-		charging = vbat_charge_look(&v->charge, chg_now, ext ? 1 : 0);
+		/* Skip 2-round debounce on confirmed wireless attach so charging UI pops up within ~1 s instead of 5-10 s. */
+		if (wls_chg && chg_now) {
+			v->charge.charging = 1;
+			v->charge.against = 0;
+			charging = 1;
+		} else {
+			charging = vbat_charge_look(&v->charge, chg_now, ext ? 1 : 0);
+		}
 		changed = (cable != v->cable) || (charging != was);
 		memset(&s, 0, sizeof(s));
 		s.size = sizeof(s);
@@ -1267,11 +1388,24 @@ vbat_thread(__unused void *parameter, __unused wait_result_t result)
 		say("vbat: %s: type %#x, subtype %#x; handshake %#x, status %#x\n", "the PMK8850's voltage ADC", is[0], is[1],
 		    adc_byte(ADC_HS), adc_byte(ADC_STATUS1));
 	}
+	bool last_wls = false;
 	for (unsigned tick = 0;; tick++) {
+		extern bool hakios_soccp_wls_active(void);
 		vbat_look(&v, tick);
-		/* until the next look: the cable every CABLE_LOOK_MS, a change looked at at once, and again as the charger starts */
+		last_wls = hakios_soccp_wls_active();
+		/* until the next look: check atomic wireless state every 250 ms, SPMI cable every CABLE_LOOK_MS */
 		for (unsigned waited = 0; waited < VBAT_SECONDS * 1000; waited += CABLE_LOOK_MS) {
-			delay_for_interval(CABLE_LOOK_MS, NSEC_PER_MSEC);
+			bool wls_hit = false;
+			for (unsigned sub = 0; sub < CABLE_LOOK_MS; sub += 250) {
+				delay_for_interval(250, NSEC_PER_MSEC);
+				if (hakios_soccp_wls_active() != last_wls) {
+					wls_hit = true;
+					break;
+				}
+			}
+			if (wls_hit) {
+				break;
+			}
 			if (usbin_channel >= 0 && (plug_watch_look(&v.watch, vbat_cable(), vbat_now_ms()) ||
 			    plug_watch_due(&v.watch, vbat_now_ms()))) {
 				break;

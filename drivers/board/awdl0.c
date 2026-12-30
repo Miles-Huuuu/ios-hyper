@@ -81,7 +81,28 @@ static int g_wanted;            /* awdl=1: AirDrop's interface awdl0 can be aske
 static int g_capable;
 static bool g_core_ready;
 static uint8_t g_station[6];
-static char g_country[3] = "CH";      /* (as the radio is set up: pk.c, nw_pk_cc) */
+static char g_country[3] = "CH";      /* (as the radio is set up: pk.c, nw_pk_cc; "CN" when awdl_ch=149) */
+static uint8_t g_default_awdl_ch = 44;
+static uint8_t g_awdl_ch = 44;
+static uint16_t g_awdl_freq = 5220u;
+
+uint8_t
+board_awdl_channel(void)
+{
+	return g_awdl_ch;
+}
+
+uint16_t
+board_awdl_freq(void)
+{
+	return g_awdl_freq;
+}
+
+static bool
+awdl_is_nondfs_5g(uint8_t ch)
+{
+	return (ch >= 36 && ch <= 48) || (ch >= 149 && ch <= 165);
+}
 static uint16_t g_infra;
 
 /* the radio (pk.c) */
@@ -379,7 +400,7 @@ channels_maybe_locked(void)
 		}
 		for (unsigned s = 0; s < AWDL_SEQ_SLOTS; s++) {
 			channels[s] = awdl_chan_primary(peer->seq.chan[s % peer->seq.count]);
-			ours += channels[s] == 44;
+			ours += channels[s] == g_awdl_ch;
 			used += (size_t)scnprintf(text + used, sizeof(text) - used, "%s%u", s ? " " : "", channels[s]);
 		}
 		if (memcmp(said[i].address, peer->addr, 6) == 0 && memcmp(said[i].channels, channels, sizeof(channels)) == 0) {
@@ -1159,6 +1180,18 @@ board_awdl_init(const uint8_t station_mac[6])
 		SAY("not available: no memory for it\n");
 		return;
 	}
+	{
+		unsigned ch_arg = 0;
+		if (PE_parse_boot_argn("awdl_ch", &ch_arg, sizeof(ch_arg)) && ch_arg == 149u) {
+			g_default_awdl_ch = g_awdl_ch = 149;
+			g_awdl_freq = 5745u;
+			g_country[0] = 'C';
+			g_country[1] = 'N';
+		} else {
+			g_default_awdl_ch = g_awdl_ch = 44;
+			g_awdl_freq = 5220u;
+		}
+	}
 	lck_mtx_lock(&g_lock);
 	awdl_config_default(&cfg, g_mac);
 	strlcpy(cfg.hostname, "iPhone", sizeof(cfg.hostname));        /* (the engine's own default is its project's name) */
@@ -1166,12 +1199,13 @@ board_awdl_init(const uint8_t station_mac[6])
 	cfg.country[0] = g_country[0];
 	cfg.country[1] = g_country[1];
 	awdl_core_init(g_core, &host, &cfg);
-	switch_awdl_core_set_channels(g_core, 0x2, now_tsf());  /* channel 44 alone */
+	switch_awdl_core_set_channels(g_core, g_awdl_ch == 149 ? 0x4u : 0x2u, now_tsf());
 	switch_awdl_core_radio_ready(g_core, 0);
 	g_core_ready = true;
 	g_capable = 1;
 	lck_mtx_unlock(&g_lock);
-	SAY("available (awdl=%d): channel 44 on the radio's second MAC, once wifip2pd asks\n", g_wanted);
+	SAY("available (awdl=%d): channel %u (%u MHz, cc=%s) on the radio's second MAC, once wifip2pd asks\n",
+	    g_wanted, g_awdl_ch, board_awdl_freq(), g_country);
 }
 
 int
@@ -1189,6 +1223,52 @@ board_awdl_set_infra(uint16_t freq_mhz)
 	lck_mtx_lock(&g_lock);
 	g_infra = freq_mhz;
 	lck_mtx_unlock(&g_lock);
+}
+
+void
+board_awdl_set_channel(uint16_t freq_mhz)
+{
+	struct awdl_chan ch = { 0, 0 };
+	bool revert = false;
+	if (freq_mhz == 0) {
+		revert = true;
+	} else {
+		ch = awdl_chan_of_freq(freq_mhz);
+		if (!awdl_is_nondfs_5g(ch.number)) {
+			revert = true;
+		}
+	}
+	if (revert) {
+		uint8_t def = g_default_awdl_ch;
+		uint16_t def_freq = (def == 149) ? 5745u : 5220u;
+		if (g_awdl_ch == def && g_awdl_freq == def_freq) {
+			return;
+		}
+		g_awdl_ch = def;
+		g_awdl_freq = def_freq;
+		if (g_core_ready) {
+			lck_mtx_lock(&g_lock);
+			switch_awdl_core_clear_sequence(g_core, now_tsf());
+			lck_mtx_unlock(&g_lock);
+		}
+		SAY("channel reverted to default %u (%u MHz)\n", def, def_freq);
+		return;
+	}
+	if (g_awdl_ch == ch.number && g_awdl_freq == freq_mhz) {
+		return;
+	}
+	g_awdl_ch = ch.number;
+	g_awdl_freq = freq_mhz;
+	if (g_core_ready) {
+		struct awdl_chan seq[AWDL_SEQ_SLOTS];
+		for (unsigned i = 0; i < AWDL_SEQ_SLOTS; i++) {
+			seq[i] = ch;
+		}
+		lck_mtx_lock(&g_lock);
+		awdl_core_set_sequence(g_core, seq, now_tsf());
+		lck_mtx_unlock(&g_lock);
+	}
+	SAY("channel followed AP to %u (%u MHz, opclass %u, SCC)\n", ch.number, freq_mhz, ch.opclass);
 }
 
 int
@@ -1327,7 +1407,7 @@ board_awdl_state(int running, int error, const uint8_t mac[6], uint64_t tsf_us)
 		}
 		rearm();
 		g_stats_at = host_ns();
-		SAY("the radio runs AWDL on 5220 MHz%s\n", memcmp(g_air_mac, g_mac, ETHER_ADDR_LEN) ? " (awdl0's address translated)" : "");
+		SAY("the radio runs AWDL on %u MHz%s\n", board_awdl_freq(), memcmp(g_air_mac, g_mac, ETHER_ADDR_LEN) ? " (awdl0's address translated)" : "");
 	} else {
 		if (was) {
 			stats_locked("radio stopped");

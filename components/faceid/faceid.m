@@ -299,12 +299,373 @@ island_do(SEL sel, int arg)
 	}
 }
 
+/* ---- Dynamic Island Face ID badge (attached inside native capsule) + independent green padlock tint ---- */
+typedef enum {
+	HKFaceHUDHidden = 0,
+	HKFaceHUDScanning = 1,
+	HKFaceHUDMatched = 2,
+	HKFaceHUDFailed = 3,
+} HKFaceHUDState;
+
+static UIView *hud_badge;
+static __weak UIView *hud_host;
+static CAShapeLayer *hud_ring;
+static CAShapeLayer *hud_arc;
+static CAShapeLayer *hud_glyph;
+static UINotificationFeedbackGenerator *hud_haptic_gen;
+static unsigned hud_gen;
+static unsigned tint_gen;
+
+static void
+island_prefs_read(BOOL *anim_out, BOOL *green_out)
+{
+	static int token = -1;
+	static BOOL anim_on, green_on;
+	int changed = 0;
+
+	if (token == -1) {
+		if (notify_register_check("com.redwood.edgetools/reload", &token) != NOTIFY_STATUS_OK) {
+			token = -1;
+			if (anim_out) *anim_out = NO;
+			if (green_out) *green_out = NO;
+			return;
+		}
+		changed = 1;
+	}
+	if (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed) {
+		NSDictionary *p = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/Preferences/com.redwood.edgetools.plist"];
+		NSNumber *va = p[@"islandAnimation"];
+		NSNumber *vg = p[@"islandGreenLock"];
+		anim_on = [va isKindOfClass:[NSNumber class]] && va.boolValue;
+		green_on = [vg isKindOfClass:[NSNumber class]] && vg.boolValue;
+	}
+	if (anim_out) *anim_out = anim_on;
+	if (green_out) *green_out = green_on;
+}
+
+static BOOL
+hud_anim_wanted(void)
+{
+	BOOL a = NO;
+	island_prefs_read(&a, NULL);
+	return a;
+}
+
+static BOOL
+hud_green_wanted(void)
+{
+	BOOL g = NO;
+	island_prefs_read(NULL, &g);
+	return g;
+}
+
+static NSArray<UIWindow *> *
+hud_all_windows(void)
+{
+	NSMutableArray<UIWindow *> *res = [NSMutableArray array];
+	for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+		if (![sc isKindOfClass:UIWindowScene.class]) continue;
+		UIWindowScene *ws = (UIWindowScene *)sc;
+		if (ws.screen != UIScreen.mainScreen) continue;
+		[res addObjectsFromArray:ws.windows];
+	}
+	return res;
+}
+
+/* Locate the native Dynamic Island capsule view inside SBSystemApertureWindow by walking up from its padlock view. */
+static UIView *
+hud_find_island_host(void)
+{
+	for (UIWindow *w in hud_all_windows()) {
+		if (![NSStringFromClass([w class]) isEqualToString:@"SBSystemApertureWindow"]) continue;
+		NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
+		while (stack.count > 0) {
+			UIView *u = stack.lastObject;
+			[stack removeLastObject];
+			NSString *cn = NSStringFromClass([u class]);
+			if ([cn isEqualToString:@"SBUIProudLockIconContentView"] ||
+			    [cn isEqualToString:@"SBUIProudLockIconView"]) {
+				UIView *best = nil;
+				for (UIView *p = u.superview; p != nil && p != w; p = p.superview) {
+					CGSize s = p.bounds.size;
+					if (s.width >= 90.0 && s.width <= 260.0 && s.height >= 28.0 && s.height <= 64.0) {
+						best = p;
+					}
+				}
+				if (best != nil) {
+					return best;
+				}
+			}
+			[stack addObjectsFromArray:u.subviews];
+		}
+	}
+	return nil;
+}
+
+static void
+hud_ensure(void)
+{
+	const CGFloat r = 10.0, d = r * 2.0;
+	if (hud_badge == nil) {
+		hud_badge = [[UIView alloc] initWithFrame:CGRectMake(0, 0, d, d)];
+		hud_badge.backgroundColor = UIColor.clearColor;
+		hud_badge.userInteractionEnabled = NO;
+		hud_badge.alpha = 0.0;
+		hud_badge.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin |
+		                             UIViewAutoresizingFlexibleTopMargin |
+		                             UIViewAutoresizingFlexibleBottomMargin;
+
+		hud_ring = [CAShapeLayer layer];
+		hud_ring.frame = CGRectMake(0, 0, d, d);
+		hud_ring.path = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(0, 0, d, d)].CGPath;
+		hud_ring.fillColor = UIColor.clearColor.CGColor;
+		hud_ring.strokeColor = [UIColor colorWithRed:0.35 green:0.82 blue:1.0 alpha:0.85].CGColor;
+		hud_ring.lineWidth = 1.9;
+		[hud_badge.layer addSublayer:hud_ring];
+
+		hud_arc = [CAShapeLayer layer];
+		hud_arc.frame = hud_ring.frame;
+		hud_arc.path = [UIBezierPath bezierPathWithArcCenter:CGPointMake(r, r) radius:r
+		                                          startAngle:-M_PI_2 endAngle:M_PI * 0.35 clockwise:YES].CGPath;
+		hud_arc.fillColor = UIColor.clearColor.CGColor;
+		hud_arc.strokeColor = [UIColor colorWithRed:0.45 green:0.90 blue:1.0 alpha:1.0].CGColor;
+		hud_arc.lineWidth = 2.1;
+		hud_arc.lineCap = kCALineCapRound;
+		[hud_badge.layer addSublayer:hud_arc];
+
+		hud_glyph = [CAShapeLayer layer];
+		hud_glyph.frame = hud_ring.frame;
+		hud_glyph.fillColor = UIColor.clearColor.CGColor;
+		hud_glyph.lineWidth = 2.0;
+		hud_glyph.lineCap = kCALineCapRound;
+		hud_glyph.lineJoin = kCALineJoinRound;
+		[hud_badge.layer addSublayer:hud_glyph];
+	}
+	if (hud_haptic_gen == nil) {
+		hud_haptic_gen = [[UINotificationFeedbackGenerator alloc] init];
+	}
+	UIView *host = hud_find_island_host();
+	if (host != nil && hud_host != host) {
+		hud_host = host;
+		[hud_badge removeFromSuperview];
+		CGSize hs = host.bounds.size;
+		hud_badge.center = CGPointMake(MAX(r + 6.0, hs.width - r - 9.0), hs.height * 0.5);
+		[host addSubview:hud_badge];
+	} else if (host != nil) {
+		CGSize hs = host.bounds.size;
+		hud_badge.center = CGPointMake(MAX(r + 6.0, hs.width - r - 9.0), hs.height * 0.5);
+		[host bringSubviewToFront:hud_badge];
+	}
+}
+
+static void
+hud_hide_now(unsigned gen)
+{
+	if (gen != hud_gen || hud_badge == nil) {
+		return;
+	}
+	[UIView animateWithDuration:0.18 animations:^{
+		hud_badge.alpha = 0.0;
+		hud_badge.transform = CGAffineTransformMakeScale(0.72, 0.72);
+	} completion:^(BOOL finished) {
+		(void)finished;
+		if (gen == hud_gen) {
+			[hud_ring removeAllAnimations];
+			[hud_arc removeAllAnimations];
+			[hud_badge.layer removeAllAnimations];
+			hud_badge.hidden = YES;
+			hud_badge.transform = CGAffineTransformIdentity;
+		}
+	}];
+}
+
+static void
+hud_set_state(HKFaceHUDState st)
+{
+	BOOL want = hud_anim_wanted();
+	if (!want) {
+		if (hud_badge != nil) {
+			hud_gen++;
+			[hud_ring removeAllAnimations];
+			[hud_arc removeAllAnimations];
+			[hud_badge.layer removeAllAnimations];
+			hud_badge.alpha = 0.0;
+			hud_badge.hidden = YES;
+			hud_badge.transform = CGAffineTransformIdentity;
+		}
+		return;
+	}
+	if (st == HKFaceHUDHidden) {
+		if (hud_badge != nil) {
+			hud_hide_now(++hud_gen);
+		}
+		return;
+	}
+	hud_ensure();
+	if (hud_host == nil || hud_badge == nil) {
+		return;
+	}
+	unsigned gen = ++hud_gen;
+	[hud_ring removeAllAnimations];
+	[hud_arc removeAllAnimations];
+	[hud_badge.layer removeAllAnimations];
+	hud_badge.hidden = NO;
+	hud_badge.transform = CGAffineTransformIdentity;
+
+	if (st == HKFaceHUDScanning) {
+		[hud_haptic_gen prepare];
+		hud_ring.strokeColor = [UIColor colorWithRed:0.35 green:0.82 blue:1.0 alpha:0.35].CGColor;
+		hud_arc.hidden = NO;
+		hud_glyph.path = NULL;
+
+		CABasicAnimation *spin = [CABasicAnimation animationWithKeyPath:@"transform.rotation.z"];
+		spin.fromValue = @(0.0);
+		spin.toValue = @(M_PI * 2.0);
+		spin.duration = 0.9;
+		spin.repeatCount = HUGE_VALF;
+		[hud_arc addAnimation:spin forKey:@"spin"];
+
+		CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+		pulse.fromValue = @(0.92);
+		pulse.toValue = @(1.08);
+		pulse.duration = 0.72;
+		pulse.autoreverses = YES;
+		pulse.repeatCount = HUGE_VALF;
+		[hud_ring addAnimation:pulse forKey:@"pulse"];
+
+		[UIView animateWithDuration:0.16 animations:^{
+			hud_badge.alpha = 1.0;
+		}];
+
+		/* Safety auto-hide if scan stalls */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((SCAN_MS + 1000) * NSEC_PER_MSEC)),
+		    dispatch_get_main_queue(), ^{ hud_hide_now(gen); });
+	} else if (st == HKFaceHUDMatched) {
+		hud_arc.hidden = YES;
+		UIColor *okCol = [UIColor colorWithRed:0.22 green:0.86 blue:0.46 alpha:1.0];
+		hud_ring.strokeColor = okCol.CGColor;
+
+		UIBezierPath *chk = [UIBezierPath bezierPath];
+		[chk moveToPoint:CGPointMake(5.2, 10.2)];
+		[chk addLineToPoint:CGPointMake(8.7, 13.8)];
+		[chk addLineToPoint:CGPointMake(15.0, 6.8)];
+		hud_glyph.path = chk.CGPath;
+		hud_glyph.strokeColor = okCol.CGColor;
+
+		CABasicAnimation *draw = [CABasicAnimation animationWithKeyPath:@"strokeEnd"];
+		draw.fromValue = @(0.0);
+		draw.toValue = @(1.0);
+		draw.duration = 0.2;
+		[hud_glyph addAnimation:draw forKey:@"check"];
+
+		[hud_haptic_gen notificationOccurred:UINotificationFeedbackTypeSuccess];
+		hud_badge.alpha = 1.0;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 360 * NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), ^{ hud_hide_now(gen); });
+	} else if (st == HKFaceHUDFailed) {
+		hud_arc.hidden = YES;
+		UIColor *errCol = [UIColor colorWithRed:1.0 green:0.32 blue:0.30 alpha:1.0];
+		hud_ring.strokeColor = errCol.CGColor;
+
+		UIBezierPath *x = [UIBezierPath bezierPath];
+		[x moveToPoint:CGPointMake(6.2, 6.2)];
+		[x addLineToPoint:CGPointMake(13.8, 13.8)];
+		[x moveToPoint:CGPointMake(13.8, 6.2)];
+		[x addLineToPoint:CGPointMake(6.2, 13.8)];
+		hud_glyph.path = x.CGPath;
+		hud_glyph.strokeColor = errCol.CGColor;
+
+		CAKeyframeAnimation *shake = [CAKeyframeAnimation animationWithKeyPath:@"transform.translation.x"];
+		shake.values = @[ @0, @(-5), @5, @(-3), @3, @0 ];
+		shake.duration = 0.3;
+		[hud_badge.layer addAnimation:shake forKey:@"shake"];
+
+		[hud_haptic_gen notificationOccurred:UINotificationFeedbackTypeError];
+		hud_badge.alpha = 1.0;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 650 * NSEC_PER_MSEC),
+		    dispatch_get_main_queue(), ^{ hud_hide_now(gen); });
+	}
+}
+
+static void
+tint_lock_layer(CALayer *layer, UIColor *col)
+{
+	if (layer == nil) {
+		return;
+	}
+	if ([layer isKindOfClass:[CAShapeLayer class]]) {
+		CAShapeLayer *sl = (CAShapeLayer *)layer;
+		if (sl.strokeColor != NULL && CGColorGetAlpha(sl.strokeColor) > 0.05) {
+			sl.strokeColor = col.CGColor;
+		}
+		if (sl.fillColor != NULL && CGColorGetAlpha(sl.fillColor) > 0.05) {
+			sl.fillColor = col.CGColor;
+		}
+	}
+	if (layer.contents != nil && [layer respondsToSelector:@selector(setContentsMultiplyColor:)]) {
+		((void (*)(id, SEL, CGColorRef))objc_msgSend)(layer, @selector(setContentsMultiplyColor:), col.CGColor);
+	}
+	for (CALayer *sub in layer.sublayers) {
+		tint_lock_layer(sub, col);
+	}
+}
+
+static void
+tint_all_padlocks(UIColor *col)
+{
+	SEL setCC = sel_registerName("setContentColor:");
+	SEL getIV = sel_registerName("_lockIconView");
+	for (id c in find_locks()) {
+		UIView *v = [c respondsToSelector:@selector(view)] ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(view)) : nil;
+		if ([v respondsToSelector:setCC]) {
+			((void (*)(id, SEL, id))objc_msgSend)(v, setCC, col);
+		}
+		if ([c respondsToSelector:getIV]) {
+			UIView *iv = ((id (*)(id, SEL))objc_msgSend)(c, getIV);
+			if ([iv respondsToSelector:setCC]) {
+				((void (*)(id, SEL, id))objc_msgSend)(iv, setCC, col);
+			}
+			if (iv != nil) {
+				tint_lock_layer(iv.layer, col);
+			}
+		}
+		if (v != nil) {
+			tint_lock_layer(v.layer, col);
+		}
+	}
+	for (UIWindow *w in hud_all_windows()) {
+		if (![NSStringFromClass([w class]) isEqualToString:@"SBSystemApertureWindow"]) {
+			continue;
+		}
+		NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:w];
+		while (stack.count > 0) {
+			UIView *u = stack.lastObject;
+			[stack removeLastObject];
+			NSString *cn = NSStringFromClass([u class]);
+			if ([cn isEqualToString:@"SBUIProudLockIconView"] && [u respondsToSelector:setCC]) {
+				((void (*)(id, SEL, id))objc_msgSend)(u, setCC, col);
+			}
+			if ([cn isEqualToString:@"SBUIProudLockIconContentView"]) {
+				Ivar ivar = class_getInstanceVariable([u class], "_lockView");
+				UIView *pkg = ivar ? object_getIvar(u, ivar) : nil;
+				if (pkg != nil) {
+					tint_lock_layer(pkg.layer, col);
+				}
+			}
+			[stack addObjectsFromArray:u.subviews];
+		}
+	}
+}
+
 static void
 lock_scanning(void)
 {
+	tint_gen++;
+	tint_all_padlocks(UIColor.whiteColor);
 	island_do(sel_registerName("_setAcquiring:"), 1);
 	locks_do(sel_registerName("setCanShowScanningState:"), 1);
 	locks_do(sel_registerName("_updateLockForMatchStarted"), -1);
+	hud_set_state(HKFaceHUDScanning);
 }
 
 static void
@@ -313,15 +674,30 @@ lock_matched(void)
 	island_do(sel_registerName("_setAcquiring:"), 0);
 	island_do(sel_registerName("setAuthenticated:"), 1);
 	locks_do(sel_registerName("_updateIconViewStateAnimated:"), 1);
-	say("padlock: %lu + island %lu told: matched", (unsigned long)find_locks().count, (unsigned long)island_locks.allObjects.count);
+	if (hud_green_wanted()) {
+		unsigned tgen = ++tint_gen;
+		tint_all_padlocks([UIColor colorWithRed:0.22 green:0.86 blue:0.46 alpha:1.0]);
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			if (tgen == tint_gen) {
+				tint_all_padlocks(UIColor.whiteColor);
+			}
+		});
+	}
+	hud_set_state(HKFaceHUDMatched);
+	say("padlock: %lu + island %lu told: matched (anim=%d green=%d host=%p)",
+	    (unsigned long)find_locks().count, (unsigned long)island_locks.allObjects.count,
+	    hud_anim_wanted(), hud_green_wanted(), (__bridge void *)hud_host);
 }
 
 static void
 lock_failed(void)
 {
+	tint_gen++;
+	tint_all_padlocks(UIColor.whiteColor);
 	island_do(sel_registerName("_setAcquiring:"), 0);
 	island_do(sel_registerName("shake"), -1);
 	locks_do(sel_registerName("updateLockForBiometricMatchFailure"), -1);
+	hud_set_state(HKFaceHUDFailed);
 }
 
 static int scan_fd = -1;                /* the request under way, -1 if none (main thread only) */
@@ -338,6 +714,7 @@ cancel_scan(void)
 		shutdown(scan_fd, SHUT_RDWR);   /* (closed by the scan's own block) */
 		scan_fd = -1;
 	}
+	hud_set_state(HKFaceHUDHidden);
 }
 
 static void
@@ -1149,6 +1526,17 @@ place_glyph(UIView *ring)
 	eyes.lineWidth = width * 1.21;
 	circle.strokeColor = features.strokeColor = eyes.strokeColor = grey;
 	g.hidden = screen_state > 2;
+	if (!g.hidden && hud_anim_wanted() && [g.layer animationForKey:@"hk_breathe"] == nil) {
+		CABasicAnimation *br = [CABasicAnimation animationWithKeyPath:@"opacity"];
+		br.fromValue = @(0.48);
+		br.toValue = @(1.0);
+		br.duration = 1.4;
+		br.autoreverses = YES;
+		br.repeatCount = HUGE_VALF;
+		[g.layer addAnimation:br forKey:@"hk_breathe"];
+	} else if (g.hidden) {
+		[g.layer removeAnimationForKey:@"hk_breathe"];
+	}
 	[ring bringSubviewToFront:g];
 }
 

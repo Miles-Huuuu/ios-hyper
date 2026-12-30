@@ -51,7 +51,8 @@ static uint64_t transmit_window(struct awdl_core *c, const uint8_t *dst, const s
 {
     const uint8_t mdns6[6] = {0x33, 0x33, 0, 0, 0, 0xfb};
     const uint8_t mdns4[6] = {1, 0, 0x5e, 0, 0, 0xfb};
-    const int bonjour = !p && (awdl_addr_eq(dst, mdns6) || awdl_addr_eq(dst, mdns4));
+    const int bonjour = !p && !(c->seq_fixed && awdl_social_map(c->cfg.seq) == 0) &&
+                        (awdl_addr_eq(dst, mdns6) || awdl_addr_eq(dst, mdns4));
     const unsigned guard =
         bonjour ? SWITCH_AWDL_MULTICAST_GUARD_US : (p ? SWITCH_AWDL_UNICAST_GUARD_US : AWDL_SLOT_GUARD_US);
     const uint64_t start = earliest > now ? earliest : now;

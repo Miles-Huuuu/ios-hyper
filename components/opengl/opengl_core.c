@@ -11,7 +11,7 @@
  * None of eagl.c's hand-written entries are here: they bend OpenGL ES to CoreAnimation's habits, not a game's.
  *
  * What an application asks of EAGLContext besides the table, done here:
- *   -initWithAPI: (and the sharegroup / properties forms)   a Mesa OpenGL ES 2 or 3 context
+ *   -initWithAPI: (and the sharegroup / properties forms)   a Mesa OpenGL ES 1, 2 or 3 context
  *   -API, -getMacroContextPrivate, -setParameter:to:, -sharegroup, -dealloc
  *   -renderbufferStorage:fromDrawable:   the renderbuffer bound gets storage the size of the CAEAGLLayer (times its
  *                                        contentsScale, times boot-arg gl_scale=N tenths: default 10 = the layer's
@@ -116,6 +116,7 @@ struct eagl {
 	id group;                       /* (12-08) its EAGLSharegroup: -sharegroup, and what -initWithAPI:sharegroup: names */
 	unsigned long api;
 	uint64_t frames;
+	uint64_t serial;                /* no two contexts of a run have the same (see thread_serial) */
 	GLint viewport[4], scissor[4];  /* as the application last set them (its full-size numbers) */
 	bool have_viewport, have_scissor;
 	GLuint freed_fb[32];            /* (1.24) framebuffer names the application deleted, kept (emptied) to be given again */
@@ -127,13 +128,27 @@ struct eagl {
 };
 
 static __thread struct eagl *thread_current;    /* the context Mesa has as this thread's */
+/*
+ * (2026-12-27) ... and which one it was (0: none): a context freed on another thread leaves its address here, and the next context may be
+ * given the same address. Taken for the old one it was never made this thread's, and Mesa died with none (SceneKit's
+ * snapshot in System Check, SIGSEGV in libOSMesa).
+ */
+static __thread uint64_t thread_serial;
+static uint64_t last_serial;
+
+static __attribute__((noinline)) void
+enter_slow(struct eagl *e)
+{
+	hakios_gl_make_current(e->gl);
+	thread_current = e;
+	thread_serial = e->serial;
+}
 
 static void
 enter(struct eagl *e)
 {
-	if (e != NULL && thread_current != e) {
-		hakios_gl_make_current(e->gl);
-		thread_current = e;
+	if (e != NULL && thread_serial != e->serial) {
+		enter_slow(e);
 	}
 }
 
@@ -271,6 +286,73 @@ my_glGetQueryObjectuiv(void *context, GLuint id, GLenum pname, GLuint *params)
 extern void glReadPixels(GLint, GLint, GLsizei, GLsizei, GLenum, GLenum, void *);
 
 /*
+ * The names iOS's applications look for in GL_EXTENSIONS and Mesa does not list, though they work here:
+ *   GL_IMG_texture_compression_pvrtc        (2026-12-07, Jetpack Joyride) every iPhone reads PVRTC and iOS games count on it;
+ *                                           the textures are decoded here (my_glCompressedTexImage2D)
+ *   GL_APPLE_framebuffer_multisample        (2026-12-27) OpenGL ES 2's way to a multisampled picture: its two functions
+ *                                           are below (my_glResolveMultisampleFramebufferAPPLE)
+ * GL_EXT_shader_framebuffer_fetch (gl_LastFragData) Mesa lists itself since 2026-12-28 (external/osmesa/mesa/
+ * zink-framebuffer-fetch.patch). It reads the first colour buffer only: all that OpenGL ES 2 has, but OpenGL ES 3 has
+ * several, so there the name is left out.
+ */
+#define NAME_FETCH      "GL_EXT_shader_framebuffer_fetch"
+#define NAME_PVRTC      "GL_IMG_texture_compression_pvrtc"
+#define NAME_MSAA       "GL_APPLE_framebuffer_multisample"
+
+static bool
+names_have(const char *names, const char *name)
+{
+	size_t n = strlen(name);
+
+	for (const char *at = names; (at = strstr(at, name)) != NULL; at += n) {
+		if ((at == names || at[-1] == ' ') && (at[n] == ' ' || at[n] == 0)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static const char *
+extension_names(unsigned long api, const char *mesa)
+{
+	static char *made[4];
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	char *names;
+
+	if (api >= 4) {
+		return mesa;
+	}
+	pthread_mutex_lock(&lock);
+	if ((names = made[api]) == NULL && (names = malloc(strlen(mesa) + 80)) != NULL) {
+		strcpy(names, mesa);
+		if (names[0] != 0 && names[strlen(names) - 1] != ' ') {
+			strcat(names, " ");
+		}
+		if (!names_have(names, NAME_PVRTC)) {
+			strcat(names, NAME_PVRTC " ");
+		}
+		if (api == 2 && !names_have(names, NAME_MSAA)) {
+			strcat(names, NAME_MSAA " ");
+		}
+		names[strlen(names) - 1] = 0;
+		if (api == 3) {
+			size_t n = strlen(NAME_FETCH);
+
+			for (char *at = names; (at = strstr(at, NAME_FETCH)) != NULL;) {
+				if ((at == names || at[-1] == ' ') && (at[n] == ' ' || at[n] == 0)) {
+					memmove(at, at + n + (at[n] == ' '), strlen(at + n + (at[n] == ' ')) + 1);
+				} else {
+					at += n;
+				}
+			}
+		}
+		made[api] = names;
+	}
+	pthread_mutex_unlock(&lock);
+	return names != NULL ? names : mesa;
+}
+
+/*
  * glGetString, said every time with its answer, and never NULL: Mesa answers NULL for a name it does not know, and a game
  * that measures the answer (strlen) dies of it.
  */
@@ -280,33 +362,33 @@ my_glGetString(void *context, GLenum name)
 	const GLubyte *answer;
 
 	enter(context);
+	if (name == 0x8a1e) {           /* (Core Image asks for it: one of Apple's own; not an error of the application's) */
+		keep_errors();
+	}
 	answer = glGetString(name);
+	if (name == 0x8a1e) {
+		(void)glGetError();
+	}
 	say("glGetString(%#x): %.200s\n", name, answer != NULL ? (const char *)answer : "NULL -> \"\"");
-	/*
-	 * (2026-12-07, Jetpack Joyride) every iPhone GPU reads PVRTC and iOS games count on it; Mesa has none. The textures
-	 * are decoded here (my_glCompressedTexImage2D), so the extension is named like on an iPhone.
-	 */
-	if (name == 0x1f03 /* GL_EXTENSIONS */ && answer != NULL && strstr((const char *)answer, "GL_IMG_texture_compression_pvrtc") == NULL) {
-		static char *with_pvrtc;
-		static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
-
-		pthread_mutex_lock(&lock);
-		if (with_pvrtc == NULL) {
-			size_t n = strlen((const char *)answer);
-
-			with_pvrtc = malloc(n + 40);
-			if (with_pvrtc != NULL) {
-				memcpy(with_pvrtc, answer, n);
-				strcpy(with_pvrtc + n, n > 0 && answer[n - 1] != ' ' ? " GL_IMG_texture_compression_pvrtc" :
-				    "GL_IMG_texture_compression_pvrtc");
-			}
-		}
-		pthread_mutex_unlock(&lock);
-		if (with_pvrtc != NULL) {
-			return (const GLubyte *)with_pvrtc;
-		}
+	if (name == 0x1f03 /* GL_EXTENSIONS */ && answer != NULL && context != NULL) {
+		return (const GLubyte *)extension_names(((struct eagl *)context)->api, (const char *)answer);
 	}
 	return answer != NULL ? answer : (const GLubyte *)"";
+}
+
+/* The names one by one, as OpenGL ES 3 asks for them: the one that is left out there is answered with one that is listed twice. */
+static const GLubyte *
+my_glGetStringi(void *context, GLenum name, GLuint index)
+{
+	const GLubyte *answer;
+
+	enter(context);
+	answer = glGetStringi(name, index);
+	if (name == 0x1f03 /* GL_EXTENSIONS */ && answer != NULL && ((struct eagl *)context)->api == 3 &&
+	    strcmp((const char *)answer, NAME_FETCH) == 0) {
+		return (const GLubyte *)"GL_EXT_blend_minmax";
+	}
+	return answer;
 }
 
 /*
@@ -643,12 +725,10 @@ my_glScissor(void *context, GLint x, GLint y, GLsizei width, GLsizei height)
  * 430 x 932 drawable) all read (0,0,0,0). RGBA/BGRA bytes are expanded; any other format only has its origin scaled.
  */
 static void
-my_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *data)
+read_pixels(struct eagl *e, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *data)
 {
-	struct eagl *e = context;
 	double sx, sy;
 
-	enter(e);
 	bound_scale(e, &sx, &sy);
 	if ((sx == 1 && sy == 1) || width <= 0 || height <= 0 || data == NULL) {
 		glReadPixels(x, y, width, height, format, type, data);
@@ -681,6 +761,139 @@ my_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, 
 	glReadPixels((GLint)(x * sx), (GLint)(y * sy), width, height, format, type, data);
 }
 
+/*
+ * (2026-12-28, System Check scenekit.gles2.snapshot: the centre (0,0,0,0)) SceneKit's picture of a scene drawn with OpenGL ES.
+ * -[SCNRenderer createSnapshot:error:] reads the pixels, right, and then turns them the right way up by drawing them moved by
+ * minus the height -- taken from an unsigned number, on 64 bits: 4294965432 points instead of -1864, and the picture it gives is
+ * empty. So the pixels are kept as it reads them, and the picture is made here, the top row first. Metal's scenes read none here
+ * and keep SceneKit's picture.
+ */
+struct scene_picture {
+	uint8_t *pixels;                /* RGBA, the bottom row first */
+	size_t width, height;
+};
+static _Thread_local struct scene_picture *scene_picture;       /* while SceneKit makes one on this thread */
+static CGImageRef (*scene_snapshot)(id, SEL, double, id *);
+
+static void
+my_glReadPixels(void *context, GLint x, GLint y, GLsizei width, GLsizei height, GLenum format, GLenum type, void *data)
+{
+	struct scene_picture *p = scene_picture;
+
+	enter(context);
+	read_pixels(context, x, y, width, height, format, type, data);
+	if (p != NULL && p->pixels == NULL && data != NULL && x == 0 && y == 0 && width > 0 && height > 0 &&
+	    format == GL_RGBA && type == GL_UNSIGNED_BYTE) {
+		size_t row = (size_t)width * 4;
+
+		if ((p->pixels = malloc(row * (size_t)height)) != NULL) {
+			p->width = (size_t)width;
+			p->height = (size_t)height;
+			for (size_t j = 0; j < p->height; j++) {
+				memcpy(p->pixels + j * row, (const uint8_t *)data + (p->height - 1 - j) * row, row);
+			}
+		}
+	}
+}
+
+static CGImageRef
+my_scene_snapshot(id self, SEL selector, double time, id *error)
+{
+	struct scene_picture picture = { NULL, 0, 0 }, *before = scene_picture;
+	CGImageRef image, right = NULL;
+	CFDataRef data;
+
+	scene_picture = &picture;
+	image = scene_snapshot(self, selector, time, error);
+	scene_picture = before;
+	if (picture.pixels == NULL) {
+		return image;
+	}
+	data = CFDataCreate(NULL, picture.pixels, (CFIndex)(picture.width * picture.height * 4));
+	free(picture.pixels);
+	if (data != NULL) {
+		CGDataProviderRef provider = CGDataProviderCreateWithCFData(data);
+		CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+
+		if (provider != NULL && space != NULL) {
+			right = CGImageCreate(picture.width, picture.height, 8, 32, picture.width * 4, space,
+			    (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big, provider, NULL, false,
+			    kCGRenderingIntentDefault);
+		}
+		CGColorSpaceRelease(space);
+		CGDataProviderRelease(provider);
+		CFRelease(data);
+	}
+	if (right == NULL) {
+		return image;
+	}
+	CGImageRelease(image);
+	return right;
+}
+
+/* SceneKit may be opened after this library: looked for as each context is made (SceneKit makes its own). */
+static void
+mend_scene_snapshot(void)
+{
+	static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+	Class renderer = objc_getClass("SCNRenderer");
+	Method method;
+
+	pthread_mutex_lock(&lock);
+	if (scene_snapshot == NULL && renderer != Nil &&
+	    (method = class_getInstanceMethod(renderer, sel_registerName("createSnapshot:error:"))) != NULL) {
+		scene_snapshot = (CGImageRef (*)(id, SEL, double, id *))method_getImplementation(method);
+		method_setImplementation(method, (IMP)my_scene_snapshot);
+	}
+	pthread_mutex_unlock(&lock);
+}
+
+/*
+ * (2026-12-28, System Check scenekit.gles2.snapshot: the centre (0,0,0,0)) the viewport and the scissor asked back, in the
+ * numbers the application gave: into a (smaller) drawable or a texture as large as one it was told the storage's, and
+ * SceneKit's snapshot read only that much of the picture.
+ */
+static const GLint *
+view_asked(struct eagl *e, GLenum name)
+{
+	const GLint *view = name == 0x0ba2 /* GL_VIEWPORT */ && e->have_viewport ? e->viewport :
+	    name == 0x0c10 /* GL_SCISSOR_BOX */ && e->have_scissor ? e->scissor : NULL;
+	double sx = 1, sy = 1;
+
+	if (view != NULL) {
+		bound_scale(e, &sx, &sy);
+	}
+	return sx == 1 && sy == 1 ? NULL : view;
+}
+
+static void
+my_glGetIntegerv(void *context, GLenum name, GLint *data)
+{
+	const GLint *view;
+
+	enter(context);
+	if (data != NULL && (view = view_asked(context, name)) != NULL) {
+		memcpy(data, view, 4 * sizeof(*data));
+		return;
+	}
+	glGetIntegerv(name, data);
+}
+
+static void
+my_glGetFloatv(void *context, GLenum name, GLfloat *data)
+{
+	const GLint *view;
+
+	enter(context);
+	if (data != NULL && (view = view_asked(context, name)) != NULL) {
+		for (int i = 0; i < 4; i++) {
+			data[i] = (GLfloat)view[i];
+		}
+		return;
+	}
+	glGetFloatv(name, data);
+}
+
 static void
 my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
 {
@@ -699,7 +912,10 @@ my_glBindFramebuffer(void *context, GLenum target, GLuint framebuffer)
 			double sx = 1, sy = 1;
 
 			glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &type);
-			glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &name);
+			if (type != 0) {        /* (none there: OpenGL ES 1 has an error for it, which the application would get) */
+				glGetFramebufferAttachmentParameteriv(target, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME,
+				    &name);
+			}
 			say("bind framebuffer %#x -> %u: colour %s %d%s, complete %#x\n", target, framebuffer,
 			    type == GL_RENDERBUFFER ? "renderbuffer" : type == 0x1702 ? "texture" : type == 0 ? "none" : "other", name,
 			    type == GL_RENDERBUFFER && drawable_scale(e, (GLuint)name, &sx, &sy, NULL, NULL) ? " (a DRAWABLE)" : "",
@@ -1054,8 +1270,8 @@ make_context(id self, unsigned long api, id sharegroup)
 	struct eagl *e;
 	unsigned place;
 
-	if (api < 2 || api > 3) {
-		say("an OpenGL ES %lu context asked for: only 2 and 3 are here\n", api);
+	if (api < 1 || api > 3) {
+		say("an OpenGL ES %lu context asked for: only 1, 2 and 3 are here\n", api);
 		return nil;
 	}
 	if ((e = calloc(1, sizeof(*e))) == NULL) {
@@ -1138,6 +1354,7 @@ make_context(id self, unsigned long api, id sharegroup)
 	}
 	e->object = self;
 	e->api = api;
+	e->serial = __atomic_add_fetch(&last_serial, 1, __ATOMIC_RELAXED);
 	e->table[0] = e;
 	eagl_fill_table(e->table);
 	/* the object's _private -> our head, so that iOS's OpenGLES finds this table (see struct eagl) */
@@ -1153,7 +1370,9 @@ make_context(id self, unsigned long api, id sharegroup)
 			*(void **)((uint8_t *)self + ivar_getOffset(private)) = e->head;
 		}
 	}
+	mend_scene_snapshot();
 	thread_current = NULL;
+	thread_serial = 0;
 	enter(e);
 	say("an OpenGL ES %lu context: %s; %s\n", api, (const char *)glGetString(GL_VERSION), (const char *)glGetString(GL_RENDERER));
 	return self;
@@ -1176,9 +1395,30 @@ my_initWithAPI_sharegroup(id self, SEL selector, unsigned long api, id sharegrou
 static id
 my_initWithAPI_properties(id self, SEL selector, unsigned long api, id properties)
 {
+	id group = nil;
+
 	(void)selector;
-	(void)properties;
-	return make_context(self, api, nil);
+	/*
+	 * (2026-12-28, System Check coreimage.eagl: black) the properties may name a sharegroup: Core Image makes a context of its
+	 * own beside the application's this way, and draws into a texture the other one made. Known by its class, not by the key.
+	 */
+	if (properties != nil && CFGetTypeID((CFTypeRef)properties) == CFDictionaryGetTypeID()) {
+		CFIndex count = CFDictionaryGetCount((CFDictionaryRef)properties);
+		const void *values[16];
+
+		if (count > 0 && count <= 16) {
+			CFDictionaryGetKeysAndValues((CFDictionaryRef)properties, NULL, values);
+			for (CFIndex i = 0; i < count && group == nil; i++) {
+				for (Class c = object_getClass((id)values[i]); c != NULL; c = class_getSuperclass(c)) {
+					if (c == objc_getClass("EAGLSharegroup")) {
+						group = (id)values[i];
+						break;
+					}
+				}
+			}
+		}
+	}
+	return make_context(self, api, group);
 }
 
 static unsigned long
@@ -1252,6 +1492,7 @@ static struct surface_texture {
 	GLsizei width, height;
 	uint32_t plane;
 	bool invert, drawn_into;
+	struct eagl *drawer;            /* the context drawing into it (another of the sharegroup's, maybe): it reads it back */
 } surface_textures[SURFACE_TEXTURES];
 static pthread_mutex_t surface_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic unsigned surface_textures_made;  /* any at all: the texture hooks look only then */
@@ -1380,11 +1621,18 @@ static struct companion_texture {
 } companion_textures[COMPANION_TEXTURES];
 static pthread_mutex_t companion_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* the two have the same textures: one context, or two of a sharegroup */
+static bool
+same_textures(const struct eagl *a, const struct eagl *b)
+{
+	return a == b || (a != NULL && b != NULL && a->group != nil && a->group == b->group);
+}
+
 static struct companion_texture *
 companion_texture_of(struct eagl *e, GLuint texture)
 {
 	for (unsigned i = 0; i < COMPANION_TEXTURES; i++) {
-		if (companion_textures[i].e == e && companion_textures[i].texture == texture && texture != 0) {
+		if (texture != 0 && companion_textures[i].texture == texture && same_textures(companion_textures[i].e, e)) {
 			return &companion_textures[i];
 		}
 	}
@@ -1741,6 +1989,9 @@ my_glFramebufferTexture2D(void *context, GLenum target, GLenum attachment, GLenu
 			t->drawn_into = true;
 			atomic_fetch_add(&surface_targets, 1);
 		}
+		if (t != NULL) {
+			t->drawer = e;
+		}
 		pthread_mutex_unlock(&surface_lock);
 	}
 	if (atomic_fetch_add(&said, 1) < 24) {
@@ -2023,7 +2274,7 @@ static struct surface_texture *
 surface_texture_of(struct eagl *e, GLuint texture)
 {
 	for (unsigned i = 0; i < SURFACE_TEXTURES; i++) {
-		if (surface_textures[i].e == e && surface_textures[i].texture == texture && texture != 0) {
+		if (texture != 0 && surface_textures[i].texture == texture && same_textures(surface_textures[i].e, e)) {
 			return &surface_textures[i];
 		}
 	}
@@ -2147,7 +2398,7 @@ surfaces_back(struct eagl *e)
 		size_t bytes, row, tight;
 		uint8_t *pixels, *base;
 
-		if (t->e != e || !t->drawn_into || !surface_kind(t->format, t->type, &bytes)) {
+		if (t->drawer != e || !t->drawn_into || !surface_kind(t->format, t->type, &bytes)) {
 			continue;
 		}
 		tight = (size_t)t->width * 4 * (bytes == 8 ? 4 : 1);  /* half floats are read as floats */
@@ -2726,12 +2977,26 @@ my_dealloc(id self, SEL selector)
 		for (unsigned i = 0; i < SURFACE_TEXTURES; i++) {
 			if (surface_textures[i].e == e) {
 				surface_forget(&surface_textures[i]);
+			} else if (surface_textures[i].drawer == e) {
+				if (surface_textures[i].drawn_into) {
+					atomic_fetch_sub(&surface_targets, 1);
+				}
+				surface_textures[i].drawn_into = false;
+				surface_textures[i].drawer = NULL;
 			}
 		}
 		pthread_mutex_unlock(&surface_lock);
+		pthread_mutex_lock(&companion_lock);
+		for (unsigned i = 0; i < COMPANION_TEXTURES; i++) {
+			if (companion_textures[i].e == e) {
+				memset(&companion_textures[i], 0, sizeof(companion_textures[i]));
+			}
+		}
+		pthread_mutex_unlock(&companion_lock);
 		if (thread_current == e) {
 			hakios_gl_make_current(NULL);
 			thread_current = NULL;
+			thread_serial = 0;
 		}
 		hakios_gl_destroy(e->gl);
 		free(e);

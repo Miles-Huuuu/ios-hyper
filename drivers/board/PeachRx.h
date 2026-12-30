@@ -35,7 +35,11 @@ typedef struct {
     PeachMhiDma extra;
     unsigned active;
     uint64_t received, discarded, released;
+    unsigned rxexc_log_n;
+    uint16_t rxexc_len[8], rxexc_fc[8];
+    unsigned char rxexc_a1[8][6], rxexc_a2[8][6], rxexc_a3[8][6];
     uint64_t second_heard;               /* (HakiOS) frames of the second MAC: not the station's, so never in discarded */
+    uint64_t awdl_kept;                  /* (HakiOS) AWDL frames kept on STA pdev: excluded from BA drop watch */
     uint32_t last_register, last_value, last_descriptor[8];
     int error;
     /* (HakiOS 2026-12-06) why packets are dropped: per rule (see reap_reo), by REO error code (REO destination
@@ -60,6 +64,8 @@ typedef struct {
     /* (HakiOS) whole AWDL frames, action and data, for pk.c (it alone reads them, on the same thread) */
     struct { unsigned stamp, bytes; unsigned char data[PEACH_RX_AWDL_BYTES]; } awdl_raw[PEACH_RX_AWDL_FRAMES];
     unsigned awdl_raw_put, awdl_raw_get, awdl_raw_lost, awdl_raw_long, awdl_raw_longest;  /* long: of the lost, too long */
+    unsigned awdl_in_second, awdl_hit, awdl_miss, awdl_miss_short, awdl_miss_len, awdl_miss_fc;
+    unsigned char awdl_miss_bssid[6], awdl_miss_head[8];
     uint32_t format_last[8], format_tlv[3];
     /* (HakiOS 2026-12-08) the mpdu_start TLV (header + 120 bytes) of the A-MSDU being received, kept from its first
      * MSDU (Peach writes none for the later ones); later = later MSDUs taken with it */

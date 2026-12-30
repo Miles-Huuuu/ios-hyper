@@ -47,6 +47,7 @@ int peach_htt_setup_ring(PeachHtt *, const PeachHttRing *);
 int peach_htt_config_rx(PeachHtt *, unsigned pdev, unsigned buffer_bytes);
 /* (HakiOS) AirDrop's second MAC: everything on its channel (ring 0: the frames, 1: the status TLVs); the station's selection */
 int peach_htt_config_rx_monitor(PeachHtt *, unsigned pdev, unsigned ring);
+int peach_htt_config_rx_awdl_sta(PeachHtt *, unsigned pdev);
 int peach_htt_config_rx_station(PeachHtt *, unsigned pdev);
 extern unsigned peach_htt_native_marks; /* the vendor driver's low-watermark words for rings 1, 5, 6, 9 */
 extern unsigned peach_htt_extra_vdevs;  /* peer maps of vdevs 1-3 accepted */

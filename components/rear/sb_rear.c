@@ -26,9 +26,20 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define REAR_MODULE     "com.ioshyper.controlcenter.rear"
-#define REAR_PREFS      "/var/mobile/Library/Preferences/com.ioshyper.rear.plist"
-#define REAR_STYLE_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
+#include "rear_glyph.h"
+
+#define REAR_MODULE      "com.ioshyper.controlcenter.rear"
+#define REAR_PREFS       "/var/mobile/Library/Preferences/com.ioshyper.rear.plist"
+#define HYPEROS_MODULE   "com.ioshyper.controlcenter.hyperos"
+#define HYPEROS_CC_PREFS "/var/mobile/Library/Preferences/com.ioshyper.hyperos_cc.plist"
+#define HYPEROS_CC_DIR   "/hakios/lib/ControlCenter/Bundles"
+#define HYPEROS_CC_BNDL  "/hakios/lib/ControlCenter/Bundles/HyperOSModule.bundle"
+#define HYPEROS_REBOOT   "/hakios/bin/hakios-reboot-hyperos"
+#define RESPRING_MODULE  "com.ioshyper.controlcenter.respring"
+#define RESPRING_CC_PREFS "/var/mobile/Library/Preferences/com.ioshyper.respring_cc.plist"
+#define RESPRING_CC_BNDL "/hakios/lib/ControlCenter/Bundles/RespringModule.bundle"
+#define SHOT_NOTIFY_NAME "com.hakios.action.screenshot"
+#define REAR_STYLE_FILE  "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
 #define REAR_OPTIONS    "/var/mobile/Library/Preferences/com.ioshyper.rear.options.plist"
 #define REAR_NOTE       "/var/mobile/Library/Caches/com.ioshyper.rear.note.plist"
 #define MSG(ret, ...)   ((ret (*)(__VA_ARGS__))objc_msgSend)
@@ -106,6 +117,189 @@ kernel_has_rear(void)
 	size_t n = sizeof(v);
 
 	return sysctlbyname("kern.hakios.rear_power", &v, &n, NULL, 0) == 0;
+}
+
+/* ---- Control Center HyperOS switch module: dynamic repository discovery (works without system27.apfs rebuild) ---- */
+
+static id (*orig_cc_default_dirs)(id, SEL);
+static id (*orig_cc_allowed_list)(id, SEL);
+
+static id
+my_cc_default_dirs(id self, SEL _cmd)
+{
+	id base = orig_cc_default_dirs ? orig_cc_default_dirs(self, _cmd) : nil;
+	struct stat st;
+	BOOL hasHyper = (stat(HYPEROS_CC_BNDL, &st) == 0 && S_ISDIR(st.st_mode));
+	BOOL hasRespring = (stat(RESPRING_CC_BNDL, &st) == 0 && S_ISDIR(st.st_mode));
+	if (!hasHyper && !hasRespring) {
+		return base;
+	}
+	Class arrCls = objc_getClass("NSMutableArray");
+	Class urlCls = objc_getClass("NSURL");
+	if (arrCls == Nil || urlCls == Nil) {
+		return base;
+	}
+	id out = base != nil
+	    ? MSG(id, Class, SEL, id)(arrCls, sel_registerName("arrayWithArray:"), base)
+	    : MSG(id, Class, SEL)(arrCls, sel_registerName("array"));
+	id url = MSG(id, Class, SEL, id, BOOL)(urlCls, sel_registerName("fileURLWithPath:isDirectory:"),
+	    (id)CFSTR(HYPEROS_CC_DIR), YES);
+	if (url != nil && !MSG(BOOL, id, SEL, id)(out, sel_registerName("containsObject:"), url)) {
+		MSG(void, id, SEL, id)(out, sel_registerName("addObject:"), url);
+	}
+	return out;
+}
+
+static id
+my_cc_allowed_list(id self, SEL _cmd)
+{
+	id base = orig_cc_allowed_list ? orig_cc_allowed_list(self, _cmd) : nil;
+	struct stat st;
+	BOOL hasHyper = (stat(HYPEROS_CC_BNDL, &st) == 0 && S_ISDIR(st.st_mode));
+	BOOL hasRespring = (stat(RESPRING_CC_BNDL, &st) == 0 && S_ISDIR(st.st_mode));
+	if (!hasHyper && !hasRespring) {
+		return base;
+	}
+	id out = base;
+	if (hasHyper) {
+		id modId = (id)CFSTR(HYPEROS_MODULE);
+		if (out == nil) {
+			Class setCls = objc_getClass("NSSet");
+			out = setCls ? MSG(id, Class, SEL, id)(setCls, sel_registerName("setWithObject:"), modId) : nil;
+		} else if (!MSG(BOOL, id, SEL, id)(out, sel_registerName("containsObject:"), modId)) {
+			out = MSG(id, id, SEL, id)(out, sel_registerName("setByAddingObject:"), modId);
+		}
+	}
+	if (hasRespring) {
+		id modId = (id)CFSTR(RESPRING_MODULE);
+		if (out == nil) {
+			Class setCls = objc_getClass("NSSet");
+			out = setCls ? MSG(id, Class, SEL, id)(setCls, sel_registerName("setWithObject:"), modId) : nil;
+		} else if (!MSG(BOOL, id, SEL, id)(out, sel_registerName("containsObject:"), modId)) {
+			out = MSG(id, id, SEL, id)(out, sel_registerName("setByAddingObject:"), modId);
+		}
+	}
+	return out;
+}
+
+static void
+install_hyperos_cc_repo_hooks(void)
+{
+	Class repo = objc_getClass("CCSModuleRepository");
+	if (repo == Nil) {
+		return;
+	}
+	Method m_dirs = class_getClassMethod(repo, sel_registerName("_defaultModuleDirectories"));
+	if (m_dirs != NULL && orig_cc_default_dirs == NULL) {
+		orig_cc_default_dirs = (id (*)(id, SEL))method_setImplementation(m_dirs, (IMP)my_cc_default_dirs);
+	}
+	Method m_allow = class_getClassMethod(repo, sel_registerName("_defaultModuleIdentifierAllowedList"));
+	if (m_allow != NULL && orig_cc_allowed_list == NULL) {
+		orig_cc_allowed_list = (id (*)(id, SEL))method_setImplementation(m_allow, (IMP)my_cc_allowed_list);
+	}
+	rc_say("hyperos-cc repo hooks: dirs=%s allow=%s",
+	    orig_cc_default_dirs ? "ok" : "miss", orig_cc_allowed_list ? "ok" : "miss");
+}
+
+static void
+hyperos_cc_module(void)
+{
+	struct stat st;
+	if (stat(HYPEROS_CC_BNDL, &st) != 0 || !S_ISDIR(st.st_mode) || access(HYPEROS_REBOOT, X_OK) != 0) {
+		return;
+	}
+	Class dictCls = objc_getClass("NSMutableDictionary");
+	id path = (id)CFSTR(HYPEROS_CC_PREFS);
+	id prefs = MSG(id, Class, SEL, id)(dictCls, sel_registerName("dictionaryWithContentsOfFile:"), path);
+	if (prefs == nil) {
+		prefs = MSG(id, Class, SEL)(dictCls, sel_registerName("dictionary"));
+	}
+	id key = (id)CFSTR("ccAdded");
+	if (MSG(id, id, SEL, id)(prefs, sel_registerName("objectForKey:"), key) != nil) {
+		return; /* respect user's arrangement once added */
+	}
+	Class cls = objc_getClass("CCSModuleSettingsProvider");
+	id provider = cls ? MSG(id, Class, SEL)(cls, sel_registerName("sharedProvider")) : nil;
+	if (provider == nil) {
+		return;
+	}
+	id list = MSG(id, id, SEL)(provider, sel_registerName("orderedUserEnabledModuleIdentifiers"));
+	if (list == nil) {
+		return;
+	}
+	id ours = (id)CFSTR(HYPEROS_MODULE);
+	if (!MSG(BOOL, id, SEL, id)(list, sel_registerName("containsObject:"), ours)) {
+		id changed = MSG(id, id, SEL)(list, sel_registerName("mutableCopy"));
+		unsigned long at = MSG(unsigned long, id, SEL)(list, sel_registerName("count"));
+		MSG(void, id, SEL, id, unsigned long)(changed, sel_registerName("insertObject:atIndex:"), ours, at);
+		MSG(void, id, SEL, id)(provider, sel_registerName("setAndSaveOrderedUserEnabledModuleIdentifiers:"), changed);
+		MSG(void, id, SEL)(changed, sel_registerName("release"));
+		rc_say("the HyperOS switch button added to Control Center (place %lu)", at);
+	}
+	MSG(void, id, SEL, id, id)(prefs, sel_registerName("setObject:forKey:"), (id)kCFBooleanTrue, key);
+	MSG(BOOL, id, SEL, id, BOOL)(prefs, sel_registerName("writeToFile:atomically:"), path, YES);
+}
+
+static void
+respring_cc_module(void)
+{
+	struct stat st;
+	if (stat(RESPRING_CC_BNDL, &st) != 0 || !S_ISDIR(st.st_mode)) {
+		return;
+	}
+	Class dictCls = objc_getClass("NSMutableDictionary");
+	id path = (id)CFSTR(RESPRING_CC_PREFS);
+	id prefs = MSG(id, Class, SEL, id)(dictCls, sel_registerName("dictionaryWithContentsOfFile:"), path);
+	if (prefs == nil) {
+		prefs = MSG(id, Class, SEL)(dictCls, sel_registerName("dictionary"));
+	}
+	id key = (id)CFSTR("ccAdded");
+	if (MSG(id, id, SEL, id)(prefs, sel_registerName("objectForKey:"), key) != nil) {
+		return;
+	}
+	Class cls = objc_getClass("CCSModuleSettingsProvider");
+	id provider = cls ? MSG(id, Class, SEL)(cls, sel_registerName("sharedProvider")) : nil;
+	if (provider == nil) {
+		return;
+	}
+	id list = MSG(id, id, SEL)(provider, sel_registerName("orderedUserEnabledModuleIdentifiers"));
+	if (list == nil) {
+		return;
+	}
+	id ours = (id)CFSTR(RESPRING_MODULE);
+	if (!MSG(BOOL, id, SEL, id)(list, sel_registerName("containsObject:"), ours)) {
+		id changed = MSG(id, id, SEL)(list, sel_registerName("mutableCopy"));
+		unsigned long at = MSG(unsigned long, id, SEL)(list, sel_registerName("count"));
+		MSG(void, id, SEL, id, unsigned long)(changed, sel_registerName("insertObject:atIndex:"), ours, at);
+		MSG(void, id, SEL, id)(provider, sel_registerName("setAndSaveOrderedUserEnabledModuleIdentifiers:"), changed);
+		MSG(void, id, SEL)(changed, sel_registerName("release"));
+		rc_say("the Respring button added to Control Center (place %lu)", at);
+	}
+	MSG(void, id, SEL, id, id)(prefs, sel_registerName("setObject:forKey:"), (id)kCFBooleanTrue, key);
+	MSG(BOOL, id, SEL, id, BOOL)(prefs, sel_registerName("writeToFile:atomically:"), path, YES);
+}
+
+static void
+watch_screenshot_shortcut(void)
+{
+	static int shot_token = -1;
+	if (shot_token != -1) {
+		return;
+	}
+	if (notify_register_dispatch(SHOT_NOTIFY_NAME, &shot_token, dispatch_get_main_queue(), ^(int token) {
+		(void)token;
+		Class appCls = objc_getClass("UIApplication");
+		id sb = appCls ? MSG(id, Class, SEL)(appCls, sel_registerName("sharedApplication")) : nil;
+		SEL shot = sel_registerName("takeScreenshot");
+		if (sb != nil && MSG(BOOL, id, SEL, SEL)(sb, sel_registerName("respondsToSelector:"), shot)) {
+			rc_say("screenshot shortcut -> takeScreenshot");
+			MSG(void, id, SEL)(sb, shot);
+		} else {
+			rc_say("screenshot shortcut: takeScreenshot unavailable");
+		}
+	}) == NOTIFY_STATUS_OK) {
+		rc_say("watching %s", SHOT_NOTIFY_NAME);
+	}
 }
 
 static void
@@ -265,6 +459,56 @@ watch_notifications(void)
 	method_setImplementation(m, (IMP)my_post);
 }
 
+/* ---- the button's picture ----
+ * The button itself comes with the system image, which an update of ours does not write: a new picture is given to it here. */
+
+static void (*original_glyph[2])(id, SEL, id);
+
+static id
+our_glyph(id button, id theirs)
+{
+	const double scale = 3;
+	CGImageRef drawn;
+	id image;
+
+	if (theirs == nil || strcmp(object_getClassName(button), "HKRearViewController") != 0 || (drawn = rear_glyph_image(scale)) == NULL) {
+		return theirs;
+	}
+	image = MSG(id, Class, SEL, CGImageRef, double, long)(objc_getClass("UIImage"), sel_registerName("imageWithCGImage:scale:orientation:"), drawn, scale, 0);
+	CGImageRelease(drawn);
+	image = MSG(id, id, SEL, long)(image, sel_registerName("imageWithRenderingMode:"), 2 /* a template */);
+	return image != nil ? image : theirs;
+}
+
+static void
+my_glyph(id self, SEL selector, id image)
+{
+	original_glyph[0](self, selector, our_glyph(self, image));
+}
+
+static void
+my_selected_glyph(id self, SEL selector, id image)
+{
+	original_glyph[1](self, selector, our_glyph(self, image));
+}
+
+static BOOL
+draw_the_button(void)
+{
+	Class cls = objc_getClass("CCUIButtonModuleViewController");
+	Method off = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("setGlyphImage:")) : NULL;
+	Method on = cls != Nil ? class_getInstanceMethod(cls, sel_registerName("setSelectedGlyphImage:")) : NULL;
+
+	if (off == NULL || on == NULL) {
+		return NO;
+	}
+	original_glyph[0] = (void (*)(id, SEL, id))method_getImplementation(off);
+	original_glyph[1] = (void (*)(id, SEL, id))method_getImplementation(on);
+	method_setImplementation(off, (IMP)my_glyph);
+	method_setImplementation(on, (IMP)my_selected_glyph);
+	return YES;
+}
+
 __attribute__((constructor))
 static void
 hakios_sb_rear_init(void)
@@ -272,8 +516,15 @@ hakios_sb_rear_init(void)
 	if (strcmp(getprogname(), "SpringBoard") != 0) {
 		return;
 	}
+	install_hyperos_cc_repo_hooks();
+	BOOL drawn = draw_the_button();         /* (before Control Center makes its buttons) */
 	/* (never at constructor time: SpringBoard's frameworks are not up yet; 16.5 did it from its own init, later) */
 	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+		install_hyperos_cc_repo_hooks();
+		rc_say("the button's picture: %s", drawn || draw_the_button() ? "ours" : "no CCUIButtonModuleViewController");
+		hyperos_cc_module();
+		respring_cc_module();
+		watch_screenshot_shortcut();
 		if (kernel_has_rear()) {
 			rear_cc_module();
 			start_style_sync();

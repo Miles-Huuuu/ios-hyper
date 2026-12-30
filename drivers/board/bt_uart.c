@@ -820,8 +820,46 @@ version_event(const uint8_t *event, unsigned length)
 	return true;
 }
 
+static bool tx_lost;             /* controller_send() failed once; stop touching TX to avoid 2s timeout loops */
 static bool asleep;              /* the controller said 0xfe last (in-band sleep, with the PERI core patched) */
 static unsigned passed_packets, passed_bytes;   /* what was no event, passed over while one was waited for */
+
+/*
+ * Send a single IBS wake/ack byte (0xfd / 0xfc) while the controller's CTS may be high (asleep).
+ * Temporarily masks hardware CTS flow control for this 1-byte pulse with a 50 ms cap, then restores CTS/RTS.
+ */
+static bool
+transmit_wake_byte(uint8_t byte)
+{
+	uint32_t saved_cts = rd(SE(0x25c));
+	bool ok = false;
+
+	wr(SE(0x25c), 2);
+	wr(SE(0x618), 0xffffffff);
+	wr(SE(0x270), 1);
+	wr(SE(0x600), START);
+	wr(SE(0x700), (uint32_t)byte);
+	for (uint32_t waited = 0; waited < 50000;) {
+		uint32_t status = rd(SE(0x610));
+
+		if (status & M_ERRORS) {
+			break;
+		}
+		if (status & M_DONE) {
+			wr(SE(0x618), status);
+			ok = true;
+			break;
+		}
+		drain();
+		sleep_us(100);
+		waited += 100;
+	}
+	if (!ok) {
+		(void)transmit_failed();
+	}
+	wr(SE(0x25c), saved_cts);
+	return ok;
+}
 
 /* In-band sleep's bytes: 0xfd, the controller asks leave to send (answered 0xfc); 0xfe, it sleeps; 0xfc, its answer. true when
  * BYTE was one. (The configuration turns in-band sleep off; before it, and after a reset, the controller may still ask.) */
@@ -830,8 +868,16 @@ in_band_sleep(uint8_t byte)
 {
 	static const uint8_t ack = 0xfc;
 
-	if (byte == 0xfd) {
-		(void)transmit(&ack, 1);
+	if (byte == 0xfd && !tx_lost) {
+		for (unsigned w = 0; w < 20 && gpio_get(W->uart_pins[0]) != 0; w++) {
+			drain();
+			sleep_us(500);
+		}
+		if (gpio_get(W->uart_pins[0]) != 0) {
+			(void)transmit_wake_byte(ack);
+		} else {
+			(void)transmit(&ack, 1);
+		}
 	}
 	if (byte >= 0xfc && byte <= 0xfe) {
 		asleep = byte == 0xfe;
@@ -1341,7 +1387,10 @@ peri_wake(void)
 	uint64_t until = now_us() + 200000;
 	uint8_t byte;
 
-	if (!peri_loaded || !transmit(&wake, 1)) {
+	if (!peri_loaded || tx_lost) {
+		return;
+	}
+	if (!(gpio_get(W->uart_pins[0]) != 0 ? transmit_wake_byte(wake) : transmit(&wake, 1))) {
 		return;
 	}
 	while (receive_byte(&byte, until)) {
@@ -1349,7 +1398,11 @@ peri_wake(void)
 			return;
 		}
 		if (byte == 0xfd) {
-			(void)transmit(&leave, 1);
+			if (gpio_get(W->uart_pins[0]) != 0) {
+				(void)transmit_wake_byte(leave);
+			} else {
+				(void)transmit(&leave, 1);
+			}
 		}
 	}
 }
@@ -1421,7 +1474,36 @@ bt_cleanup(void)
  * Once a packet has gone out in part, the controller takes what comes next for the rest of it: its framing is lost, and
  * nothing more is sent to it (Bluetooth stops until a restart) rather than commands it would read wrong.
  */
-static bool tx_lost;
+
+/*
+ * Lossless runtime IBS wake for controller_send(): never consumes bytes from the RX FIFO or rx_kept[],
+ * so real H4 events/ACL packets already arriving are never dropped. Sends 0xfd and waits for hardware
+ * CTS to drop (draining incoming bytes into rx_kept[]), relying on controller_receive()'s in_band_sleep()
+ * to filter the controller's 0xfc reply in-stream.
+ */
+static bool
+peri_wake_runtime(void)
+{
+	static const uint8_t wake = 0xfd;
+	uint64_t until;
+
+	if (!peri_loaded || tx_lost) {
+		return true;
+	}
+	if (!(gpio_get(W->uart_pins[0]) != 0 ? transmit_wake_byte(wake) : transmit(&wake, 1))) {
+		return false;
+	}
+	until = now_us() + 200000;
+	while (gpio_get(W->uart_pins[0]) != 0 && now_us() < until) {
+		drain();
+		sleep_us(500);
+	}
+	if (gpio_get(W->uart_pins[0]) == 0) {
+		drain();
+		return true;
+	}
+	return false;
+}
 
 static int
 controller_send(const uint8_t *h4, unsigned length)
@@ -1429,14 +1511,52 @@ controller_send(const uint8_t *h4, unsigned length)
 	if (tx_lost) {
 		return EIO;
 	}
-	if (peri_loaded && asleep) {
-		peri_wake();
-		asleep = false;
+	if (peri_loaded) {
+		bool need_wake = asleep || gpio_get(W->uart_pins[0]) != 0;
+
+		if (need_wake) {
+			bool cts_was_high = gpio_get(W->uart_pins[0]) != 0;
+
+			for (unsigned attempt = 0; attempt < 3; attempt++) {
+				if (peri_wake_runtime() && gpio_get(W->uart_pins[0]) == 0) {
+					break;
+				}
+				drain();
+				sleep_us(5000);
+			}
+			/* Give the chip's UART clocks a brief settle window when waking from 0xfe with CTS already low. */
+			if (asleep && !cts_was_high) {
+				drain();
+				sleep_us(2000);
+				drain();
+			}
+			asleep = false;
+		}
+		/* Wait out transient WCN7850 Wi-Fi/BT coex CTS pauses BEFORE touching SE(0x600) so zero
+		 * partial H4 bytes go out on the wire and Bluetooth never permanently dies. */
+		if (gpio_get(W->uart_pins[0]) != 0) {
+			static unsigned cts_pause_logs;
+			unsigned waited_ms = 0;
+
+			for (unsigned w = 0; w < 400 && gpio_get(W->uart_pins[0]) != 0; w++) {
+				if (w > 0 && (w % 50) == 0) {
+					(void)peri_wake_runtime();
+				}
+				drain();
+				sleep_us(5000);
+				waited_ms += 5;
+			}
+			if (cts_pause_logs++ < 16) {
+				hakios_say("bt-uart: pre-TX CTS pause waited %u ms (CTS now %u, rx_kept %u)\n",
+				    waited_ms, gpio_get(W->uart_pins[0]), rx_kept_count);
+			}
+		}
 	}
 	if (!transmit(h4, length)) {
 		tx_lost = true;
-		hakios_say("bt-uart: a packet of %u bytes went out in part, or not at all: the controller is out of step with "
-		    "what would follow, and is sent nothing more\n", length);
+		hakios_say("bt-uart: a packet of %u bytes went out in part, or not at all (CTS %u, asleep %u, rx_kept %u): "
+		    "the controller is out of step with what would follow, and is sent nothing more\n",
+		    length, gpio_get(W->uart_pins[0]), asleep ? 1u : 0u, rx_kept_count);
 		return EIO;
 	}
 	return 0;

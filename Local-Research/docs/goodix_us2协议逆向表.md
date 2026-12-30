@@ -123,12 +123,23 @@ struct gf_qsee_envelope {
 
 ---
 
-## 六、Stage 1 完成度与 Stage 2 起步点
+## 六、Stage 1–3 完成度与下一步
 
-- **已完成**：
+- **已完成（Stage 1 逆向）**：
   - TA 名 `gfus_v1`、目录 `/vendor/firmware_mnt/image`、共享缓冲 `0x1000`
   - 64 B `QSEECom_send_modified_cmd` 信封与 `cmd_buf_offset = 0x20`
+  - `CQSEEComCompatAppLoader` `OP_SEND (op=0, counts=0x0424)` 精确 10 参数布局：
+    - `bi[0] = req (64B)`, `bi[1] = resp (64B)`, `bi[2] = offsets[4] ({0x20,0,0,0})`, `bi[3] = is_64bit (4B)`
+    - `bo[0] = req (64B)`, `bo[1] = resp (64B)`, `oi[0] = dma_buf_region_handle`, `oi[1..3] = OBJ_NULL`
+  - `libgf_hal.so` 只读/初始化命令表：
+    - `startTap`: `target=1000 (0x3e8)`, `cmd_id=10`, `len=0x120 (288 B)`
+    - `Algo::init`: `target=1001 (0x3e9)`, `cmd_id=0`, `len=0x28 (40 B)`
+    - `SensorDetector::init`: `target=1002 (0x3ea)`, `cmd_id=0`, `len=0x28 (40 B)`
+    - `spiTest`: `target=1003 (0x3eb)`, `cmd_id=3`, `len=0xbc (188 B)`, 结果 `uint32_t` 在 `+0x20`
+    - `getVersion`: `target=1010 (0x3f2)`, `cmd_id=105`, `len=0x1f0 (496 B)`
   - 全部 16 条 `/dev/xiaomi-fp` `ioctl`（`'g'`）
   - `libQSEEComAPI.so` 基于 MINK/`smcinvoke` + `CListenerCBO`（非 `/dev/qseecom`）
-- **Stage 2 最小安全动作（下一步）**：
-  - 在 `drivers/board/` 新增默认关闭（`smci_probe=1`，默认 `0`）、**绝对只读（零 TA 启动写入、零 RPMB 操作）**的 `SCM_IS_CALL_AVAILABLE` 服务号探测模块，实机确认 SM8850 TrustZone `smcinvoke` 精确 SCM 调用号与可用性。
+- **已完成（Stage 2b 真机实测）**：
+  - `gfus_probe=2` 真机实测 `loadFromRegion(gfus_v1) SUCCEEDED (obj=14 rpmb_blk=0 fs_blk=0 time=0)`（2026-12-28 日志 `L967`）。
+- **已编写待真机验证（Stage 3 只读握手）**：
+  - `drivers/board/qtee_sm8850_core.h` & `qtee_sm8850.c` 新增显式 `gfus_probe=3`（默认关闭；RPMB/`persist` 写入继续硬拦截，不触碰 `pmh0101_l9`），依次发送 `startTap(1000/10)`、`getVersion(1010/105)`、`spiTest(1003/3)`，结果写入 `kern.hakios.gfus_*` 只读 sysctl 与内核日志。

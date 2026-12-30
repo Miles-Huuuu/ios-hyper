@@ -67,7 +67,7 @@ enum {
 #define kAKSLockStateDisabled   3
 
 static uint64_t gAKSLogged[4];          /* selectors already reported */
-static bool     gAKSNotifyState;
+static bool     gAKSNotifyState = true; /* passcode-less device: unlocked since boot */
 
 /* Append SEQUENCE { UTF8String key, INTEGER value } for a value below 128; returns the new length. */
 static size_t

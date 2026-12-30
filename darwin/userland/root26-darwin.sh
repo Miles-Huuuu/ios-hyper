@@ -108,10 +108,26 @@ pac_strip "$OBJ/hakios-reboot-hyperos"
 $DYN -o "$OBJ/hakios-usbmuxd" "$RN/../components/usb/hakios_usbmuxd.c"
 pac_strip "$OBJ/hakios-usbmuxd"
 "$LDID" -S "$OBJ/hakios-usbmuxd"
+# (popsicle) SM8850 QUP1 SE0 infrared CLI (/dev/hakios-ir); signed unsandboxed so Settings > Xiaomi can spawn it
+$DYN -o "$OBJ/irtool" "$RN/../components/ir/irtool.c"
+pac_strip "$OBJ/irtool"
+"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/irtool"
+# (popsicle) setuid-root on-device diagnostic collector (Fingerprint / IR / 2FA / AWDL / CarPlay)
+$DYN -I"$RN/../include" -o "$OBJ/hakios-diag" "$RN/../components/debug/hakios_diag.c"
+pac_strip "$OBJ/hakios-diag"
+"$LDID" -S"$RN/../components/switch-os/ios/entitlements.plist" "$OBJ/hakios-diag"
 # ... and Control Center's Rear Display button (components/rear/rear_module.m), a module bundle
 $DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
 	-framework ControlCenterUIKit -o "$OBJ/RearDisplayModule" "$RN/../components/rear/rear_module.m"
 pac_strip "$OBJ/RearDisplayModule"
+# ... and Control Center's one-tap Switch to HyperOS button (components/switch-os/ios/hyperos_cc_module.m)
+$DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -F"$SDK/System/Library/PrivateFrameworks" \
+	-framework ControlCenterUIKit -o "$OBJ/HyperOSModule" "$RN/../components/switch-os/ios/hyperos_cc_module.m"
+pac_strip "$OBJ/HyperOSModule"
+# ... and Control Center's one-tap Respring button (components/rear/respring_module.m)
+$DYN -fobjc-arc -bundle -framework UIKit -framework CoreGraphics -framework QuartzCore -F"$SDK/System/Library/PrivateFrameworks" \
+	-framework ControlCenterUIKit -o "$OBJ/RespringModule" "$RN/../components/rear/respring_module.m"
+pac_strip "$OBJ/RespringModule"
 
 # --- the tree ----------------------------------------------------------------------------------------
 rm -rf "$T"
@@ -142,8 +158,37 @@ chmod 4755 "$T/bin/hakios-reboot-hyperos"
 cp "$OBJ/icloud_label" "$T/bin/icloud_label"
 cp "$OBJ/hakios-usbmuxd" "$T/bin/hakios-usbmuxd"
 chmod 755 "$T/bin/hakios-usbmuxd"
+cp "$OBJ/irtool" "$T/bin/irtool"
+chmod 755 "$T/bin/irtool"
+cp "$OBJ/hakios-diag" "$T/bin/hakios-diag"
+chmod 4755 "$T/bin/hakios-diag"
 [ -f "$OBJ/redwood_anisetted" ] && cp "$OBJ/redwood_anisetted" "$T/bin/redwood_anisetted" && chmod 755 "$T/bin/redwood_anisetted"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
+[ -f "$OBJ/redwood_nacd" ] && cp "$OBJ/redwood_nacd" "$T/bin/redwood_nacd" && chmod 755 "$T/bin/redwood_nacd"
+cat > "$T/bin/nacd-keepalive.sh" <<'NACDSH'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 4
+tries=0
+BIN=/hakios/bin/redwood_nacd
+[ -x "$BIN" ] || BIN=/private/var/hakios_sapd/redwood_nacd
+[ -x "$BIN" ] || BIN=/private/var/tmp/redwood_nacd
+while [ $tries -lt 10 ]; do
+	echo "[nacd] starting (try $tries)" > /dev/console 2>/dev/null || true
+	if [ ! -x "$BIN" ]; then
+		echo "[nacd] $BIN missing" > /dev/console 2>/dev/null || true
+		tries=$((tries + 1))
+		sleep 8
+		continue
+	fi
+	"$BIN" >> /var/nacd.log 2>&1
+	rc=$?
+	echo "[nacd] exited rc=$rc" > /dev/console 2>/dev/null || true
+	tries=$((tries + 1))
+	sleep 8
+done
+NACDSH
+chmod 755 "$T/bin/nacd-keepalive.sh"
 cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
 #!/var/jb/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
@@ -162,6 +207,12 @@ chmod 755 "$T/bin/anisetted-keepalive.sh"
 mkdir -p "$T/lib/RearDisplayModule.bundle"
 cp "$OBJ/RearDisplayModule" "$T/lib/RearDisplayModule.bundle/RearDisplayModule"
 python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.rear','CFBundleName':'RearDisplayModule','CFBundleDisplayName':'Rear Display','CFBundleExecutable':'RearDisplayModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKRearModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/RearDisplayModule.bundle/Info.plist"
+mkdir -p "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle"
+cp "$OBJ/HyperOSModule" "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle/HyperOSModule"
+python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.hyperos','CFBundleName':'HyperOSModule','CFBundleDisplayName':'澎湃 OS','CFBundleExecutable':'HyperOSModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKHyperOSModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/ControlCenter/Bundles/HyperOSModule.bundle/Info.plist"
+mkdir -p "$T/lib/ControlCenter/Bundles/RespringModule.bundle"
+cp "$OBJ/RespringModule" "$T/lib/ControlCenter/Bundles/RespringModule.bundle/RespringModule"
+python3 -c "import plistlib,sys; plistlib.dump({'CFBundleIdentifier':'com.ioshyper.controlcenter.respring','CFBundleName':'RespringModule','CFBundleDisplayName':'注销','CFBundleExecutable':'RespringModule','CFBundlePackageType':'BNDL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':'1','CFBundleSupportedPlatforms':['iPhoneOS'],'MinimumOSVersion':'16.0','NSPrincipalClass':'HKRespringModule','UIDeviceFamily':[1]}, open(sys.argv[1],'wb'), fmt=plistlib.FMT_BINARY)" "$T/lib/ControlCenter/Bundles/RespringModule.bundle/Info.plist"
 # the SSH server and its shell, when darwin/userland/ssh.sh has built them (rc.jobs.ssh starts the server); the keys of
 # this machine's ../ssh/ with them, unless SHARE=1 (an image for somebody else: no host key of ours in it). dropbear
 # refuses keys whose file or directory anyone but their owner may write: 600 and 700
@@ -225,6 +276,13 @@ printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\
 	printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
 done >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
+printf 'd\t755\t501\t501\t/private/var/mobile/Library/Spotlight\nd\t755\t501\t501\t/private/var/mobile/Library/Spotlight/CoreSpotlight\nd\t755\t501\t501\t/private/var/mobile/Library/Spotlight/CoreSpotlight/NSFileProtectionCompleteUntilFirstUserAuthentication\n' >> "$T/etc/var.skel"
+# Stage Spotlight zh_Hans query models under /hakios/share/ so Chinese Settings/Spotlight search works without reflashing system27.apfs
+ZH_HANS_SR="$IOS/rootfs/System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_zh_Hans.bundle"
+if [ -d "$ZH_HANS_SR" ]; then
+	mkdir -p "$T/share"
+	cp -R "$ZH_HANS_SR" "$T/share/RequiredAssets_zh_Hans.bundle"
+fi
 # (2026-11-25) metal2vulkan's shader and pipeline cache (HakiosMetalCA.m: native_bridge_metal_open): the window server is the
 # user mobile and cannot make a directory in /private/var/db, so the cache went to /private/var/tmp, which launchd's
 # dirs_cleaner empties at every boot: 380 pipelines, 9 s of compiling on the window server's path, at every boot
@@ -245,14 +303,16 @@ cat > "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-tweakprefs.dylib Preferences
 /hakios/lib/libhakios-sirilook.dylib SpringBoard Preferences Siri SystemVoiceAssistant
 /hakios/lib/libhakios-sirilook-settings.dylib Preferences
+/hakios/lib/libhakios-eligibility.dylib eligibilityd modelcatalogd generativeexperiencesd intelligenceflowd Preferences
 /hakios/lib/libhakios-storagepage.dylib Preferences
 /hakios/lib/libhakios-airpods.dylib sharingd HeadphoneProxService SharingViewService
 /hakios/lib/libhakios-passcode.dylib SpringBoard Preferences
 /hakios/lib/libhakios-faceid.dylib SpringBoard Preferences
-/hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences
+/hakios/lib/libhakios-iconagent.dylib iconservicesagent Preferences CarPlay
 /hakios/lib/libhakios-statusbar.dylib @apps
 /hakios/lib/libhakios-tweaks.dylib Sileo @apps /var/jb/Applications/ /jb-rw/procursus/Applications/
 /hakios/lib/libhakios-edgeback.dylib SpringBoard
+/hakios/lib/libhakios-sbstyle.dylib SpringBoard
 /hakios/lib/libhakios-edgeback-app.dylib Preferences @apps /var/jb/Applications/ /jb-rw/procursus/Applications/ /var/containers/Bundle/Application/
 /hakios/lib/libhakios-app.dylib Sileo
 /hakios/lib/libhakios-sms.dylib imagent MessagesBlastDoorService UnknownSendersBlastDoorService MobileSMS
@@ -687,7 +747,12 @@ echo "/hakios/lib/libhakios-snapformat.dylib PosterBoard Preferences SpringBoard
 echo "/hakios/lib/libhakios-weather-xr.dylib Weather" >> $T/etc/inject.conf
 # (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:
 # components/wallpaper/inject_heicpng.c)
-echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider PhotosPicker com.apple.photos.ImageConversionService PhotosFileProvider" >> $T/etc/inject.conf
+# CoreImage .scube 3D LUT + Photo/Video .metallib are now kept natively in system27.apfs
+# (select-system.py WHOLE_MODELS + mkimage26.py PortraitFilters). Keep lightweight
+# libhakios-photoluts.dylib as a zero-overhead fallback/diagnostic safety net without
+# duplicating ~1.5 MB of .scube/.metallib assets inside boot_b.img.
+echo "/hakios/lib/libhakios-photoluts.dylib Photos Camera PhotosPosterProvider PhotosFileProvider com.apple.photos.ImageConversionService" >> $T/etc/inject.conf
 [ "${POSTERHOST:-1}" = 0 ] || echo "/hakios/lib/libhakios-posterhost.dylib Preferences SpringBoard PosterBoard" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
 echo "/hakios/lib/libhakios-wallpaper.dylib CollectionsPoster" >> $T/etc/inject.conf
@@ -706,7 +771,7 @@ echo "/hakios/lib/libhakios-spaceidle.dylib spaceattributiond" >> $T/etc/inject.
 # (2026-12-01) software H.264/HEVC for VideoToolbox (FFmpeg, components/video/src/videodec.c) where video is decoded
 # (2026-12-21) + replayd: the H.264 encoder screen recordings are written with (vtparavirt.c, openh264)
 # (2026-12-26) + cameracaptured: Camera's videos, by the same encoder
-echo "/hakios/lib/libhakios-videodec.dylib mediaplaybackd videocodecd mediaparserd com.apple.WebKit.GPU com.apple.WebKit.WebContent Photos assetsd photoanalysisd mediaanalysisd replayd cameracaptured" >> $T/etc/inject.conf
+echo "/hakios/lib/libhakios-videodec.dylib mediaplaybackd videocodecd mediaparserd com.apple.WebKit.GPU com.apple.WebKit.WebContent Photos assetsd photoanalysisd mediaanalysisd replayd cameracaptured airplayd CarPlay avconferenced" >> $T/etc/inject.conf
 # cameracaptured, iOS 27's camera daemon: the flashlight's server given the kernel's flashlight (src:
 # components/camera/src/inject_capture.c). It does nothing where the kernel has none (boot-arg torch=3).
 # After videodec: this one registers an encoder, and VideoToolbox then asks once, for good, whether videodec's bridge is there.
@@ -775,14 +840,14 @@ cat >> "$T/etc/inject.conf" <<'CONF'
 /hakios/lib/libhakios-sirittsd.dylib sirittsd
 /hakios/lib/libhakios-screentime.dylib ScreenTimeAgent UsageTrackingAgent
 /hakios/lib/libhakios-calls.dylib callservicesd InCallService MobilePhone SpringBoard
-/hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph
+/hakios/lib/libhakios-spotlight.dylib spotlightknowledged spotlightknowledged.updater spotlightknowledged.graph searchd CoreSpotlightService com.apple.spotlight.IndexAgent Spotlight Preferences
 /hakios/lib/libhakios-audiotune.dylib audiomxd
 CONF
 # (icloud port from nx789j) real Apple ID / iCloud / GSA / CloudKit / standalone APNs + mobileactivationd hooks, when the
 # build has libhakios-icloud.dylib (it is not built from this repository); without it, the Apple account library as before
 if [ -f "$OBJ/libhakios-icloud.dylib" ] || [ -f "$T/lib/libhakios-icloud.dylib" ]; then
 	[ -f "$T/lib/libhakios-icloud.dylib" ] || cp "$OBJ/libhakios-icloud.dylib" "$T/lib/libhakios-icloud.dylib"
-	echo "/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> $T/etc/inject.conf
+	echo "/hakios/lib/libhakios-icloud.dylib mobileactivationd akd accountsd appleaccountd Preferences cdpd cloudd bird cloudphotod photolibraryd dataaccessd calaccessd com.apple.sbd ProtectedCloudKeySyncing apsd ind familycircled icloudsubscriptionoptimizerd icloudwebd" >> $T/etc/inject.conf
 else
 	echo "/hakios/lib/libhakios-appleaccount.dylib appleaccountd" >> $T/etc/inject.conf
 fi
@@ -923,6 +988,24 @@ with open(sys.argv[2], 'wb') as f:
 PY
 	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.airplayd.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  AirPlay: airplayd with its sound plug-in"
+fi
+# (CarPlay / AirPlay AVC screen mirroring) avconferenced: binary already in system27.apfs,
+# plist omitted from jobs26; KeepAlive=False (on-demand only via MachServices).
+if [ -f "$S/rootfs/System/Library/LaunchDaemons/com.apple.avconferenced.plist" ]; then
+	python3 - "$S/rootfs/System/Library/LaunchDaemons/com.apple.avconferenced.plist" "$T/LaunchDaemons/com.apple.avconferenced.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], 'rb') as f:
+    job = plistlib.load(f)
+if isinstance(job.get('MachServices'), dict):
+    job['MachServices'] = {name: True for name in job['MachServices']}
+job.pop('LaunchEvents', None)
+job['KeepAlive'] = False
+job['ThrottleInterval'] = 20
+with open(sys.argv[2], 'wb') as f:
+    plistlib.dump(job, f)
+PY
+	{ echo "/hakios/bin/jbsetup job /hakios/LaunchDaemons/com.apple.avconferenced.plist &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	echo "  AVConference: com.apple.avconferenced registered via jbsetup job (on-demand)"
 fi
 # ScreenTimeAgent: enabled by default together with libhakios-screentime.dylib, which stops the
 # DMFConnection -> com.apple.dmd busy reconnect loop (dropping CPU from ~98% to 0.0%).
@@ -1098,8 +1181,12 @@ if [ -f "$SEED" ]; then
 	chmod 0644 "$CONF" 2>/dev/null || true
 	echo "hakios: nac-bridge-init: armed temporary LAN NAC bridge for initial iCloud login" > /dev/console 2>/dev/null || true
 elif [ -f "$CONF" ]; then
-	rm -f "$CONF"
-	echo "hakios: nac-bridge-init: removed temporary nac_signer.conf (standalone mode)" > /dev/console 2>/dev/null || true
+	if grep -q "managed-by: redwood_nacd" "$CONF" 2>/dev/null; then
+		echo "hakios: nac-bridge-init: keeping redwood_nacd managed nac_signer.conf" > /dev/console 2>/dev/null || true
+	else
+		rm -f "$CONF"
+		echo "hakios: nac-bridge-init: removed temporary nac_signer.conf (standalone mode)" > /dev/console 2>/dev/null || true
+	fi
 fi
 NACSH
 chmod 755 "$T/bin/nac-bridge-init.sh"
@@ -1122,7 +1209,40 @@ done
 echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResourceBundles caches (accounts untouched)" > /dev/console 2>/dev/null || true
 SLRST
 chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+cat > "$T/bin/siri-plugin-list.sh" <<'SIRIPL'
+#!/var/jb/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+# Siri keeps lists of its plug-ins and makes them again only when iOS's version changes. Lists made while the system
+# had no plug-ins stay that way for good: Siri then answers questions but can't set a timer or open an app. A list that
+# lacks a plug-in the system has is removed here, before Siri starts, and Siri makes it again.
+P=/System/Library/Assistant
+C=/private/var/mobile/Library/Caches
+check() { # the list, the plug-in's file in the system, its name in the list
+	[ -d "$P/$2" ] && [ -f "$C/$1" ] || return 0
+	grep -q "$3" "$C/$1"
+	[ $? -eq 1 ] || return 0
+	rm -f "$C/$1" && echo "hakios: siri: an outdated plug-in list was removed: $1" > /dev/console 2>/dev/null
+}
+check com.apple.siri.conversationhandlercache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.transformationplugincache.plist FlowDelegatePlugins/TimerFlowDelegatePlugin.bundle TimerFlowDelegatePlugin
+check com.apple.siri.bundleservicecache.plist Plugins/Applications.assistantBundle Applications.assistantBundle
+exit 0
+SIRIPL
+chmod 755 "$T/bin/siri-plugin-list.sh"
+cat > "$T/bin/fpdec-scan.sh" <<'FPDECSH'
+#!/hakios/bin/sh
+export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/hakios/bin:/usr/bin:/bin:/usr/sbin:/sbin
+sleep 6
+mkdir -p /var/log
+if [ -c /dev/hakios_fp ] && [ -x /hakios/bin/redwood_fpdec ]; then
+	/hakios/bin/redwood_fpdec --scan-installed \
+		--apps-root /private/var/containers/Bundle/Application \
+		--cred-dir /private/var/hakios/fairplay \
+		--kernel-register --no-resign --json >> /var/log/redwood_fpdec.log 2>&1
+fi
+FPDECSH
+chmod 755 "$T/bin/fpdec-scan.sh"
+{ echo "/var/jb/bin/sh /hakios/bin/siri-plugin-list.sh"; echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/var/jb/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then

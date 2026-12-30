@@ -123,7 +123,7 @@ awdl_send_verdict(int acked, unsigned try, uint64_t now, unsigned takes, uint64_
  * each but the last padded to 4 bytes.
  */
 #define AWDL_JOIN_MOST  8u              /* packets */
-#define AWDL_JOIN_ROOM  3328u           /* bytes; Apple's own reach 3,104 */
+#define AWDL_JOIN_ROOM  2048u           /* (r54) capped from 3328 to avoid 3088B WMI mgmt TX silent stalls */
 #define AWDL_JOIN_PLAIN 2048u           /* what was sent in one piece before this: the second try */
 #define AWDL_JOIN_HEAD  26u             /* the 802.11 header with its QoS field */
 

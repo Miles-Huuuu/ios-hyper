@@ -292,6 +292,7 @@ void awdl_core_set_infra(struct awdl_core *c, uint16_t infra_mhz, uint64_t now);
 uint8_t switch_awdl_core_home_trial(struct awdl_core *c, int enable, uint64_t now);
 #endif
 void switch_awdl_core_set_channels(struct awdl_core *c, uint16_t mask, uint64_t now);
+void switch_awdl_core_clear_sequence(struct awdl_core *c, uint64_t now);
 void switch_awdl_core_set_traffic(struct awdl_core *c, int active, uint64_t now);
 void switch_awdl_core_fw_peer(struct awdl_core *c, const uint8_t addr[6], int present, int8_t rssi,
                               uint8_t awdl_version, uint8_t device_class, const char hostname[32], uint64_t now);

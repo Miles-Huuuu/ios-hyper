@@ -228,11 +228,29 @@ static void keep_awdl(PeachRx *r, unsigned i)
 {
     const unsigned char *p = buffer_at(r, i), *f = p + PEACH_HTT_RX_PACKET_OFFSET;
     unsigned length = u32(p + 4 + 0x48) & 0x3fff;
-    if (length < 24 || length > PEACH_RX_BUFFER_BYTES - PEACH_HTT_RX_PACKET_OFFSET) return;
+    if (length < 24 || length > PEACH_RX_BUFFER_BYTES - PEACH_HTT_RX_PACKET_OFFSET) {
+        if (r->awdl_in_second) {
+            r->awdl_miss_short++;
+            r->awdl_miss_len = length;
+        }
+        return;
+    }
     static const unsigned char bss[6] = {0, 0x25, 0, 0xff, 0x94, 0x73}, llc[8] = {0xaa, 0xaa, 3, 0, 0x17, 0xf2, 8, 0};
     unsigned ours = !memcmp(f + 16, bss, 6);
     for (unsigned at = 12; !ours && at <= 48 && at + 8 <= length; at += 2) ours = !memcmp(f + at, llc, 8);
-    if (!ours) return;
+    if (!ours) {
+        if (r->awdl_in_second) {
+            r->awdl_miss++;
+            r->awdl_miss_len = length;
+            r->awdl_miss_fc = (unsigned)f[0] | ((unsigned)f[1] << 8);
+            memcpy(r->awdl_miss_bssid, f + 16, 6);
+            memset(r->awdl_miss_head, 0, sizeof(r->awdl_miss_head));
+            if (length > 24) memcpy(r->awdl_miss_head, f + 24, length >= 32 ? 8 : (length - 24));
+        }
+        return;
+    }
+    if (r->awdl_in_second) r->awdl_hit++;
+    else r->awdl_kept++;
     if (length > r->awdl_raw_longest) r->awdl_raw_longest = length;
     if (length > sizeof(r->awdl_raw[0].data)) { r->awdl_raw_long++; r->awdl_raw_lost++; return; }
     if (r->awdl_raw_put - r->awdl_raw_get >= PEACH_RX_AWDL_FRAMES) { r->awdl_raw_lost++; return; }
@@ -279,7 +297,21 @@ static int reap_link(PeachRx *r, uint32_t low, uint32_t info)
          * packet children again. We retain their memory and repost later. */
         memset(p, 0, sizeof(link)); barrier(r);
         RTRY(r, peach_srng_push(&r->rings[PeachSrngWbmRelease], entry, sizeof(entry)));
-        for (unsigned j = 0; j < count; j++) { if (peach_rx_awdl) keep_awdl(r, indices[j]); release(r, indices[j]); }
+        for (unsigned j = 0; j < count; j++) {
+            if (!r->awdl_in_second && r->rxexc_log_n < 8 && r->drop_links[2] > 0) {
+                const unsigned char *p = buffer_at(r, indices[j]);
+                const unsigned char *f = p + PEACH_HTT_RX_PACKET_OFFSET;
+                unsigned len = u32(p + 4 + 0x48) & 0x3fff;
+                unsigned idx = r->rxexc_log_n++;
+                r->rxexc_len[idx] = (uint16_t)len;
+                r->rxexc_fc[idx] = len >= 2 ? ((uint16_t)f[0] | ((uint16_t)f[1] << 8)) : 0;
+                memcpy(r->rxexc_a1[idx], len >= 10 ? f + 4 : p, 6);
+                memcpy(r->rxexc_a2[idx], len >= 16 ? f + 10 : p, 6);
+                memcpy(r->rxexc_a3[idx], len >= 22 ? f + 16 : p, 6);
+            }
+            if (peach_rx_awdl) keep_awdl(r, indices[j]);
+            release(r, indices[j]);
+        }
         r->discarded += count; total += count;
         low = link[1]; info = link[2];
         if (!low && !(info & 255)) return 0;
@@ -383,7 +415,7 @@ static int reap_reo(PeachRx *r, const uint32_t d[8], PeachReceive receive, void 
     info.pn = u32(m + 0x10) | (uint64_t)u32(m + 0x14) << 32;
     info.amsdu = fl == 3 ? 0 : (fl & 1) ? 1 : (fl & 2) ? 3 : 2;
     memcpy(info.transmitter, m + 0x42, 6);
-    if (info.encrypted && (info.cipher != 6 || !info.decrypted ||
+    if (info.encrypted && (!(info.cipher == 6 || (info.multicast && (info.cipher == 4 || info.cipher == 2))) || !info.decrypted ||
         info.pn >= 0x1000000000000ull || u32(m + 0x18) || u32(m + 0x1c))) { drop = 1; why |= 1u << 10; }
     if (drop) {
         for (unsigned b = 0; b < 11; b++) if (why & (1u << b)) r->drop_why[b]++;
@@ -500,7 +532,10 @@ int peach_rx_poll(PeachRx *r, PeachReceive receive, void *ctx)
         /* what AirDrop's monitor hears says nothing about the station: counted as dropped, hundreds a second, it made the
          * block-ack watch (pk.c wifi_ba_check) take block-ack back for the rest of the boot, and Wi-Fi crawled */
         uint64_t dropped = r->discarded;
-        RTRY(r, reap_link(r, d[0], d[1]));
+        r->awdl_in_second = 1;
+        int lerr = reap_link(r, d[0], d[1]);
+        r->awdl_in_second = 0;
+        if (lerr) return r->error = lerr;
         r->second_heard += r->discarded - dropped;
         r->discarded = dropped;
     }

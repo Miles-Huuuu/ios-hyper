@@ -1906,6 +1906,94 @@ hm_dump_refused(const char *label, id function)
 	hm_dump_function(label, function, "metal_dump=refused", NULL, 0);
 }
 
+/* Real program-derived reflection objects for APIs like Weather(VFX) that require non-nil
+ * MTLRenderPipelineReflection (vertexBindings / fragmentBindings / vertexArguments / fragmentArguments). */
+@interface HakiosMetalBinding : NSObject {
+@public
+	NSString *_name;
+	NSUInteger _type;   /* MTLBindingType: 0=Buffer, 2=Texture, 3=Sampler */
+	NSUInteger _index;
+	NSUInteger _access; /* MTLBindingAccess: 0=readOnly, 2=readWrite */
+	NSUInteger _bufSize;
+}
+@end
+@implementation HakiosMetalBinding
+- (void)dealloc { [_name release]; [super dealloc]; }
+- (NSString *)name { return _name; }
+- (NSUInteger)type { return _type; }
+- (NSUInteger)index { return _index; }
+- (NSUInteger)access { return _access; }
+- (BOOL)isUsed { return YES; }
+- (BOOL)isActive { return YES; }
+- (BOOL)isArgument { return YES; }
+- (NSUInteger)bufferAlignment { return 16; }
+- (NSUInteger)bufferDataSize { return _bufSize; }
+- (NSUInteger)bufferDataType { return 1; /* MTLDataTypeStruct */ }
+- (id)bufferStructType { return nil; }
+- (id)bufferPointerType { return nil; }
+- (NSUInteger)textureType { return 2; /* MTLTextureType2D */ }
+- (NSUInteger)textureDataType { return 3; /* MTLDataTypeFloat */ }
+- (BOOL)isDepthTexture { return NO; }
+- (NSUInteger)arrayLength { return 1; }
+@end
+
+@interface HakiosMetalRenderPipelineReflection : NSObject {
+@public
+	NSArray *_vertexBindings;
+	NSArray *_fragmentBindings;
+}
+@end
+@implementation HakiosMetalRenderPipelineReflection
+- (void)dealloc { [_vertexBindings release]; [_fragmentBindings release]; [super dealloc]; }
+- (NSArray *)vertexBindings { return _vertexBindings; }
+- (NSArray *)fragmentBindings { return _fragmentBindings; }
+- (NSArray *)vertexArguments { return _vertexBindings; }
+- (NSArray *)fragmentArguments { return _fragmentBindings; }
+- (NSArray *)tileBindings { return @[]; }
+- (NSArray *)tileArguments { return @[]; }
+- (NSArray *)objectBindings { return @[]; }
+- (NSArray *)meshBindings { return @[]; }
+@end
+
+static NSArray *hm_bindings_for_stage(hakios_metal_program *program, unsigned stage) {
+	NSMutableArray *out = [NSMutableArray array];
+	if (program == NULL) return out;
+	unsigned count = hakios_metal_program_resource_count(program, stage);
+	for (unsigned i = 0; i < count; i++) {
+		unsigned kind = 0, index = 0, size = 0;
+		if (hakios_metal_program_resource(program, stage, i, &kind, &index, &size) != 0) continue;
+		HakiosMetalBinding *b = [[HakiosMetalBinding alloc] init];
+		b->_index = index;
+		b->_bufSize = size;
+		b->_access = 0;
+		if (kind == HAKIOS_METAL_RESOURCE_CONSTANT_BUFFER ||
+		    kind == HAKIOS_METAL_RESOURCE_DEVICE_BUFFER ||
+		    kind == HAKIOS_METAL_RESOURCE_THREADGROUP_BUFFER) {
+			b->_type = 0;
+			b->_access = (kind == HAKIOS_METAL_RESOURCE_DEVICE_BUFFER) ? 2 : 0;
+			b->_name = [[NSString alloc] initWithFormat:@"buffer%u", index];
+		} else if (kind == HAKIOS_METAL_RESOURCE_TEXTURE || kind == HAKIOS_METAL_RESOURCE_IMAGE) {
+			b->_type = 2;
+			b->_access = (kind == HAKIOS_METAL_RESOURCE_IMAGE) ? 2 : 0;
+			b->_name = [[NSString alloc] initWithFormat:@"texture%u", index];
+		} else {
+			b->_type = 3;
+			b->_name = [[NSString alloc] initWithFormat:@"sampler%u", index];
+		}
+		[out addObject:b];
+		[b release];
+	}
+	return out;
+}
+
+static HakiosMetalRenderPipelineReflection *hm_make_render_reflection(hakios_metal_program *prog) {
+	if (prog == NULL) return nil;
+	HakiosMetalRenderPipelineReflection *r = [[HakiosMetalRenderPipelineReflection alloc] init];
+	r->_vertexBindings = [hm_bindings_for_stage(prog, 0) retain];
+	r->_fragmentBindings = [hm_bindings_for_stage(prog, 1) retain];
+	return [r autorelease];
+}
+
 @implementation HakiosMetalDevice
 
 /* Declared at +load because Metal loads this bundle and is therefore already in the process; -initWithAcceleratorPort:
@@ -2355,7 +2443,7 @@ hm_owner_app(void)
  * (2026-12-27) Every process is shown the device but these, for the reasons above: iconservicesagent draws its icons whole on the
  * processor, MercuryPosterExtension's command buffers ran into the GPU's time limit, mediaplaybackd has no use for it.
  */
-#define HM_NOT          "iconservicesagent,MercuryPosterExtension,mediaplaybackd"
+#define HM_NOT          "iconservicesagent,MercuryPosterExtension,mediaplaybackd,Photos"
 
 /* whether the process NAME is shown the device: all but HM_NOT and boot-arg metal_not=NAME,NAME (never the window server);
  * metal_procs=NAME,NAME shows it to one of HM_NOT. metal_all=0: as before 12-27, HM_SHOWN and the owner's apps alone
@@ -3270,16 +3358,37 @@ hm_own_cache_dir(const char *dir)
 				    imp_implementationWithBlock(^const struct MTLTargetDeviceArch *(id me) { (void)me; return &target; }), "^v16@0:8");
 				/* (2026-12-26) MapKit.SnapshotService renders offscreen BGRA8Unorm_sRGB map snapshots into textures
 				 * created with MTLTextureUsageShaderRead only; metal2vulkan strictly refuses Refused(AttachmentUsage)
-				 * without MTLTextureUsageRenderTarget, leaving Home Screen Maps widgets black. */
-				if (strcmp(getprogname(), "com.apple.MapKit.SnapshotService") == 0) {
+				 * without MTLTextureUsageRenderTarget, leaving Home Screen Maps widgets black.
+				 * (2026-12-28) Weather's in-process WeatherMaps/VectorKit snapshotter hits the exact same refusal
+				 * (Refused(AttachmentUsage { pixel_format: BGRA8UnormSRGB })), so scope Weather strictly to fmt==81
+				 * allocated from VectorKit/WeatherMaps without affecting UI or font atlases. */
+				BOOL is_snapshot_svc = strcmp(getprogname(), "com.apple.MapKit.SnapshotService") == 0;
+				BOOL is_weather_app = strcmp(getprogname(), "Weather") == 0;
+				if (is_snapshot_svc || is_weather_app) {
 					MTLTextureDescriptor *(^ensureRT)(MTLTextureDescriptor *) = ^MTLTextureDescriptor *(MTLTextureDescriptor *d) {
 						if (d == nil) return d;
 						NSUInteger fmt = (NSUInteger)d.pixelFormat;
-						BOOL color = (fmt == 70 || fmt == 71 || fmt == 80 || fmt == 81 ||
-							      fmt == 90 || fmt == 92 || fmt == 115 ||
-							      (fmt >= 552 && fmt <= 555));
 						MTLTextureUsage u = d.usage;
-						if (color && u != MTLTextureUsageUnknown && !(u & MTLTextureUsageRenderTarget)) {
+						if (u == MTLTextureUsageUnknown || (u & MTLTextureUsageRenderTarget)) return d;
+						BOOL want = NO;
+						if (is_snapshot_svc) {
+							want = (fmt == 70 || fmt == 71 || fmt == 80 || fmt == 81 ||
+								fmt == 90 || fmt == 92 || fmt == 115 ||
+								(fmt >= 552 && fmt <= 555));
+						} else if (fmt == 81) {
+							void *frames[24];
+							int nf = backtrace(frames, 24);
+							for (int i = 1; i < nf; i++) {
+								Dl_info info;
+								if (dladdr(frames[i], &info) != 0 && info.dli_fname != NULL &&
+								    (strstr(info.dli_fname, "VectorKit") != NULL ||
+								     strstr(info.dli_fname, "WeatherMaps") != NULL)) {
+									want = YES;
+									break;
+								}
+							}
+						}
+						if (want) {
 							MTLTextureDescriptor *c = [[d copy] autorelease];
 							c.usage = u | MTLTextureUsageRenderTarget;
 							return c;
@@ -4568,15 +4677,17 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 	}
 }
 
-/* reflection comes out of Metal's compiler, which this device has not got; nil, as for compute */
+/* Populate reflection directly from the linked program's real stage bindings (fixes Weather VFX nil-reflection flood). */
 - (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)descriptor options:(MTLPipelineOption)options
 				reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
 {
 	(void)options;
+	id state = [self newRenderPipelineStateWithDescriptor:descriptor error:error];
 	if (reflection != NULL) {
-		*reflection = nil;
+		hakios_metal_program *prog = state != nil ? [(HakiosMetalRenderPipelineState *)state hakiosProgram] : NULL;
+		*reflection = (id)hm_make_render_reflection(prog);
 	}
-	return [self newRenderPipelineStateWithDescriptor:descriptor error:error];
+	return state;
 }
 
 /* The handler forms are answered synchronously, inside the call: Metal promises only that the handler runs, not when,
@@ -4599,10 +4710,11 @@ hm_linked_of(MTLRenderPipelineDescriptor *d, NSString *label, hakios_metal_linke
 			   completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler
 {
 	NSError *error = nil;
-	id state = [self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:NULL error:&error];
+	id refl = nil;
+	id state = [self newRenderPipelineStateWithDescriptor:descriptor options:options reflection:&refl error:&error];
 
 	if (handler != NULL) {
-		handler(state, nil, error);
+		handler(state, refl, error);
 	}
 	[state release];
 }

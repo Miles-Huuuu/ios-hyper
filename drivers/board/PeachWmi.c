@@ -1849,18 +1849,23 @@ int peach_wmi_extra_queue(PeachWmi *w, const void *packet, size_t bytes, unsigne
         if (!d.bytes || d.capacity < all || !d.iova || (d.iova & 3) || ((uintptr_t)d.bytes & 3) || d.iova < w->ops.iova_base ||
             d.iova - w->ops.iova_base > w->ops.iova_bytes || all > w->ops.iova_bytes - (d.iova - w->ops.iova_base)) return bad(w);
     }
-    unsigned k = 0;
-    while (k < PEACH_WMI_EXTRA_TX && w->extra_tx[k].state) k++;
-    if (k == PEACH_WMI_EXTRA_TX) return PeachCeFull;
+    unsigned i = 0, k = 0;
+    while (i < PEACH_WMI_EXTRA_TX) {
+        unsigned cand = (w->extra_cursor + i) % PEACH_WMI_EXTRA_TX;
+        if (!w->extra_tx[cand].state) { k = cand; break; }
+        i++;
+    }
+    if (i == PEACH_WMI_EXTRA_TX) { w->extra_slot_full++; return PeachCeFull; }
     size_t at = k * (size_t)PEACH_WMI_MGMT_TX_BYTES;
     memcpy((unsigned char *)w->extra_dma.bytes + at, frame, bytes); w->ops.barrier(w->ops.context);
     unsigned id = 0x8000u | (w->extra_serial & 0x3ff) << 5 | k;
     size_t size = mgmt_command(w, frame, bytes, w->extra_dma.iova + at, id, vdev, frequency, rate);
     p32(w->command, 0x7008);
     int err = peach_htc_send(w->htc, 0x100, w->command, size);
-    if (err == PeachCeFull) return err;
+    if (err == PeachCeFull) { w->extra_htc_full++; return err; }
     if (err) return w->error = err;
     w->extra_serial++;
+    w->extra_cursor = (k + 1) % PEACH_WMI_EXTRA_TX;
     w->extra_tx[k].id = id; w->extra_tx[k].status = 0xffffffffu; w->extra_tx[k].state = 1;
     *slot = k;
     return 0;
@@ -1870,6 +1875,13 @@ int peach_wmi_extra_done(PeachWmi *w, unsigned slot)
     if (!w || slot >= PEACH_WMI_EXTRA_TX || w->extra_tx[slot].state != 2) return -1;
     w->extra_tx[slot].state = 0;
     return (int)w->extra_tx[slot].status;
+}
+int peach_wmi_extra_reclaim(PeachWmi *w, unsigned slot)
+{
+    if (!w || slot >= PEACH_WMI_EXTRA_TX || w->extra_tx[slot].state != 1) return -1;
+    w->extra_tx[slot].state = 0;
+    w->extra_tx[slot].id = 0;
+    return 0;
 }
 int peach_wmi_install_ccmp(PeachWmi *w, const PeachHtt *h, unsigned group, unsigned index,
                            const unsigned char key[16], uint64_t rsc)
@@ -1885,7 +1897,7 @@ int peach_wmi_install_ccmp(PeachWmi *w, const PeachHtt *h, unsigned group, unsig
     PeachWmiKey *slot = &w->keys[group ? index + 1 : 0];
     /* A retransmitted M3/group message must not reinstall an existing key
      * or lower PN. The handshake owner still checks replay/MIC itself. */
-    if (slot->installed && !memcmp(slot->bytes, key, 16)) return 0;
+    if (slot->installed && (slot->key_bytes == 0 || slot->key_bytes == 16) && !memcmp(slot->bytes, key, 16)) return 0;
     if (slot->generation == 0xffffffffu) return bad(w);
     uint32_t generation = p->generation;
     memset(w->command, 0, 128);
@@ -1902,7 +1914,41 @@ int peach_wmi_install_ccmp(PeachWmi *w, const PeachHtt *h, unsigned group, unsig
     WTRY(w, wait_flag(w, &w->key_done));
     p = peach_htt_peer(h, 0, s->mac);
     if (!p || p->generation != generation) return bad(w);
-    memcpy(slot->bytes, key, 16); slot->rsc = rsc;
+    memset(slot->bytes, 0, sizeof(slot->bytes));
+    memcpy(slot->bytes, key, 16); slot->key_bytes = 16; slot->cipher = 4; slot->rsc = rsc;
+    slot->generation++; slot->installed = 1; w->key_pending = 0;
+    return 0;
+}
+int peach_wmi_install_tkip_group(PeachWmi *w, const PeachHtt *h, unsigned index,
+                                 const unsigned char key[32], uint64_t rsc)
+{
+    if (!w || !h || !key || index > 3 || rsc >= 0x1000000000000ull ||
+        !w->vdev_up_sent || w->vdev_stop_sent || w->key_pending)
+        return PeachMhiInvalid;
+    if (w->error || h->error) return w->error = w->error ? w->error : h->error;
+    PeachWmiPeer *s = peer_find(w, w->vdev_bssid);
+    const PeachHttPeer *p = peach_htt_peer(h, 0, w->vdev_bssid);
+    if (!s || !s->protected_network || !s->assoc_sent || s->delete_sent || !p)
+        return PeachMhiInvalid;
+    PeachWmiKey *slot = &w->keys[index + 1];
+    if (slot->installed && slot->key_bytes == 32 && !memcmp(slot->bytes, key, 32)) return 0;
+    if (slot->generation == 0xffffffffu) return bad(w);
+    uint32_t generation = p->generation;
+    memset(w->command, 0, 144);
+    unsigned char *out = w->command + 4;
+    tlv(out, TAG_KEY, 100); peer_mac(out + 8, s->mac);
+    p32(out + 16, index); p32(out + 20, 1); p32(out + 24, 2); /* group=1, WMI_CIPHER_TKIP=2 */
+    p32(out + 28, (uint32_t)rsc); p32(out + 32, (uint32_t)(rsc >> 32));
+    p32(out + 84, 32); p32(out + 88, 8); p32(out + 92, 8);   /* key_len=32, txmic=8, rxmic=8 */
+    tlv(out + 104, 17, 32); memcpy(out + 108, key, 32);
+    w->key_pending = 1; w->key_done = 0; w->key_group = 1; w->key_index = index;
+    int err = send_command(w, 0x5009, 144);
+    memset(w->command, 0, 144);
+    if (err) return w->error = err;
+    WTRY(w, wait_flag(w, &w->key_done));
+    p = peach_htt_peer(h, 0, s->mac);
+    if (!p || p->generation != generation) return bad(w);
+    memcpy(slot->bytes, key, 32); slot->key_bytes = 32; slot->cipher = 2; slot->rsc = rsc;
     slot->generation++; slot->installed = 1; w->key_pending = 0;
     return 0;
 }

@@ -271,7 +271,7 @@ loader_keep_wanted(const char *line)
  * install, Wi-Fi's joins, crashes. The kept lines above are full of the drivers' within the first seconds of a run, and the
  * ring holds the last minute or two of a chatty one.
  */
-#define LOADER_EVENTS_SIZE (24 * 1024)
+#define LOADER_EVENTS_SIZE (48 * 1024)
 #define LOADER_EVENT_MAX   240
 static char     loader_events[LOADER_EVENTS_SIZE];
 static uint32_t loader_events_len;
@@ -326,6 +326,18 @@ loader_event_wanted(const char *line)
 		{ "AUTO-JOIN: Auto-join COMPLETED", false, 15, 0 },
 		{ "AUTO-JOIN: Auto-join ABORTED", false, 10, 0 },
 		{ "user auto join state", false, 8, 0 },
+		{ "qtee8: ", true, 96, 0 },
+		{ "paravirtual ", false, 32, 0 },
+		{ "hakios: video: ", true, 48, 0 },
+		{ "hakios-airplay: ", true, 16, 0 },
+		{ "hakios-spotlight: ", true, 32, 0 },
+		{ "hakios-search: ", true, 36, 0 },
+		{ "hakios-bt: ", true, 20, 0 },
+		{ "bt-uart: ", true, 32, 0 },
+		{ "bt: THE CONTROLLER", true, 4, 0 },
+		{ "bt: com.apple.uart.sk.bluetooth", true, 8, 0 },
+		{ "bt: self-check:", true, 12, 0 },
+		{ "jbsetup: ", true, 20, 0 },
 	};
 
 	for (unsigned i = 0; i < sizeof(kinds) / sizeof(kinds[0]); i++) {

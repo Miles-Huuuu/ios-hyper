@@ -265,7 +265,45 @@ wifi_dma_health(void)
 #define WIFI_MSI_OFFSET 0x808000u
 #define WIFI_RECOVERIES 3u
 
+#define PK_DMA_POOL_MAX 96u
+struct pk_dma_slot {
+	void    *bytes;
+	uint64_t iova;
+	size_t   rounded;
+	bool     in_use;
+	bool     pinned;
+};
+static struct pk_dma_slot pk_dma_pool[PK_DMA_POOL_MAX];
+static unsigned pk_dma_pool_count;
+static unsigned pk_dma_reused;
 static uint64_t pk_dma_total;
+
+static void
+wifi_dma_pin(uint64_t iova)
+{
+	if (iova == 0) {
+		return;
+	}
+	for (unsigned i = 0; i < pk_dma_pool_count; i++) {
+		if (pk_dma_pool[i].iova == iova) {
+			pk_dma_pool[i].pinned = true;
+			return;
+		}
+	}
+}
+
+static void
+wifi_dma_release_mission(uint64_t keep_cal_iova)
+{
+	for (unsigned i = 0; i < pk_dma_pool_count; i++) {
+		if (pk_dma_pool[i].pinned || (keep_cal_iova != 0 && pk_dma_pool[i].iova == keep_cal_iova)) {
+			continue;
+		}
+		pk_dma_pool[i].in_use = false;
+	}
+	peach_station_ba_pool = (PeachMhiDma){ 0 };
+	peach_station_ba_pool_used = 0;
+}
 
 static int
 wifi_allocate_dma(void *unused, size_t bytes, PeachMhiDma *out)
@@ -277,6 +315,18 @@ wifi_allocate_dma(void *unused, size_t bytes, PeachMhiDma *out)
 	(void)unused;
 	if (out == NULL || bytes == 0 || rounded < bytes) {
 		return ENOMEM;
+	}
+	/* Reuse exact-size released mission DMA slots after wifi_reset_endpoint() to prevent IOVA/RAM exhaustion. */
+	for (unsigned i = 0; i < pk_dma_pool_count; i++) {
+		if (!pk_dma_pool[i].in_use && !pk_dma_pool[i].pinned && pk_dma_pool[i].rounded == rounded) {
+			memset(pk_dma_pool[i].bytes, 0, rounded);
+			hakios_cache_flush((uintptr_t)pk_dma_pool[i].bytes, (uintptr_t)pk_dma_pool[i].bytes + rounded);
+			__asm__ volatile ("dsb sy" ::: "memory");
+			pk_dma_pool[i].in_use = true;
+			pk_dma_reused++;
+			*out = (PeachMhiDma){ pk_dma_pool[i].bytes, pk_dma_pool[i].iova, bytes };
+			return 0;
+		}
 	}
 	if (kmem_alloc(kernel_map, &va, rounded, KMA_KOBJECT | KMA_ZERO | KMA_DATA | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		pk_note("no %lu bytes of memory for DMA", (unsigned long)rounded);
@@ -297,6 +347,15 @@ wifi_allocate_dma(void *unused, size_t bytes, PeachMhiDma *out)
 		return ENOMEM;
 	}
 	pk_dma_total += rounded;
+	if (pk_dma_pool_count < PK_DMA_POOL_MAX) {
+		pk_dma_pool[pk_dma_pool_count++] = (struct pk_dma_slot){
+			.bytes = (void *)va,
+			.iova = iova,
+			.rounded = rounded,
+			.in_use = true,
+			.pinned = false,
+		};
+	}
 	*out = (PeachMhiDma){ (void *)va, iova, bytes };
 	return 0;
 }
@@ -324,6 +383,7 @@ static const char *pk_bd_active = "bd_p2.elf";
 static uint32_t pk_want_restart;
 static uint32_t pk_want_scan;
 static PeachMhiDma pk_arena_dma;
+static PeachMhiDma pk_rddm_dma;
 
 static const uint8_t *
 pk_file(const char *name, uint64_t *size)
@@ -789,12 +849,14 @@ wifi_ba_check(void)
 	if (!wifi_ba_watch) {
 		return 0;
 	}
+	uint64_t sta_disc = wifi_rx.discarded >= wifi_rx.awdl_kept ? wifi_rx.discarded - wifi_rx.awdl_kept : 0;
 	if (wifi_rx.received - wifi_ba_rx_mark >= 200) {
 		wifi_ba_watch = 0;
 		pk_note("block-ack: working (%llu delivered, %llu dropped since)", wifi_rx.received - wifi_ba_rx_mark,
 		    wifi_rx.discarded - wifi_ba_drop_mark);
 		wifi_rx_drops_note("block-ack working");
-	} else if (wifi_rx.discarded - wifi_ba_drop_mark >= 40 && wifi_rx.received - wifi_ba_rx_mark < 4) {
+	} else if (sta_disc > wifi_ba_drop_mark && sta_disc - wifi_ba_drop_mark >= 40 &&
+	    wifi_rx.received - wifi_ba_rx_mark < 4) {
 		wifi_ba_watch = 0;
 		wifi_rx_drops_note("block-ack broke RX");
 		for (unsigned tid = 0; tid < 8 && !err; tid++) {
@@ -825,7 +887,7 @@ wifi_block_ack(void)
 	if (s->ba_answered + s->ba_declined + s->ba_failed != done && s->ba_last_status == 0 && s->ba_last_error == 0) {
 		wifi_ba_watch = 1;
 		wifi_ba_rx_mark = wifi_rx.received;
-		wifi_ba_drop_mark = wifi_rx.discarded;
+		wifi_ba_drop_mark = wifi_rx.discarded >= wifi_rx.awdl_kept ? wifi_rx.discarded - wifi_rx.awdl_kept : 0;
 	}
 	if (s->ba_answered + s->ba_declined + s->ba_failed != done) {
 		pk_note("block-ack: ADDBA token %u TID %u (AP asks %u, timeout %u, SSN %u) -> status %u, window %u, error %d; "
@@ -850,7 +912,7 @@ wifi_block_ack(void)
 #include "awdl_link.h"
 #include "awdl_send.h"
 
-#define PK_AWDL_Q 48
+#define PK_AWDL_Q 96
 static LCK_GRP_DECLARE(pk_awdl_grp, "hakios_pk_awdl");
 static LCK_MTX_DECLARE(pk_awdl_lock, &pk_awdl_grp);
 static struct pk_awdl_frame { uint64_t until; uint16_t length; int32_t token; uint8_t bytes[1600]; } *pk_awdl_q;
@@ -881,8 +943,8 @@ static struct pk_awdl_air {
 static struct awdl_joining pk_awdl_join;
 static unsigned pk_awdl_packets, pk_awdl_frames, pk_awdl_full;  /* since the last speed line: acknowledged, and times the firmware had no room */
 static struct awdl_rate pk_awdl_rate;
-static unsigned pk_awdl_depth = 8;      /* frames with the firmware at once; 1 after it restarted under AWDL (the plain way) */
-static unsigned pk_awdl_again, pk_awdl_late, pk_awdl_lost, pk_awdl_silent, pk_awdl_most;
+static unsigned pk_awdl_depth = 4;      /* frames with the firmware at once (awdl_depth=1..8); 1 after crash restart */
+static unsigned pk_awdl_again, pk_awdl_late, pk_awdl_lost, pk_awdl_silent, pk_awdl_reclaimed, pk_awdl_most;
 static unsigned pk_awdl_bytes;          /* data acknowledged since the last speed line */
 static unsigned pk_awdl_busy;           /* us with frames at the firmware since then: the rest, there was nothing to send */
 _Static_assert(AWDL_JOIN_ROOM <= PEACH_WMI_MGMT_TX_BYTES && sizeof(((struct pk_awdl_frame *)0)->bytes) <= AWDL_JOIN_ROOM,
@@ -938,6 +1000,35 @@ pk_awdl_tx(const uint8_t *frame, size_t length, int token, uint64_t for_us)
  * awdl_move=N Wi-Fi goes to 2.4 GHz for it after N seconds.
  */
 static bool pk_5ghz_off;
+static bool pk_awdl_5g_only_logged;
+static uint8_t pk_cur_ssid[32];
+static uint8_t pk_cur_ssid_len;
+
+static bool
+pk_current_has_2g_sibling(void)
+{
+	if (pk_cur_ssid_len == 0) {
+		return false;
+	}
+	for (unsigned i = 0; i < wifi_wmi.bss_count; i++) {
+		const PeachWmiBss *b = &wifi_wmi.bss[i];
+		if (b->frequency > 0 && b->frequency < 4900 &&
+		    b->ssid_bytes == pk_cur_ssid_len &&
+		    memcmp(b->ssid, pk_cur_ssid, pk_cur_ssid_len) == 0) {
+			return true;
+		}
+	}
+	PeachWmiBss cached;
+	for (unsigned i = 0; peach_net_bss(i, &cached) == 0; i++) {
+		if (cached.frequency > 0 && cached.frequency < 4900 &&
+		    cached.ssid_bytes == pk_cur_ssid_len &&
+		    memcmp(cached.ssid, pk_cur_ssid, pk_cur_ssid_len) == 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
 static void
 pk_awdl_fail(int error, const char *why)
 {
@@ -946,6 +1037,7 @@ pk_awdl_fail(int error, const char *why)
 		    why, error, wifi_wmi.vdev_frequency, wifi_wmi.pt_step, wifi_wmi.pt_status, wifi_wmi.pt_pdev, wifi_wmi.vdev_pdev,
 		    pk_arg("awdl_move", 0));
 		pk_awdl_stage = 98;
+		pk_awdl_5g_only_logged = false;
 		pk_awdl_refused_at = wifi_now(NULL);
 		return;
 	}
@@ -991,7 +1083,15 @@ wifi_awdl_answers(uint64_t t)
 			continue;
 		}
 		if ((status = peach_wmi_extra_done(&wifi_wmi, a->slot)) < 0) {
-			if (t - a->at > 1000000 && !a->given_up) {      /* (the slot stays the firmware's until it answers) */
+			if (t - a->at > 2000000 && a->given_up) {
+				if (peach_wmi_extra_reclaim(&wifi_wmi, a->slot) == 0) {
+					pk_awdl_reclaimed++;
+				}
+				a->state = 0;
+				a->given_up = false;
+				continue;
+			}
+			if (t - a->at > 1000000 && !a->given_up) {      /* (the slot stays the firmware's until it answers, or 5 s reclaim) */
 				a->given_up = true;
 				if (pk_awdl_silent++ < 4) {
 					pk_note("awdl: a frame of %u bytes is not answered for a second", a->length);
@@ -1137,7 +1237,7 @@ wifi_awdl_send(uint64_t t)
 			}
 			continue;
 		}
-		ahead += a->takes;
+		ahead += a->takes + 300;
 		if (++with > pk_awdl_most) {
 			pk_awdl_most = with;
 		}
@@ -1187,10 +1287,12 @@ wifi_awdl(void)
 			board_awdl_state(0, 0, NULL, 0);
 			if (pk_awdl_crashed) {
 				pk_awdl_depth = 1;      /* (perhaps for what we sent: one at a time from now on, at its own rate) */
-				pk_awdl_join.room = 0;
 			}
 		}
+		pk_awdl_join = (struct awdl_joining){ .room = pk_awdl_crashed ? 0 : (pk_arg("awdl_join", 1) ? AWDL_JOIN_ROOM : 0) };
 		pk_awdl_crashed = false;
+		last_stamp = 0;
+		high = 0;
 		memset(pk_awdl_air, 0, sizeof(*pk_awdl_air) * PEACH_WMI_EXTRA_TX);
 		awdl_rate_start(&pk_awdl_rate, pk_awdl_depth == 1 ? 0 : AWDL_RATES - 1);
 		pk_awdl_stage = 0;
@@ -1203,6 +1305,7 @@ wifi_awdl(void)
 			board_awdl_state(0, 0, NULL, 0);
 		}
 		if (pk_awdl_stage >= 8) {
+			wifi_mon_feed();
 			wifi_rx.awdl_raw_get = wifi_rx.awdl_raw_put;
 		}
 		return 0;
@@ -1219,16 +1322,50 @@ wifi_awdl(void)
 		pk_awdl_fail(ENODEV, "no dual-MAC mode");
 		return 0;
 	}
+	if (pk_arg("awdl_follow", 0) != 0) {
+		uint16_t wf = wifi_wmi.vdev_frequency;
+		bool is_nondfs_5g = (wf >= 5180u && wf <= 5240u) || (wf >= 5745u && wf <= 5825u);
+		uint16_t target = is_nondfs_5g ? wf : 0u;
+		uint16_t prev = BOARD_AWDL_FREQ;
+		board_awdl_set_channel(target);
+		if (BOARD_AWDL_FREQ != prev) {
+			pk_note("awdl: follow channel %u -> %u MHz (sta %u MHz, stage %u)",
+			    prev, BOARD_AWDL_FREQ, wf, pk_awdl_stage);
+			if (pk_awdl_stage == 98) {
+				pk_awdl_stage = 0;
+			} else if (pk_awdl_stage >= 1 && pk_awdl_stage <= 9) {
+				return wifi_wmi.error = PeachMhiTimeout;
+			}
+		}
+	}
 	switch (pk_awdl_stage) {
 	case 98:
 		if (pk_arg("awdl_move", 0) == 0 || t - pk_awdl_refused_at < pk_arg("awdl_move", 0) * 1000000ull) {
 			return 0;
 		}
+		if (pk_5ghz_off || !pk_current_has_2g_sibling()) {
+			if (!pk_awdl_5g_only_logged) {
+				pk_awdl_5g_only_logged = true;
+				pk_note("awdl: keeping 5 GHz Wi-Fi (%.*s: no 2.4 GHz sibling); skipping awdl_move",
+				    (int)pk_cur_ssid_len, pk_cur_ssid);
+			}
+			return 0;
+		}
 		pk_5ghz_off = true;
 		pk_awdl_stage = 0;
+		pk_awdl_5g_only_logged = false;
 		pk_note("awdl: Wi-Fi goes to 2.4 GHz, so that AirDrop's radio can start");
 		return wifi_wmi.error = PeachMhiTimeout;        /* (the firmware is started again, and iOS joins again) */
 	case 0:
+		{
+			unsigned mcc_mode = pk_arg("awdl_mcc", 0);
+			bool mcc_ok = (mcc_mode >= 2u) || (mcc_mode == 1u && wifi_wmi.vdev_frequency == BOARD_AWDL_FREQ);
+			if (wifi_wmi.vdev_frequency > 4900 && !mcc_ok) {
+				pk_awdl_pass = pk_awdl_epoch;
+				pk_awdl_fail(EXDEV, "5 GHz Wi-Fi active (off-channel)");
+				return 0;
+			}
+		}
 		memcpy(pk_awdl_mac, asked, 6);
 		pk_awdl_pass = pk_awdl_epoch;
 		err = peach_wmi_extra_start(&wifi_wmi, pk_awdl_mac, BOARD_AWDL_FREQ, PeachWmiAccessPoint, 1);
@@ -1246,28 +1383,42 @@ wifi_awdl(void)
 			return 0;
 		}
 		err = peach_wmi_extra_start(&wifi_wmi, mon_mac, BOARD_AWDL_FREQ, PeachWmiMonitor, 2);
-		if (!err && wifi_wmi.pt_pdev != wifi_wmi.dual_pdev) {
-			err = EXDEV;
+		{
+			unsigned mcc_mode = pk_arg("awdl_mcc", 0);
+			bool mcc_ok = (mcc_mode >= 2u) || (mcc_mode == 1u && wifi_wmi.vdev_frequency == BOARD_AWDL_FREQ);
+			if (!err && wifi_wmi.pt_pdev != wifi_wmi.dual_pdev &&
+			    !(mcc_ok && wifi_wmi.pt_pdev == wifi_htt.rx_pdev)) {
+				err = EXDEV;
+			}
 		}
-		if (!err && !wifi_second_up) {
-			err = wifi_second_all();
+		if (!err && wifi_wmi.pt_pdev == wifi_htt.rx_pdev) {
+			/* Opt-in awdl_mcc=1: surgical AWDL filter on STA pdev (no CTRL flood, no second-MAC rings). */
+			err = peach_htt_config_rx_awdl_sta(&wifi_htt, wifi_wmi.pt_pdev);
+			if (!err) {
+				err = wifi_second_alive("awdl: mcc sta filter");
+			}
+			pk_note("awdl: MCC monitor vdev 2 on STA pdev %u: %d", wifi_wmi.pt_pdev, err);
+		} else {
+			if (!err && !wifi_second_up) {
+				err = wifi_second_all();
+			}
+			if (!err) {
+				err = wifi_second_dst();
+			}
+			if (!err) {
+				err = wifi_second_listen(wifi_wmi.dual_pdev, 1);
+			}
+			if (!err) {
+				err = wifi_second_alive("awdl: monitor, step 1");
+			}
+			if (!err) {
+				err = wifi_second_listen(wifi_wmi.dual_pdev, 2);
+			}
+			if (!err) {
+				err = wifi_second_alive("awdl: monitor, step 2");
+			}
+			pk_note("awdl: monitor vdev 2 and its receive path: %d", err);
 		}
-		if (!err) {
-			err = wifi_second_dst();
-		}
-		if (!err) {
-			err = wifi_second_listen(wifi_wmi.dual_pdev, 1);
-		}
-		if (!err) {
-			err = wifi_second_alive("awdl: monitor, step 1");
-		}
-		if (!err) {
-			err = wifi_second_listen(wifi_wmi.dual_pdev, 2);
-		}
-		if (!err) {
-			err = wifi_second_alive("awdl: monitor, step 2");
-		}
-		pk_note("awdl: monitor vdev 2 and its receive path: %d", err);
 		if (err) {
 			pk_awdl_fail(err, "the monitor");
 			return wifi_wmi.error ? wifi_wmi.error : (err == EXDEV || pk_awdl_stage == 98 ? 0 : (wifi_wmi.error = PeachMhiTimeout));
@@ -1291,6 +1442,7 @@ wifi_awdl(void)
 		/* FALLTHROUGH */
 	case 8:
 		pk_awdl_stage = 9;
+		wifi_mon_feed();
 		wifi_rx.awdl_raw_get = wifi_rx.awdl_raw_put;
 		lck_mtx_lock(&pk_awdl_lock);
 		pk_awdl_count = 0;
@@ -1353,10 +1505,31 @@ wifi_awdl(void)
 		    pk_awdl_heard, pk_awdl_ours);
 		pk_note("awdl: big frames (over 1024 bytes): %u, of them acknowledged %u; received: lost %u (too long %u), longest %u bytes",
 		    pk_awdl_big, pk_awdl_big_ok, wifi_rx.awdl_raw_lost, wifi_rx.awdl_raw_long, wifi_rx.awdl_raw_longest);
+#if 1 /* DEBUG: Phase 3/4 AWDL RX & TX slot trace (temporary, read-only; flip to 0 after verification) */
+		pk_note("DEBUG awdl_rx: sta=%uMHz pt=%u/%u ep=%u/%u sec=%u/%llu kept=%llu raw=%u/%u/l%u mon=%u/%u/%u/t%u rxm1=%u/%u dl=%u/%u/%u recl=%u sf=%u hf=%u d=%u r=%uM",
+		    wifi_wmi.vdev_frequency, wifi_wmi.pt_pdev, wifi_wmi.dual_pdev,
+		    pk_awdl_epoch, pk_awdl_pass, wifi_second_up,
+		    (unsigned long long)wifi_rx.second_heard, (unsigned long long)wifi_rx.awdl_kept,
+		    wifi_rx.awdl_raw_put, wifi_rx.awdl_raw_get, wifi_rx.awdl_raw_lost,
+		    wifi_mon_put, wifi_mon_last, wifi_mon_taken,
+		    wifi_mon_ring.tail.bytes ? *(volatile uint32_t *)wifi_mon_ring.tail.bytes / 2 : 0,
+		    wifi_rxmac[1].head.bytes ? *(volatile uint32_t *)wifi_rxmac[1].head.bytes : 0,
+		    wifi_rxmac[1].tail.bytes ? *(volatile uint32_t *)wifi_rxmac[1].tail.bytes : 0,
+		    wifi_rx.drop_links[0], wifi_rx.drop_links[1], wifi_rx.drop_links[2],
+		    pk_awdl_reclaimed, wifi_wmi.extra_slot_full, wifi_wmi.extra_htc_full,
+		    pk_awdl_depth, awdl_rate_mbps[pk_awdl_rate.now] ? awdl_rate_mbps[pk_awdl_rate.now] : 6);
+		pk_note("DEBUG awdl_miss: hit=%u miss=%u short=%u len=%u fc=%#x bssid=%02x:%02x:%02x:%02x:%02x:%02x h=%02x%02x%02x%02x%02x%02x%02x%02x",
+		    wifi_rx.awdl_hit, wifi_rx.awdl_miss, wifi_rx.awdl_miss_short, wifi_rx.awdl_miss_len, wifi_rx.awdl_miss_fc,
+		    wifi_rx.awdl_miss_bssid[0], wifi_rx.awdl_miss_bssid[1], wifi_rx.awdl_miss_bssid[2],
+		    wifi_rx.awdl_miss_bssid[3], wifi_rx.awdl_miss_bssid[4], wifi_rx.awdl_miss_bssid[5],
+		    wifi_rx.awdl_miss_head[0], wifi_rx.awdl_miss_head[1], wifi_rx.awdl_miss_head[2], wifi_rx.awdl_miss_head[3],
+		    wifi_rx.awdl_miss_head[4], wifi_rx.awdl_miss_head[5], wifi_rx.awdl_miss_head[6], wifi_rx.awdl_miss_head[7]);
+#endif
 	}
 	return 0;
 }
 
+static void pk_set_link(unsigned up, unsigned voluntary);
 static unsigned pk_polls, pk_poll_most, pk_tx_refused;
 static uint64_t pk_rx_us;
 
@@ -1388,7 +1561,12 @@ wifi_protocol_progress(void *c)
 		err = peach_tx_poll(&wifi_tx);
 	}
 	if (!err) {
-		(void)peach_station_poll(&wifi_station);
+		int perr = peach_station_poll(&wifi_station);
+		if (perr != 0 && wifi_net_state == PeachNetOnline) {
+			pk_note("station poll lost link (err %d, on-air status %u): reporting link down immediately",
+			    perr, wifi_station.on_air_status);
+			pk_set_link(0, 0);
+		}
 	}
 	if (!err && !wifi_station.error && wifi_tx.authorized) {
 		err = peach_net_transmit(&wifi_tx);
@@ -1548,6 +1726,7 @@ wifi_second_buffers(void)
 
 	if (extra.bytes == NULL) {
 		WIFI_TRY(wifi_allocate_dma(NULL, (size_t)(PEACH_RX_BUFFERS_MAX - PEACH_RX_BUFFERS) * PEACH_RX_BUFFER_BYTES, &extra));
+		wifi_dma_pin(extra.iova);
 	}
 	return peach_rx_second(&wifi_rx, extra);
 }
@@ -1881,9 +2060,13 @@ wifi_boot_firmware(PeachMhiDma calibration)
 	}
 	WIFI_TRY(wifi_poll_bar(wifi_firmware.bhi + 0x28, 0xffffffffu, 1, 10000));
 	wifi_step = "prearm firmware crash reason";
-	if (!wifi_rddm.bytes) {
-		WIFI_TRY(wifi_allocate_dma(NULL, 0x601000, &wifi_rddm));
+	if (!pk_rddm_dma.bytes) {
+		WIFI_TRY(wifi_allocate_dma(NULL, 0x601000, &pk_rddm_dma));
+		wifi_dma_pin(pk_rddm_dma.iova);
+	} else {
+		memset(pk_rddm_dma.bytes, 0, 0x601000);
 	}
+	wifi_rddm = pk_rddm_dma;
 	{
 		PeachMhiDma dump = { wifi_rddm.bytes, wifi_rddm.iova, 0x600000 };
 		PeachMhiDma vectors = { (unsigned char *)wifi_rddm.bytes + 0x600000, wifi_rddm.iova + 0x600000, 0x1000 };
@@ -2047,6 +2230,7 @@ wifi_start(void)
 	wifi_step = "DMA arena";
 	if (pk_arena_dma.bytes == NULL) {
 		WIFI_TRY(wifi_allocate_dma(NULL, WIFI_DMA_BYTES, &pk_arena_dma));
+		wifi_dma_pin(pk_arena_dma.iova);
 	} else {
 		memset(pk_arena_dma.bytes, 0, WIFI_DMA_BYTES);
 	}
@@ -2062,7 +2246,9 @@ wifi_start(void)
 		return EIO;
 	}
 	calibration = wifi_wlfw.calibration;
+	wifi_dma_pin(calibration.iova);
 	WIFI_TRY(wifi_reset_endpoint());
+	wifi_dma_release_mission(calibration.iova);
 	pk_note("endpoint reset after calibration; CAL DMA kept (IOVA %#llx)", calibration.iova);
 	return wifi_mission_start(calibration);
 }
@@ -2070,9 +2256,10 @@ wifi_start(void)
 /* ---- joining, leaving, recovering (pandora_wifi.c's) ---- */
 
 static int wifi_restart_mission(PeachMhiDma calibration);
-static void pk_set_link(unsigned up, unsigned voluntary);
 
 static uint64_t pk_5ghz_since;          /* the last join on 5 GHz began (us); 0: none */
+static uint8_t pk_5ghz_ssid[32];
+static uint8_t pk_5ghz_ssid_len;
 
 static int
 pk_bss_score(const PeachWmiBss *b)
@@ -2178,11 +2365,22 @@ wifi_connection_request(void)
 		peach_rsn_clear(&wifi_rsn);
 		{
 			unsigned char mac[6];
+			PeachMhiDma saved_cal = wifi_wlfw.calibration;
 
 			memcpy(mac, wifi_wmi.mac, sizeof(mac));
-			err = wifi_restart_mission(wifi_wlfw.calibration);
-			if (!err && memcmp(mac, wifi_wmi.mac, sizeof(mac))) {
-				err = EIO;
+			for (unsigned attempt = 0; attempt < 3; attempt++) {
+				if (attempt > 0) {
+					pk_note("leave/switch restart retry %u/2 (prev err %d in %s)", attempt, err, wifi_step);
+					wifi_mhi_failure();
+					wifi_sleep(NULL, 200000);
+				}
+				err = wifi_restart_mission(saved_cal);
+				if (!err && memcmp(mac, wifi_wmi.mac, sizeof(mac))) {
+					err = EIO;
+				}
+				if (!err) {
+					break;
+				}
 			}
 		}
 		if (err) {
@@ -2198,8 +2396,15 @@ wifi_connection_request(void)
 	}
 	peach_net_status(&wifi_wmi, PeachNetAssociating, 0);
 	j = &wifi_request.join;
-	/* a join asked again within a minute of one on 5 GHz: that one failed, or was of no use. 2.4 GHz until the next start */
-	if (pk_5ghz_since != 0 && !pk_5ghz_off && wifi_now(NULL) - pk_5ghz_since < 60ull * 1000000) {
+	/* Switching to a different SSID clears any prior SSID's 5 GHz penalty (unless nw_pk_5ghz=0). */
+	if (pk_5ghz_off && pk_arg("nw_pk_5ghz", 1) != 0 &&
+	    (pk_5ghz_ssid_len != j->ssid_bytes || memcmp(pk_5ghz_ssid, j->ssid, j->ssid_bytes) != 0)) {
+		pk_5ghz_off = false;
+	}
+	/* a join asked again within a minute of one on 5 GHz for the SAME SSID: that one failed, or was of no use.
+	 * Switching to a different 5 GHz network (e.g. home Wi-Fi -> Wireless CarPlay AP) must NOT disable 5 GHz. */
+	if (pk_5ghz_since != 0 && !pk_5ghz_off && wifi_now(NULL) - pk_5ghz_since < 60ull * 1000000 &&
+	    pk_5ghz_ssid_len == j->ssid_bytes && memcmp(pk_5ghz_ssid, j->ssid, j->ssid_bytes) == 0) {
 		pk_5ghz_off = true;
 		pk_note("band: 5 GHz did not last a minute: 2.4 GHz from now on");
 	}
@@ -2237,6 +2442,14 @@ wifi_connection_request(void)
 		volatile unsigned char *passphrase = wifi_request.passphrase;
 
 		pk_5ghz_since = b->frequency > 4900 ? wifi_now(NULL) : 0;
+		pk_cur_ssid_len = j->ssid_bytes > 32 ? 32 : j->ssid_bytes;
+		memcpy(pk_cur_ssid, j->ssid, pk_cur_ssid_len);
+		if (b->frequency > 4900) {
+			pk_5ghz_ssid_len = j->ssid_bytes;
+			memcpy(pk_5ghz_ssid, j->ssid, j->ssid_bytes);
+		} else {
+			pk_5ghz_ssid_len = 0;
+		}
 		peach_net_selection(b, j->security);
 		pk_note("selected %02x:%02x:%02x:%02x:%02x:%02x at %u MHz, %d dBm", b->bssid[0], b->bssid[1], b->bssid[2],
 		    b->bssid[3], b->bssid[4], b->bssid[5], b->frequency, b->rssi);
@@ -2320,12 +2533,18 @@ wifi_restart_mission(PeachMhiDma calibration)
 {
 	PeachMhiDma arena;
 	bool need_cal = calibration.bytes == NULL;
+	int err;
 
 	pk_awdl_epoch++;                        /* (AirDrop) awdl0's vdevs are gone with the firmware */
 	wifi_step = "firmware restart";
 	WIFI_TRY(wifi_reset_endpoint());
+	if (!need_cal) {
+		wifi_dma_pin(calibration.iova);
+	}
+	wifi_dma_release_mission(need_cal ? 0 : calibration.iova);
 	if (pk_arena_dma.bytes == NULL) {
 		WIFI_TRY(wifi_allocate_dma(NULL, WIFI_DMA_BYTES, &pk_arena_dma));
+		wifi_dma_pin(pk_arena_dma.iova);
 	} else {
 		memset(pk_arena_dma.bytes, 0, WIFI_DMA_BYTES);
 	}
@@ -2346,12 +2565,14 @@ wifi_restart_mission(PeachMhiDma calibration)
 	memset(&wifi_srng_second, 0, sizeof(wifi_srng_second));
 	wifi_second_up = 0;
 	wifi_rxmac_count = 0;
+	memset(&wifi_mon_ring, 0, sizeof(wifi_mon_ring));
+	memset(&wifi_mon_memory, 0, sizeof(wifi_mon_memory));
+	wifi_mon_put = wifi_mon_last = wifi_mon_taken = 0;
+	pk_awdl_crashed = false;
 	memset(&wifi_rx, 0, sizeof(wifi_rx));
 	memset(&wifi_tx, 0, sizeof(wifi_tx));
 	memset(&wifi_station, 0, sizeof(wifi_station));
 	if (need_cal) {
-		int err;
-
 		WIFI_TRY(wifi_boot_firmware((PeachMhiDma){ 0 }));
 		wifi_step = "cold boot calibration (reload)";
 		err = peach_wlfw_calibrate(&wifi_wlfw);
@@ -2360,10 +2581,15 @@ wifi_restart_mission(PeachMhiDma calibration)
 			return EIO;
 		}
 		calibration = wifi_wlfw.calibration;
+		wifi_dma_pin(calibration.iova);
 		WIFI_TRY(wifi_reset_endpoint());
+		wifi_dma_release_mission(calibration.iova);
 		memset(pk_arena_dma.bytes, 0, WIFI_DMA_BYTES);
 	}
-	return wifi_mission_start(calibration);
+	err = wifi_mission_start(calibration);
+	pk_note("mission restart: err=%d DMA %llu KiB (pool %u, reused %u)",
+	    err, pk_dma_total >> 10, pk_dma_pool_count, pk_dma_reused);
+	return err;
 }
 
 static int
@@ -2474,6 +2700,8 @@ hakios_pk_start(void)
 		peach_rx_awdl = 1;
 		peach_htt_extra_vdevs = 1;
 		if (pk_awdl_q == NULL) {
+			unsigned d_arg = pk_arg("awdl_depth", 4);
+			pk_awdl_depth = (d_arg >= 1u && d_arg <= 8u) ? d_arg : 4u;
 			pk_awdl_air = kalloc_data(sizeof(*pk_awdl_air) * PEACH_WMI_EXTRA_TX, Z_WAITOK | Z_ZERO);
 			awdl_rate_start(&pk_awdl_rate, AWDL_RATES - 1);
 			pk_awdl_join.room = pk_arg("awdl_join", 1) ? AWDL_JOIN_ROOM : 0;
@@ -2517,7 +2745,7 @@ hakios_pk_start(void)
 	while (!err) {
 		unsigned rsn_phase;
 		uint64_t rx_before = wifi_rx.received, tx_before = wifi_tx.submitted;
-		static unsigned pk_idle_polls, pk_busy_streak;
+		static unsigned pk_idle_polls;
 		extern bool pk_has_tx_pending(void);
 		extern void pk_wait_us(unsigned us);
 
@@ -2712,56 +2940,73 @@ hakios_pk_start(void)
 				}
 			}
 			/* (12-06) the chip's own view of the link: last answer logged, next one asked */
-			if (wifi_tx.authorized && wifi_net_state == PeachNetOnline) {
-				static uint64_t beat_rx;
-				static unsigned beat_pstats, link_stale_beats, weak_rssi_beats;
-				static uint64_t beat_peer_gen;
+			{
+				static unsigned last_peer_stats_seen, weak_rssi_beats, dead_rx_beats;
+				static uint64_t last_rx_for_loss, last_tx_for_loss;
 
-				if (wifi_station.peer_generation != beat_peer_gen) {
-					beat_peer_gen = wifi_station.peer_generation;
-					beat_rx = wifi_rx.received;
-					beat_pstats = wifi_wmi.peer_stats;
-					link_stale_beats = weak_rssi_beats = 0;
-				} else {
-					int rssi = (int)wifi_wmi.peer_rssi;
-					/* Do not let cached peer_stats replies hide a dead AP: require actual RX progress */
-					if (wifi_rx.received != beat_rx) {
-						link_stale_beats = 0;
-					} else {
-						link_stale_beats++;
-					}
-					if (wifi_wmi.peer_stats != beat_pstats) {
-						weak_rssi_beats = (rssi < -90 && rssi > -120) ? weak_rssi_beats + 1 : 0;
-					}
-					beat_rx = wifi_rx.received;
-					beat_pstats = wifi_wmi.peer_stats;
-				}
-				if (wifi_wmi.peer_stats != 0) {
-					/* (12-06) peer_rssi is signed dBm on this firmware (-52 read as 4294967244) */
-					pk_note("link: RX rate %u kb/s, TX rate %u kb/s, signal %d dBm, answer %u",
-					    wifi_wmi.peer_rx_kbps, wifi_wmi.peer_tx_kbps, (int)wifi_wmi.peer_rssi, wifi_wmi.peer_stats);
-				}
-				if (link_stale_beats >= 4 || weak_rssi_beats >= 3) {
-					PeachNetRequest leave_req;
+				if (wifi_tx.authorized && wifi_net_state == PeachNetOnline) {
+					int loss_dbm = -(int)pk_arg("nw_pk_loss_dbm", 90);
+					unsigned loss_beats = pk_arg("nw_pk_loss_beats", 3);
 
-					pk_note("link lost: stale=%u weak=%u rssi=%d rx=%llu pstats=%u -> leaving",
-					    link_stale_beats, weak_rssi_beats, (int)wifi_wmi.peer_rssi,
-					    wifi_rx.received, wifi_wmi.peer_stats);
-					link_stale_beats = weak_rssi_beats = 0;
-					pk_set_link(0, 0);
-					bzero(&leave_req, sizeof(leave_req));
-					leave_req.action = PeachControlLeave;
-					(void)peach_net_request(&leave_req);
+					if (wifi_wmi.peer_stats != 0) {
+						/* (12-06) peer_rssi is signed dBm on this firmware (-52 read as 4294967244) */
+						int rssi = (int)wifi_wmi.peer_rssi;
+						pk_note("link: RX rate %u kb/s, TX rate %u kb/s, signal %d dBm, answer %u",
+						    wifi_wmi.peer_rx_kbps, wifi_wmi.peer_tx_kbps, rssi, wifi_wmi.peer_stats);
+						if (wifi_wmi.peer_stats != last_peer_stats_seen) {
+							last_peer_stats_seen = wifi_wmi.peer_stats;
+							dead_rx_beats = 0;
+							if (rssi <= loss_dbm && rssi >= -120) {
+								weak_rssi_beats++;
+							} else {
+								weak_rssi_beats = 0;
+							}
+						} else if (wifi_rx.received == last_rx_for_loss && wifi_tx.submitted != last_tx_for_loss) {
+							dead_rx_beats++;
+						} else {
+							dead_rx_beats = 0;
+						}
+						last_rx_for_loss = wifi_rx.received;
+						last_tx_for_loss = wifi_tx.submitted;
+						if (loss_beats != 0 && (dead_rx_beats >= loss_beats || weak_rssi_beats >= loss_beats)) {
+							pk_note("link lost (%s: rssi %d dBm, weak %u, dead_rx %u, answer %u): dropping en0 cleanly",
+							    dead_rx_beats >= loss_beats ? "stale peer_stats + active TX/no RX" : "weak RSSI",
+							    rssi, weak_rssi_beats, dead_rx_beats, wifi_wmi.peer_stats);
+							weak_rssi_beats = dead_rx_beats = 0;
+							(void)peach_tx_authorize(&wifi_tx, 0);
+							peach_rsn_clear(&wifi_rsn);
+							wifi_net_state = PeachNetReady;
+							peach_net_status(&wifi_wmi, PeachNetReady, EHOSTUNREACH);
+						}
+					}
+					if (wifi_tx.authorized && wifi_net_state == PeachNetOnline) {
+						(void)peach_wmi_request_peer_stats(&wifi_wmi, wifi_station.bssid);
+					}
 				} else {
-					(void)peach_wmi_request_peer_stats(&wifi_wmi, wifi_station.bssid);
+					last_peer_stats_seen = wifi_wmi.peer_stats;
+					last_rx_for_loss = wifi_rx.received;
+					last_tx_for_loss = wifi_tx.submitted;
+					weak_rssi_beats = dead_rx_beats = 0;
 				}
 			}
 			{
 				static uint64_t drops_seen;
 
 				if (wifi_rx.discarded != drops_seen) {
+					static unsigned rxexc_printed;
 					drops_seen = wifi_rx.discarded;
 					wifi_rx_drops_note("so far");
+					while (rxexc_printed < wifi_rx.rxexc_log_n && rxexc_printed < 8) {
+						unsigned k = rxexc_printed++;
+						const unsigned char *a1 = wifi_rx.rxexc_a1[k];
+						const unsigned char *a2 = wifi_rx.rxexc_a2[k];
+						const unsigned char *a3 = wifi_rx.rxexc_a3[k];
+						pk_note("rxexc[%u]: len=%u fc=%04x a1=%02x:%02x:%02x:%02x:%02x:%02x a2=%02x:%02x:%02x:%02x:%02x:%02x a3=%02x:%02x:%02x:%02x:%02x:%02x",
+						    k, wifi_rx.rxexc_len[k], wifi_rx.rxexc_fc[k],
+						    a1[0], a1[1], a1[2], a1[3], a1[4], a1[5],
+						    a2[0], a2[1], a2[2], a2[3], a2[4], a2[5],
+						    a3[0], a3[1], a3[2], a3[3], a3[4], a3[5]);
+					}
 				}
 			}
 			pk_polls = pk_poll_most = pk_tx_refused = 0;
@@ -2798,11 +3043,9 @@ hakios_pk_start(void)
 
 			if (wifi_awdl_waits()) {
 				pk_idle_polls = 0;
-				pk_busy_streak = 0;
 				sleep_us_val = 200;
 			} else if (!wifi_tx.bound) {
 				pk_idle_polls = 0;
-				pk_busy_streak = 0;
 				sleep_us_val = 5000;
 			} else if (wifi_rx.received != rx_before || wifi_tx.submitted != tx_before ||
 			    pk_has_tx_pending() || wifi_station.ba_pending || wifi_rsn.tx_action != 0) {
@@ -2811,16 +3054,13 @@ hakios_pk_start(void)
 				 * come in 250 us and there are 1024 buffers; something to send ends the sleep at once.
 				 */
 				pk_idle_polls = 0;
-				pk_busy_streak = 0;
 				sleep_us_val = 250;
 			} else if (wifi_net_state != PeachNetOnline) {
 				pk_idle_polls = 0;
-				pk_busy_streak = 0;
 				sleep_us_val = 500;
 			} else {
 				bool screen_off = (hakios_backlight_power != NULL && hakios_backlight_power() == 0);
 
-				pk_busy_streak = 0;
 				if (pk_idle_polls < 1000u) {
 					pk_idle_polls++;
 				}
@@ -2876,7 +3116,7 @@ static LCK_MTX_DECLARE(pk_lock, &pk_grp);
 static bool pk_tx_wake;
 char pk_want_cc[4];
 static PeachNetRequest pk_request;
-static unsigned pk_state = PeachNetStarting, pk_scan_pending, pk_scan_is_directed, pk_join_pending, pk_leave_pending, pk_online, pk_radio_up;
+static unsigned pk_state = PeachNetStarting, pk_scan_pending, pk_join_pending, pk_leave_pending, pk_online, pk_radio_up;
 static int pk_error, pk_join_result;
 static uint32_t pk_scan_gen, pk_join_gen, pk_leave_gen;
 static PeachWmiBss pk_bss[PEACH_WMI_BSS_ENTRIES], pk_current;
@@ -2910,7 +3150,6 @@ peach_net_request(const PeachNetRequest *request)
 		pk_request = *request;
 		if (request->action == PeachControlScan) {
 			pk_scan_pending = 1;
-			pk_scan_is_directed = request->scan_ssid_bytes > 0 && request->scan_ssid_bytes <= 32;
 		} else if (request->action == PeachControlJoin) {
 			pk_join_pending = 1;
 		} else {
@@ -3012,38 +3251,13 @@ peach_net_status(const PeachWmi *w, unsigned state, int error)
 		pk_channel_count = w->channel_count < PEACH_WMI_SCAN_CHANNELS ? w->channel_count : PEACH_WMI_SCAN_CHANNELS;
 		memcpy(pk_channels, w->channels, pk_channel_count * sizeof(pk_channels[0]));
 		if (w->scan_finished && !w->scan_active && w->scan_done) {
-			unsigned ncopy = w->bss_count < PEACH_WMI_BSS_ENTRIES ? w->bss_count : PEACH_WMI_BSS_ENTRIES;
-			if (pk_scan_is_directed) {
-				/* Merge directed probe hits without wiping visible APs from pk_bss[]. */
-				for (unsigned i = 0; i < ncopy; i++) {
-					unsigned j;
-					for (j = 0; j < pk_bss_count && memcmp(pk_bss[j].bssid, w->bss[i].bssid, 6) != 0; j++) {}
-					if (j < pk_bss_count) {
-						pk_bss[j] = w->bss[i];
-					} else if (pk_bss_count < PEACH_WMI_BSS_ENTRIES) {
-						pk_bss[pk_bss_count++] = w->bss[i];
-					} else {
-						unsigned weakest = 0;
-						for (unsigned k = 1; k < pk_bss_count; k++) {
-							if (pk_bss[k].rssi < pk_bss[weakest].rssi) {
-								weakest = k;
-							}
-						}
-						if (w->bss[i].rssi > pk_bss[weakest].rssi) {
-							pk_bss[weakest] = w->bss[i];
-						}
-					}
-				}
-			} else {
-				pk_bss_count = ncopy;
-				memcpy(pk_bss, w->bss, pk_bss_count * sizeof(pk_bss[0]));
-				pk_bss_at_us = wifi_now(NULL);
-			}
+			pk_bss_count = w->bss_count < PEACH_WMI_BSS_ENTRIES ? w->bss_count : PEACH_WMI_BSS_ENTRIES;
+			memcpy(pk_bss, w->bss, pk_bss_count * sizeof(pk_bss[0]));
+			pk_bss_at_us = wifi_now(NULL);
 		}
 	}
 	if (scan_done) {
 		pk_scan_pending = 0;
-		pk_scan_is_directed = 0;
 		pk_scan_gen++;
 	}
 	if (join_done) {
@@ -3206,6 +3420,7 @@ peach_net_receive(const void *packet, size_t bytes)
 void
 peach_net_stop(int error)
 {
+	printf("nw: pk: radio stopped err=%d phase=%u step=%s\n", error, wifi_phase, wifi_step ? wifi_step : "?");
 	peach_net_status(NULL, PeachNetFailed, error);
 	lck_mtx_lock(&pk_lock);
 	bzero(&pk_request, sizeof(pk_request));
@@ -3272,8 +3487,27 @@ pk_ask(const PeachNetRequest *request, uint32_t *gen, unsigned timeout_s)
 	was = *gen;
 	lck_mtx_unlock(&pk_lock);
 	err = peach_net_request(request);
+	/*
+	 * A join requested right after a leave/scan (e.g. Wireless CarPlay disconnecting home Wi-Fi
+	 * and joining the head unit AP) can collide with the ~10 s firmware restart. Wait up to 15 s
+	 * for the in-flight request to clear instead of failing in 15 us with EBUSY (result 2).
+	 */
+	if (err == EBUSY && request->action == PeachControlJoin) {
+		for (unsigned tries = 0; err == EBUSY && tries < 60 && pk_radio_up; tries++) {
+			lck_mtx_lock(&pk_lock);
+			if (pk_request.action != 0 || pk_scan_pending || pk_join_pending || pk_leave_pending) {
+				struct timespec q = { 0, 250 * 1000 * 1000 };
+				(void)msleep(&pk_request, &pk_lock, PZERO, "pk_busy", &q);
+			}
+			was = *gen;
+			lck_mtx_unlock(&pk_lock);
+			err = peach_net_request(request);
+		}
+	}
 	if (err) {
 		pk_note("request %u refused: %d", request->action, err);
+		printf("nw: pk: request %u refused: err=%d state=%u radio=%u pend=%u/%u/%u\n",
+		    request->action, err, pk_state, pk_radio_up, pk_scan_pending, pk_join_pending, pk_leave_pending);
 		return err;
 	}
 	lck_mtx_lock(&pk_lock);
@@ -3313,19 +3547,52 @@ static int
 sta_scan(const struct hakios_sta_scan *what)
 {
 	uint32_t min_s = pk_arg("nw_pk_scan_s", 10);
-	unsigned want_ssid = (what != NULL && what->ssid_length > 0 && what->ssid_length <= 32) ? what->ssid_length : 0;
+	bool directed = what != NULL && (what->frequency_count > 0 || what->ssid_length > 0);
 	PeachNetRequest r;
 	int err;
 
 	if (!pk_radio_up) {
-		return pk_bss_count ? 0 : ENETDOWN;
+		return ENETDOWN;
 	}
-	/* Keep radio on-channel while connected and debounce passive sweeps (no directed active scan). */
+	/* Targeted single-channel/SSID scans while disconnected (e.g. CarPlay 5g36 auto-join) need fresher scans. */
+	if (!pk_online && directed && min_s > 2) {
+		min_s = 2;
+	}
+	/* joined, or a scan heard something not long ago: what it heard (a passive sweep takes the radio off its channel) */
 	if (pk_online || pk_join_pending || (pk_bss_count != 0 && wifi_now(NULL) - pk_bss_at_us < (uint64_t)min_s * 1000000)) {
+		lck_mtx_lock(&pk_lock);
+		uint64_t now = wifi_now(NULL);
+		if (pk_online) {
+			pk_current.seen_us = now;
+			for (unsigned k = 0; k < pk_bss_count; k++) {
+				if (memcmp(pk_bss[k].bssid, pk_current.bssid, sizeof(pk_current.bssid)) == 0) {
+					pk_bss[k].seen_us = now;
+				}
+			}
+		} else if (!pk_join_pending && pk_bss_count != 0 && now - pk_bss_at_us < (uint64_t)min_s * 1000000) {
+			/*
+			 * Freshly scanned (< min_s) cache returned to satisfy a rapid retry (e.g. CarPlay
+			 * maxCacheAge=18ms): refresh timestamps on matching entries so CoreWiFi does not
+			 * filter every live AP out to 0 results and loop-disconnect Wi-Fi.
+			 */
+			for (unsigned k = 0; k < pk_bss_count; k++) {
+				bool match = true;
+				if (what != NULL && what->frequency_count > 0) {
+					match = false;
+					for (unsigned c = 0; c < what->frequency_count; c++) {
+						if (pk_bss[k].frequency == what->frequencies[c]) {
+							match = true;
+							break;
+						}
+					}
+				}
+				if (match) {
+					pk_bss[k].seen_us = now;
+				}
+			}
+		}
+		lck_mtx_unlock(&pk_lock);
 		return 0;
-	}
-	if (want_ssid) {
-		pk_note("scan target %.*s (kept passive)", (int)want_ssid, what->ssid);
 	}
 	bzero(&r, sizeof(r));
 	r.action = PeachControlScan;
@@ -3382,10 +3649,7 @@ sta_join(const struct hakios_sta_join *what)
 	int err;
 
 	if (!pk_radio_up) {
-		static unsigned down_logs;
-		if (down_logs++ < 8) {
-			pk_note("sta_join ENETDOWN: radio down (state=%u err=%d)", pk_state, pk_error);
-		}
+		printf("nw: pk: sta_join rejected: radio down (state=%u err=%d)\n", pk_state, pk_error);
 		return ENETDOWN;
 	}
 	if (what->ssid_length == 0 || what->ssid_length > 32) {
@@ -3445,9 +3709,14 @@ sta_state(struct hakios_sta_state *state)
 		 */
 		state->phase = HAKIOS_STA_JOINED;
 		pk_bss_to_sta(&pk_current, &state->bss);
-		if (wifi_wmi.peer_stats != 0 && (int)wifi_wmi.peer_rssi < 0 && (int)wifi_wmi.peer_rssi > -110) {
-			state->bss.rssi = (int16_t)wifi_wmi.peer_rssi;
-		} else if (state->bss.rssi == 0 || state->bss.rssi < -100) {
+		state->bss.age_ms = 0;
+		if (wifi_wmi.peer_stats != 0) {
+			int live_rssi = (int)wifi_wmi.peer_rssi;
+			if (live_rssi >= -100 && live_rssi <= -10) {
+				state->bss.rssi = live_rssi;
+			}
+		}
+		if (state->bss.rssi == 0 || state->bss.rssi < -100) {
 			state->bss.rssi = -65;
 		}
 	} else if (pk_join_pending) {
@@ -3722,6 +3991,22 @@ sysctl_hakios_wifi_diag(struct sysctl_oid *oidp __unused, void *arg1 __unused, i
 		APPEND(" %u:e%u/r%u/c%u/n%d",
 		    (ci->frequency - 5000) / 5, ci->err, ci->rx_frames, ci->cycles / 1000, (int)ci->noise);
 	}
+	APPEND("\nawdl: stg=%u ep=%u/%u freq=%u sec_up=%u sec_heard=%llu raw=%u/%u/l%u mon=%u/%u/%u/t%u rxm1=%u/%u tx=%u/%u/%u/%u heard=%u/%u\n"
+	    "awdl_miss: hit=%u miss=%u short=%u len=%u fc=%#x bssid=%02x:%02x:%02x:%02x:%02x:%02x h=%02x%02x%02x%02x%02x%02x%02x%02x\n",
+	    pk_awdl_stage, pk_awdl_epoch, pk_awdl_pass, BOARD_AWDL_FREQ, wifi_second_up,
+	    (unsigned long long)wifi_rx.second_heard,
+	    wifi_rx.awdl_raw_put, wifi_rx.awdl_raw_get, wifi_rx.awdl_raw_lost,
+	    wifi_mon_put, wifi_mon_last, wifi_mon_taken,
+	    wifi_mon_ring.tail.bytes ? *(volatile uint32_t *)wifi_mon_ring.tail.bytes / 2 : 0,
+	    wifi_rxmac[1].head.bytes ? *(volatile uint32_t *)wifi_rxmac[1].head.bytes : 0,
+	    wifi_rxmac[1].tail.bytes ? *(volatile uint32_t *)wifi_rxmac[1].tail.bytes : 0,
+	    pk_awdl_sent[0], pk_awdl_sent[1], pk_awdl_sent[3], pk_awdl_silent,
+	    pk_awdl_heard, pk_awdl_ours,
+	    wifi_rx.awdl_hit, wifi_rx.awdl_miss, wifi_rx.awdl_miss_short, wifi_rx.awdl_miss_len, wifi_rx.awdl_miss_fc,
+	    wifi_rx.awdl_miss_bssid[0], wifi_rx.awdl_miss_bssid[1], wifi_rx.awdl_miss_bssid[2],
+	    wifi_rx.awdl_miss_bssid[3], wifi_rx.awdl_miss_bssid[4], wifi_rx.awdl_miss_bssid[5],
+	    wifi_rx.awdl_miss_head[0], wifi_rx.awdl_miss_head[1], wifi_rx.awdl_miss_head[2], wifi_rx.awdl_miss_head[3],
+	    wifi_rx.awdl_miss_head[4], wifi_rx.awdl_miss_head[5], wifi_rx.awdl_miss_head[6], wifi_rx.awdl_miss_head[7]);
 #undef APPEND
 	return SYSCTL_OUT(req, buf, (size_t)pos + 1);
 }

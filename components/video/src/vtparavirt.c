@@ -301,6 +301,7 @@ struct item {
 	/* a frame to encode: its picture, its pixel buffer's UUID, its times (CMTime as the 'para' has it, big endian) */
 	IOSurfaceRef surface;
 	uint8_t uuid[16], pts[24], duration[24];
+	bool force_key;
 };
 
 #define PENDING_MAX 16
@@ -1317,6 +1318,30 @@ encoder_properties(void)
 		{ CFSTR("CleanAperture"), CFSTR("CFType") },
 		{ CFSTR("AllowTemporalCompression"), CFSTR("Boolean") },
 		{ CFSTR("PrioritizeEncodingSpeedOverQuality"), CFSTR("Boolean") },
+		{ CFSTR("Usage"), CFSTR("Number") },
+		{ CFSTR("BaseLayerFrameRate"), CFSTR("Number") },
+		{ CFSTR("BaseLayerFrameRateFraction"), CFSTR("Number") },
+		{ CFSTR("BaseLayerBitRateFraction"), CFSTR("Number") },
+		{ CFSTR("MaxFrameDelayCount"), CFSTR("Number") },
+		{ CFSTR("EnableLowLatencyRateControl"), CFSTR("Boolean") },
+		{ CFSTR("MaximizePowerEfficiency"), CFSTR("Boolean") },
+		{ CFSTR("ConstantBitRate"), CFSTR("Number") },
+		{ CFSTR("NumberOfPendingFrames"), CFSTR("Number") },
+		{ CFSTR("MaxH264SliceBytes"), CFSTR("Number") },
+		{ CFSTR("MaxAllowedFrameQP"), CFSTR("Number") },
+		{ CFSTR("MinAllowedFrameQP"), CFSTR("Number") },
+		{ CFSTR("MoreFramesBeforeStart"), CFSTR("Boolean") },
+		{ CFSTR("MoreFramesAfterEnd"), CFSTR("Boolean") },
+		{ CFSTR("PreserveDynamicHDRMetadata"), CFSTR("Boolean") },
+		{ CFSTR("PixelTransferProperties"), CFSTR("CFType") },
+		{ CFSTR("VideoResolutionAdaptation"), CFSTR("Boolean") },
+		{ CFSTR("ConnectionID"), CFSTR("CFType") },
+		{ CFSTR("NegotiationDetails"), CFSTR("CFType") },
+		{ CFSTR("SupportedThroughputModes"), CFSTR("CFType") },
+		{ CFSTR("AllowOpenGOP"), CFSTR("Boolean") },
+		{ CFSTR("EnableLTR"), CFSTR("Boolean") },
+		{ CFSTR("EncoderID"), CFSTR("CFType") },
+		{ CFSTR("DisplayEmptyMediaImmediately"), CFSTR("Boolean") },
 	};
 	enum { N = sizeof(list) / sizeof(list[0]) };
 	const void *keys[N + 1], *values[N + 1];
@@ -1371,6 +1396,13 @@ encode_one(struct session *s, struct item *f, bool behind)
 	picture.pData[1] = s->yuv + (size_t)s->width * s->height;
 	picture.pData[2] = picture.pData[1] + (size_t)(s->width / 2) * (s->height / 2);
 	picture.uiTimeStamp = scale > 0 ? (long long)(value * 1000 / scale) : (long long)(t0 / 1000);
+	if (f->force_key || s->frames_out == 0) {
+		static int fk_said;
+		(*s->h264)->ForceIntraFrame(s->h264, true);
+		if (f->force_key && fk_said++ < 8) {
+			vtpv_say("paravirtual encoder: ForceKeyFrame honored (frame %lld)", (long long)f->frame);
+		}
+	}
 	clock_gettime(CLOCK_MONOTONIC, &a);
 	int r = (*s->h264)->EncodeFrame(s->h264, &picture, &info);
 	clock_gettime(CLOCK_MONOTONIC, &b);
@@ -1493,7 +1525,10 @@ start_encoder(struct session *s, const uint8_t *m, uint32_t n)
 	}
 	/* real time, 60 frames a second at most, a key frame each two seconds; the bit rate after the size -- or what eset asked */
 	SEncParamExt p;
-	int threads = 4, bitrate = (int)((uint64_t)width * height * 5 > 20000000 ? 20000000 : (uint64_t)width * height * 5);
+	const char *pname = getprogname();
+	bool is_airplay = (pname != NULL && (strcmp(pname, "airplayd") == 0 || strcmp(pname, "avconferenced") == 0));
+	int threads = is_airplay ? 1 : 4;
+	int bitrate = (int)((uint64_t)width * height * 5 > 20000000 ? 20000000 : (uint64_t)width * height * 5);
 
 	if (s->want_bitrate > 0) {
 		bitrate = s->want_bitrate > 20000000 ? 20000000 : s->want_bitrate;
@@ -1528,7 +1563,7 @@ start_encoder(struct session *s, const uint8_t *m, uint32_t n)
 	p.sSpatialLayers[0].fFrameRate = p.fMaxFrameRate;
 	p.sSpatialLayers[0].iSpatialBitrate = bitrate;
 	p.sSpatialLayers[0].iMaxSpatialBitrate = UNSPECIFIED_BIT_RATE;
-	p.sSpatialLayers[0].sSliceArgument.uiSliceMode = SM_FIXEDSLCNUM_SLICE;
+	p.sSpatialLayers[0].sSliceArgument.uiSliceMode = is_airplay ? SM_SINGLE_SLICE : SM_FIXEDSLCNUM_SLICE;
 	p.sSpatialLayers[0].sSliceArgument.uiSliceNum = (unsigned int)threads;
 	int level = WELS_LOG_ERROR;
 	WelsTraceCallback trace = encoder_trace;
@@ -1576,6 +1611,31 @@ queue_encode_frame(struct session *s, const uint8_t *m, uint32_t n, IOSurfaceRef
 	memcpy(it->pts, pts, 24);
 	if (param(m, n, CC(',', 'd', 'u', 'r'), &type, &duration, &size) && size >= 24) {
 		memcpy(it->duration, duration, 24);
+	}
+	const uint8_t *fpr = NULL;
+	if (param(m, n, CC(',', 'f', 'p', 'r'), &type, &fpr, &size) && size > 0) {
+		CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, fpr, size, kCFAllocatorNull);
+		CFPropertyListRef dict = data != NULL ? CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL) : NULL;
+		if (dict != NULL && CFGetTypeID(dict) == CFDictionaryGetTypeID()) {
+			static const CFStringRef fk_keys[] = { CFSTR("ForceKeyFrame"), CFSTR("ForceRefresh") };
+			for (size_t k = 0; k < 2 && !it->force_key; k++) {
+				CFTypeRef val = CFDictionaryGetValue((CFDictionaryRef)dict, fk_keys[k]);
+				if (val == kCFBooleanTrue) {
+					it->force_key = true;
+				} else if (val != NULL && CFGetTypeID(val) == CFNumberGetTypeID()) {
+					int nv = 0;
+					if (CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &nv) && nv != 0) {
+						it->force_key = true;
+					}
+				}
+			}
+		}
+		if (dict != NULL) {
+			CFRelease(dict);
+		}
+		if (data != NULL) {
+			CFRelease(data);
+		}
 	}
 	it->surface = (IOSurfaceRef)CFRetain(surface);
 	s->frames_in++;
@@ -1626,10 +1686,10 @@ encoder_list(const struct header *h)
 	CFMutableArrayRef list = CFArrayCreateMutable(NULL, 0, &kCFTypeArrayCallBacks);
 	CFNumberRef type = number(CC('a', 'v', 'c', '1')), rating = number(400);
 	const void *keys[] = { CFSTR("VTCodecType"), CFSTR("VTCodecName"), CFSTR("CMClassImplementationName"), CFSTR("VTRating"),
-	    CFSTR("CMClassImplementationID") };
+	    CFSTR("CMClassImplementationID"), CFSTR("IsHardwareAccelerated"), CFSTR("SupportsFrameReordering") };
 	const void *values[] = { type, CFSTR("H.264"), CFSTR("ios-hyper Video Encoder - AVC (openh264)"), rating,
-	    CFSTR("com.ioshyper.videoencoder.openh264.avc") };
-	CFDictionaryRef entry = CFDictionaryCreate(NULL, keys, values, 5, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+	    CFSTR("com.ioshyper.videoencoder.openh264.avc"), kCFBooleanTrue, kCFBooleanFalse };
+	CFDictionaryRef entry = CFDictionaryCreate(NULL, keys, values, 7, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 	struct writer w = { 0 };
 
 	if (access("/private/var/tmp/vtpv-enc-off", F_OK) != 0) {
@@ -1986,15 +2046,26 @@ host_message(const uint8_t *m, uint32_t n, IOSurfaceRef surface)
 	case CC('e', 'c', 'o', 'p'): {
 		uint32_t type, size;
 		const uint8_t *key;
-		bool known = false;
+		CFPropertyListRef reply_val = NULL;
 
 		if (param(m, n, CC(',', 'k', 'e', 'y'), &type, &key, &size)) {
 			CFDataRef data = CFDataCreateWithBytesNoCopy(NULL, key, size, kCFAllocatorNull);
 			CFPropertyListRef name = data != NULL ? CFPropertyListCreateWithData(NULL, data, 0, NULL, NULL) : NULL;
 
-			known = name != NULL && CFGetTypeID(name) == CFStringGetTypeID() &&
-			    CFEqual(name, h.type == CC('d', 'c', 'o', 'p') ? CFSTR("UsingHardwareAcceleratedVideoDecoder") :
-			    CFSTR("UsingHardwareAcceleratedVideoEncoder"));
+			if (name != NULL && CFGetTypeID(name) == CFStringGetTypeID()) {
+				if (h.type == CC('d', 'c', 'o', 'p')) {
+					if (CFEqual(name, CFSTR("UsingHardwareAcceleratedVideoDecoder"))) {
+						reply_val = kCFBooleanTrue;
+					}
+				} else {
+					if (CFEqual(name, CFSTR("UsingHardwareAcceleratedVideoEncoder")) ||
+					    CFEqual(name, CFSTR("RealTime"))) {
+						reply_val = kCFBooleanTrue;
+					} else if (CFEqual(name, CFSTR("AllowFrameReordering"))) {
+						reply_val = kCFBooleanFalse;
+					}
+				}
+			}
 			if (name != NULL) {
 				CFRelease(name);
 			}
@@ -2002,14 +2073,31 @@ host_message(const uint8_t *m, uint32_t n, IOSurfaceRef surface)
 				CFRelease(data);
 			}
 		}
-		if (known) {
+		if (reply_val != NULL) {
 			struct writer w = { 0 };
 
 			w_header(&w, h.type, FLAG_REPLY, h.uuid, h.request);
 			w_s32(&w, CC(',', 'e', 'r', 'r'), 0);
-			w_plist(&w, CC(',', 'v', 'a', 'l'), kCFBooleanTrue);
+			w_plist(&w, CC(',', 'v', 'a', 'l'), reply_val);
 			send_to_guest(&w);
 		} else {
+			static int ecop_miss_said;
+			const char *pname = getprogname();
+			bool is_cp = (pname != NULL && (strcmp(pname, "airplayd") == 0 || strcmp(pname, "avconferenced") == 0));
+			if ((is_cp || ecop_miss_said < 8) && ecop_miss_said < 24) {
+				char kname[128] = "?";
+				if (param(m, n, CC(',', 'k', 'e', 'y'), &type, &key, &size)) {
+					CFDataRef kd = CFDataCreateWithBytesNoCopy(NULL, key, size, kCFAllocatorNull);
+					CFPropertyListRef kn = kd != NULL ? CFPropertyListCreateWithData(NULL, kd, 0, NULL, NULL) : NULL;
+					if (kn != NULL && CFGetTypeID(kn) == CFStringGetTypeID()) {
+						CFStringGetCString(kn, kname, sizeof(kname), kCFStringEncodingUTF8);
+					}
+					if (kn != NULL) CFRelease(kn);
+					if (kd != NULL) CFRelease(kd);
+				}
+				vtpv_say("paravirtual %s missing prop '%s' -> -12900", h.type == CC('e', 'c', 'o', 'p') ? "ecop" : "dcop", kname);
+				ecop_miss_said++;
+			}
 			reply_status(&h, -12900);   /* kVTPropertyNotSupportedErr */
 		}
 		break;

@@ -348,6 +348,25 @@ int peach_htt_config_rx_monitor(PeachHtt *h, unsigned pdev, unsigned ring)
     }
     return send_message(h, command, sizeof(command));
 }
+/* (HakiOS) surgical AWDL filter on the STA pdev (for opt-in awdl_mcc=1): preserves STA BlockAckReq + FP data,
+ * adds management + data frames without flooding CTRL (ACK/RTS/CTS/BA) into RxException. */
+int peach_htt_config_rx_awdl_sta(PeachHtt *h, unsigned pdev)
+{
+    if (!h || !h->confirmed || h->setup_pending || !h->rx_config_sent || pdev != h->rx_pdev)
+        return PeachMhiInvalid;
+    uint32_t command[33] = {0};
+    command[0] = 0xc | pdev << 8 | 1u << 26; /* ring 0; offsets valid */
+    command[1] = h->rx_buffer_bytes;
+    command[2] = 0x2cb65b6d; /* MO mgmt (needed for AWDL action frames) */
+    command[3] = 0x0002db6d; /* FP mgmt */
+    command[4] = 1u << 24;   /* keep STA FP CTRL BlockAckReq only (no ACK/RTS/CTS/BA flood) */
+    command[5] = 0x05b6db6d; /* FP + MO data (for AWDL data frames) */
+    command[6] = 1u | 4u | 8u;
+    command[7] = PEACH_HTT_RX_PACKET_OFFSET;
+    command[8] = PEACH_HTT_RX_MPDU_OFFSET << 16;
+    command[9] = PEACH_HTT_RX_MSDU_OFFSET;
+    return send_message(h, command, sizeof(command));
+}
 /* (HakiOS) the station's selection (data, BlockAckReq), and the same layout, for the second MAC */
 int peach_htt_config_rx_station(PeachHtt *h, unsigned pdev)
 {

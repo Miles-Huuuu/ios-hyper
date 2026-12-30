@@ -59,12 +59,15 @@ static void write_arpa(struct awdl_core *c, struct awdl_writer *w)
 
 static void write_data_path_state(struct awdl_core *c, struct awdl_writer *w)
 {
+    const uint16_t smap = awdl_social_map(c->cfg.seq);
+    const uint16_t flags = smap ? AWDL_DPS_FLAGS : (uint16_t)(AWDL_DPS_FLAGS & ~AWDL_DPS_SOCIAL_CHANNEL_MAP);
     awdl_w_begin(w, AWDL_TLV_DATA_PATH_STATE);
-    awdl_w_u16(w, AWDL_DPS_FLAGS);
+    awdl_w_u16(w, flags);
     awdl_w_u8(w, (uint8_t)c->cfg.country[0]);
     awdl_w_u8(w, (uint8_t)c->cfg.country[1]);
     awdl_w_u8(w, 0);
-    awdl_w_u16(w, awdl_social_map(c->cfg.seq));
+    if (smap)
+        awdl_w_u16(w, smap);
     awdl_w_bytes(w, c->cfg.addr, 6);
     awdl_w_u16(w, 0);  // extension flags
     awdl_w_end(w);

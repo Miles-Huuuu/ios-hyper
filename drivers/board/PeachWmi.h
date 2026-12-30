@@ -80,10 +80,10 @@ typedef struct {
 } PeachWmiAssociation;
 
 typedef struct {
-    unsigned installed;
+    unsigned installed, key_bytes, cipher;
     uint32_t generation;
     uint64_t rsc;
-    unsigned char bytes[16];
+    unsigned char bytes[32];
 } PeachWmiKey;
 typedef struct {
     PeachHtc *htc;
@@ -134,7 +134,7 @@ typedef struct {
     /* the frames queued on AirDrop's vdev: state 0 free, 1 with the firmware, 2 answered (status) */
     PeachMhiDma extra_dma;
     struct { unsigned id, state, status; } extra_tx[PEACH_WMI_EXTRA_TX];
-    unsigned extra_serial;
+    unsigned extra_serial, extra_cursor, extra_slot_full, extra_htc_full;
     unsigned char scan_target_ssid[32], scan_target_bssid[6];
     unsigned vdev_ht; /* (HakiOS) set by the station before vdev start: the channel in HT20 mode */
     unsigned vdev_streams; /* (HakiOS 2026-12-06) set by the station before vdev start: 1 or 2 */
@@ -231,6 +231,7 @@ int peach_wmi_extra_ack(PeachWmi *, unsigned vdev, const unsigned char mac[6], u
 int peach_wmi_extra_queue(PeachWmi *, const void *, size_t, unsigned vdev, unsigned frequency, unsigned rate, unsigned *slot);
 /* the firmware's word on SLOT: -1 not yet; else the slot is free again: 0 acknowledged, 1 discarded, 2 inspect, 3 no ACK */
 int peach_wmi_extra_done(PeachWmi *, unsigned slot);
+int peach_wmi_extra_reclaim(PeachWmi *, unsigned slot);
 int peach_wmi_mgmt_rx(PeachWmi *, PeachWmiMgmt *);
 /* Caller has already validated the AP's successful on-air association
  * response. WMI ASSOC_CONF only acknowledges the firmware configuration.
@@ -244,6 +245,8 @@ int peach_wmi_vdev_up(PeachWmi *);
  * do not authorize the port; RX PN setup and the 4-way exchange remain. */
 int peach_wmi_install_ccmp(PeachWmi *, const PeachHtt *, unsigned group, unsigned index,
                            const unsigned char key[16], uint64_t rsc);
+int peach_wmi_install_tkip_group(PeachWmi *, const PeachHtt *, unsigned index,
+                                 const unsigned char key[32], uint64_t rsc);
 /* Submit firmware peer authorization only after real association and, for
  * protected peers, successful key ACKs plus matching HTT security state. */
 int peach_wmi_authorize(PeachWmi *, const PeachHtt *);

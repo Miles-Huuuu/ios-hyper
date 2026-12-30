@@ -87,10 +87,17 @@ hakios_airplay_init(void)
 	struct stat st;
 	unsigned changed = 0;
 
-	if (strcmp(getprogname(), "airplayd") != 0 || stat(system_path, &st) == 0) {
+	if (strcmp(getprogname(), "airplayd") != 0) {
 		return;
 	}
-	if (stat(our_path, &st) != 0) {
+	int has_ap = (stat(system_path, &st) == 0);
+	int has_cp = (stat("/System/Library/Audio/Plug-Ins/HAL/CarPlayHalogen.driver/CarPlayHalogen", &st) == 0);
+	int has_our_ap = (stat(our_path, &st) == 0);
+	say("HAL check: sys AirPlayHalogen=%d CarPlayHalogen=%d our AirPlayHalogen=%d", has_ap, has_cp, has_our_ap);
+	if (has_ap) {
+		return;
+	}
+	if (!has_our_ap) {
 		say("no AirPlayHalogen.driver in the system or in the boot image: AirPlay does not start");
 		return;
 	}
