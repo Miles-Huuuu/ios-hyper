@@ -125,6 +125,8 @@ run tweak_order_test "$HERE/tweak_order_test.c"
 run ir_test -fsanitize=address,undefined "$HERE/ir_test.c"
 # the constant put into Swift's timers (components/clock/swift_clock.h)
 run swift_clock_test "$HERE/swift_clock_test.c"
+# which heading each control of "Add a Control" goes under (components/rear/sb_gallery.c)
+run sb_gallery_test -w -fsanitize=address,undefined "$HERE/sb_gallery_test.c"
 # Choicy's settings in the tweak loader, read from sample preferences (components/tweaks/choicy.h)
 run choicy_test "$HERE/choicy_test.c"
 
