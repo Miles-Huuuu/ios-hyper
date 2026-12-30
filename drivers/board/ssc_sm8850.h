@@ -795,9 +795,9 @@ SYSCTL_INT(_hw_sensors, OID_AUTO, temp, CTLFLAG_RD | CTLFLAG_LOCKED, __DEVOLATIL
     "the barometer's temperature, thousandths of a degree C: the sensor hub (ssc=3)");
 
 /*
- * (12-30) The compass (50 samples a second), its calibration and the barometer run only while somebody reads hw.sensors.mag
- * (libhakios-motion, in an app that asks for motion, reads it and then the pressure), and SSC_READ_FOR_US after; what was
- * measured last stands meanwhile. The accelerometer and the gyroscope stay on: the rotation is followed all the time.
+ * (12-30) The compass (50 samples a second) and its calibration run only while somebody reads hw.sensors.mag (backboardd's
+ * hid_hub.h while a client of its compass has set an interval; libhakios-motion in an app that asks for motion), and
+ * SSC_READ_FOR_US after; what was measured last stands meanwhile. The accelerometer and the gyroscope stay on.
  */
 #define SSC_READ_FOR_US         10000000ull
 static uint32_t ssc_demand;
@@ -1101,37 +1101,37 @@ ssc_look(void)
 	}
 }
 
-/* the compass, its calibration and the barometer, on or off (ssc_demand=1) */
+/* the compass and its calibration, on or off (ssc_demand=1) */
 static void
-ssc_field(bool on, uint32_t mag_rate, uint32_t pressure_rate)
+ssc_field(bool on, uint32_t mag_rate)
 {
 	static uint32_t times;
 
 	for (unsigned index = 80; index < 92; index++) {
 		struct ssc_stream *st = &ssc_streams[index];
 		struct ssc_sensor *sensor = &ssc_found[st->sensor];
-		bool mag = strcmp(st->type, "mag") == 0, pressure = strcmp(st->type, "pressure") == 0;
+		bool mag = strcmp(st->type, "mag") == 0;
 		uint8_t config[8];
 		struct ssc_pb c = { config, 0, sizeof(config), false };
 
-		if (st->role != SSC_ROLE_DATA || !(mag || pressure || strcmp(st->type, "mag_cal") == 0)) {
+		if (st->role != SSC_ROLE_DATA || !(mag || strcmp(st->type, "mag_cal") == 0)) {
 			continue;
 		}
-		if (on && (mag || pressure)) {
-			ssc_pb_fixed32(&c, 1, mag ? mag_rate : pressure_rate);
+		if (on && mag) {
+			ssc_pb_fixed32(&c, 1, mag_rate);
 		}
-		(void)ssc_request(index, sensor->low, sensor->high, !on ? SSC_MSG_DISABLE : mag || pressure ? SSC_MSG_SENSOR_CONFIG :
+		(void)ssc_request(index, sensor->low, sensor->high, !on ? SSC_MSG_DISABLE : mag ? SSC_MSG_SENSOR_CONFIG :
 		    SSC_MSG_ONCHANGE_CONFIG, config, c.n);
 	}
 	ssc_field_on = on;
 	if (times++ < 12) {
-		ssc_say("ssc: the compass and the barometer are %s\n", on ? "read: on" : "read by nobody: off");
+		ssc_say("ssc: the compass is %s\n", on ? "read: on" : "read by nobody: off");
 	}
 }
 
-/* ssc=3: what comes, handled for so long, and the compass and the barometer switched as they are read */
+/* ssc=3: what comes, handled for so long, and the compass switched as it is read */
 static void
-ssc_serve(uint32_t ms, uint32_t mag_rate, uint32_t pressure_rate)
+ssc_serve(uint32_t ms, uint32_t mag_rate)
 {
 	uint64_t end = now_us() + (uint64_t)ms * 1000, now;
 
@@ -1142,7 +1142,7 @@ ssc_serve(uint32_t ms, uint32_t mag_rate, uint32_t pressure_rate)
 		}
 		ssc_field_asked = false;
 		if ((now_us() - ssc_field_read < SSC_READ_FOR_US) != ssc_field_on) {
-			ssc_field(!ssc_field_on, mag_rate, pressure_rate);
+			ssc_field(!ssc_field_on, mag_rate);
 		}
 	}
 }
@@ -1167,6 +1167,7 @@ ssc_stream_test(void)
 		{ "mag_cal", 0 },
 	};
 	unsigned started[12], count = 0;
+	uint32_t again = 0;
 	bool have_ttw = false;
 
 	for (unsigned j = 0; j < ssc_found_count; j++) {
@@ -1203,14 +1204,16 @@ ssc_stream_test(void)
 		}
 	}
 	if (ssc_level >= 3) {
-		/* ssc=3: the streams stay on for good; the kept lines said again for ten minutes, then a summary every 5 min */
+		/* ssc=3: the streams stay on for good; the kept lines said again with ssc_again=N, and a summary every 5 min */
 		ssc_say("ssc: %u streams on for iOS (ssc=3)\n", count);
-		/* boot-arg ssc_demand=1: the compass and the barometer run only while an app reads them (0, the default: always) */
+		/* boot-arg ssc_demand=1: the compass runs only while something reads it (0, the default: always) */
 		(void)PE_parse_boot_argn("ssc_demand", &ssc_demand, sizeof(ssc_demand));
+		/* boot-arg ssc_again=N: the kept lines are said again N times, every 15 s (0, the default: not) */
+		(void)PE_parse_boot_argn("ssc_again", &again, sizeof(again));
 		for (unsigned round = 1;; round++) {
-			ssc_serve(15000, service[2].rate_bits, service[3].rate_bits);
-			if (round <= 40) {
-				tell("ssc: AGAIN %u/40 (%u lines):\n", round, ssc_kept_count);
+			ssc_serve(15000, service[2].rate_bits);
+			if (round <= again) {
+				tell("ssc: AGAIN %u/%u (%u lines):\n", round, again, ssc_kept_count);
 				for (unsigned i = 0; i < ssc_kept_count; i++) {
 					tell("%s", ssc_kept[i]);
 				}
