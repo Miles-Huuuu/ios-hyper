@@ -282,6 +282,7 @@ tags yet, so the current work is one section.
 - Rows in a scrolled list no longer show another row's title
 - The speaker no longer switches off for a moment as a sound begins
 - The two fastest cores stop at 3.65 GHz instead of 4.61: half the power at the top (`scmi_prime_max=0`: as before)
+- The two fastest cores idle slower while the display is off (`scmi_prime_idle=0`: as before)
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
