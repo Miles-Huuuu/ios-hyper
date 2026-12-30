@@ -4,6 +4,7 @@ What changed on the phone since the first release, oldest first.
 
 ## 2026-12-13
 
+- Installing iOS's storage: the installer waits until the phone has really started it, and shows what the phone said when it fails (#71)
 - First public release: iOS 27
 - Faster start, without a black screen
 - Boot menu keeps logs after a crash
