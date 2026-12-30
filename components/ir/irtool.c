@@ -27,8 +27,6 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
-#define HAKIOS_IR_HOST_TEST 1
-#undef HAKIOS_IR_HOST_TEST
 #include "../../include/board/hakios_ir.h"
 #include "ir_codes.h"
 

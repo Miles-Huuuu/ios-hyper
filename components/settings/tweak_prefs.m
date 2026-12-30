@@ -1627,7 +1627,7 @@ xiaomi_tool_icon(UIColor *bg, NSString *symbolName)
 @end
 
 @implementation HKXiaomiController {
-	NSArray<NSArray<NSNumber *> *> *_parts;
+	NSArray<NSArray<NSNumber *> *> *_parts;         // the groups, and the rows in each
 	BOOL _zh;
 }
 

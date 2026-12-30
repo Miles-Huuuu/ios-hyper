@@ -128,22 +128,24 @@ soccp_usb_host_connected(void)
 }
 
 static bool
-soccp_is_pc_usb_host(uint32_t chg_type, uint32_t pd_type)
+soccp_is_pc_usb_host(bool ok_chg_type, uint32_t chg_type, bool ok_pd_type, uint32_t pd_type)
 {
 	/* Explicit SDP (chg_type == 1) is always a computer USB host port. */
-	if (chg_type == 1u) {
+	if (ok_chg_type && chg_type == 1u) {
 		return true;
 	}
 	/*
 	 * Explicit DCP (chg_type == 3) with negotiated USB-PD (pd_type == 10 fixed PD or 11 PPS)
-	 * is a dedicated wall charger; exempt it from stale DWC3 software VBUS/mux flags
-	 * (Sm8850 sets SW_SESSVLD_SEL | UTMI_OTG_VBUS_VALID, so mux/data can stay
-	 * latched after a previous PC connection and wrongly pin 45W/100W bricks to 5V/0.5A).
+	 * is a dedicated wall charger; exempt it from stale DWC3 software VBUS/mux flags.
 	 */
-	if (chg_type == 3u && (pd_type == 10u || pd_type == 11u)) {
+	if (ok_chg_type && ok_pd_type && chg_type == 3u && (pd_type == 10u || pd_type == 11u)) {
 		return false;
 	}
 	if (soccp_usb_host_connected()) {
+		return true;
+	}
+	/* Upstream af1f6a9: only apply BC1.2/PD heuristic when both MCA reads succeeded. */
+	if (ok_chg_type && ok_pd_type && pd_type == 0u && chg_type <= 2u) {
 		return true;
 	}
 	return false;
@@ -1100,9 +1102,9 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 	bool ok_ibus = mca_read_u32(MCA_PROP_BUS_CURR, &ibus);
 	bool ok_icl = mca_read_u32(MCA_PROP_USB_ICL, &icl);
 	(void)mca_read_u32(MCA_PROP_USB_ONLINE, &online);
-	(void)mca_read_u32(MCA_PROP_CHG_TYPE, &chg_type);
+	bool ok_chg_type = mca_read_u32(MCA_PROP_CHG_TYPE, &chg_type);
 	(void)mca_read_u32(MCA_PROP_CHG_STATUS, &chg_sts);
-	(void)mca_read_u32(MCA_PROP_PD_TYPE, &pd_type);
+	bool ok_pd_type = mca_read_u32(MCA_PROP_PD_TYPE, &pd_type);
 	(void)mca_read_u32(MCA_PROP_PACK_VBAT, &pack_vbat);
 	(void)mca_read_u32(MCA_PROP_PACK_IBAT, &pack_ibat); /* qcom_subpmic sign: negative=charging, positive=discharging */
 
@@ -1862,8 +1864,8 @@ soccp_mca_fastchg_step(unsigned round, uint32_t *last_vbus)
 
 	/* Unlock USB ICL (<=3000 mA on wall chargers; <=500 mA on PC USB hosts/SDP) and JEITA-guarded buck FCC */
 	bool wls_only = wls_attached;
-	bool pd_dcp = !wls_only && online != 0 && chg_type == 3u && (pd_type == 10u || pd_type == 11u);
-	bool pc_usb = !wls_only && soccp_is_pc_usb_host(chg_type, pd_type);
+	bool pd_dcp = !wls_only && online != 0 && ok_chg_type && ok_pd_type && chg_type == 3u && (pd_type == 10u || pd_type == 11u);
+	bool pc_usb = !wls_only && soccp_is_pc_usb_host(ok_chg_type, chg_type, ok_pd_type, pd_type);
 	__atomic_store_n(&soccp_wls_active, wls_only ? 1u : 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&soccp_pd_dcp_active, pd_dcp ? 1u : 0u, __ATOMIC_RELEASE);
 	__atomic_store_n(&soccp_pc_usb_active, pc_usb ? 1u : 0u, __ATOMIC_RELEASE);

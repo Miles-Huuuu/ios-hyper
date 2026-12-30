@@ -159,7 +159,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-weather-xr.dylib -framework
 # (2026-12-17) a wallpaper made from a photo is saved: HEIC (no HEVC encoder here) written as PNG in PosterBoard and the
 # Photos wallpaper maker (components/wallpaper/inject_heicpng.c)
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-heicpng.dylib -framework CoreFoundation -framework ImageIO -lobjc -o "$O/libhakios-heicpng.dylib" "$RN/../components/wallpaper/inject_heicpng.c"
-# CoreImage .scube 3D LUT photo filter fallback (/hakios/share/coreimage-scube) without reflashing system27.apfs
+# Photos & Video Edit (Filters / Adjustments): CIKernel reflection redirect + .scube/.metallib fallback
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-photoluts.dylib -framework Foundation -lobjc -o "$O/libhakios-photoluts.dylib" "$RN/../components/wallpaper/inject_photoluts.m"
 # Home Screen Customize sheet weather icon CGImage fallback (SpringBoard, from jiuyan660)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sbstyle.dylib \

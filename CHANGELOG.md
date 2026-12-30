@@ -218,6 +218,19 @@ tags yet, so the current work is one section.
 - Settings > Xiaomi > Accessibility, all off unless turned on: Back gesture (called Edge Back before), Quick ball (a floating button
   with five actions) and Side toolbox (apps from a line at the screen's edge). Not in landscape or on the Lock Screen
 - Xiaomi 17 Pro Max: no thin line any more in the middle of the screen, nor a free pixel at its left edge
+
+## 2026-12-28
+
+- Camera and video use far less of the CPU: their picture is put on the screen by the GPU now. With the camera open, copying it took
+  almost three cores (`fb_yuvlayer=1` for the old way)
+- Older apps and games that use OpenGL ES 1 work, and ES 2 apps find the multisampling they look for
+- An app that makes a new OpenGL context after closing one no longer draws into the closed one
+- iCloud Photos: a file has a change count, which iOS asks for after a download (the cause was found by jiuyan660; not tested yet)
+- USB and the battery wake the CPU less often while the phone is idle
+- Games: a full-screen game's picture is put on the screen by the GPU too (`fb_applayer=1` for the old way)
+- The graphics driver pauses while it waits for the GPU instead of asking again without end
+- Camera: turning and resizing its picture takes less of the CPU
+- OpenGL: a context can share textures the way Core Image asks for it
 - Siri opens apps and sets timers and alarms (this needs the iOS system built and written again: it now has Siri's plug-ins)
 - Apple Account and App Store: newer sign-in parts, by jiuyan660. **Read the Apple Account warning in the README first:** with app
   decryption set up, a download can authorize the phone as one of your account's five computers
@@ -226,6 +239,19 @@ tags yet, so the current work is one section.
 - OpenGL: SceneKit pictures and ES 3 programs that read what is already drawn work; System Check's GPU page passes in full
 - AirPods open their card from a few centimetres away: this phone hears them weaker than an iPhone does
 - The GPU writes only the colour targets a draw uses (from OneiOS)
+
+## 2026-12-29
+
+- Metal: smooth edges in all apps
+- Metal: more of what apps ask of the GPU works, such as parallel drawing and sample positions
+- Metal: a layer an app sets up but never draws into takes no GPU time or tile memory any more
+- The times apps read of their GPU work are right: they were up to a millisecond off
+- Control Center button that restarts straight into HyperOS
+- Brightness stays as you set it after a restart
+- Settings > Xiaomi: double tap to turn off the locked screen (off by default)
+- Settings > Xiaomi: custom Face ID animation at the Dynamic Island (off by default)
+- Carrier name goes away in airplane mode
+- AirDrop: boot argument `awdl_ch=149` for iPhones sold in China and the US (off by default)
 
 ## 2026-12-24
 
@@ -236,6 +262,15 @@ tags yet, so the current work is one section.
 - Settings > Battery shows its page and Battery Health
 - Two SIMs: each has its own ICCID and carrier name in About, and the Phone app can call from either
 - Sound of calls on SIM 2 (not confirmed on a phone yet)
+
+## 2026-12-29
+
+- Apple Account sign-in no longer goes through an address that exists only on one network (#52, csca-668)
+- Bluetooth no longer crashes at the start on some builds (#52, csca-668)
+- A long system install keeps going when the USB connection drops (#52, csca-668)
+- A fresh build makes the pieces for screen recording, Siri and sign-in by itself (#53)
+- iOS uses less processor time: Apple's checks for its own developers are left out of the kernel
+- Xiaomi 17 Pro: first support, from pandora-ios (liuran001); cameras and speakers are off on it for now
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 

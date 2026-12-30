@@ -87,6 +87,7 @@ WHOLE_MODELS = ('System/Library/PrivateFrameworks/SpotlightResources.framework/R
                 'System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_en.bundle/',
                 'System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_zh_Hans.bundle/',
                 'System/Library/PrivateFrameworks/MCCKitCategorization.framework/BlackPearlAssets/',
+                # Photos Edit -> Filters / Adjustments: keep CoreImage .scube 3D LUTs and .metallib shaders
                 'System/Library/Frameworks/CoreImage.framework/',
                 # (2026-12-01) the tones' catalog and its own tones (.caf/.m4r, left out by SKIP_EXT): with Library/Ringtones
                 'System/Library/PrivateFrameworks/ToneLibrary.framework/',

@@ -35,6 +35,7 @@
 #include <sys/board/input.h>
 #include "log.h"          /* (iOS 27 track) the loader's log at once: the kernel's ring is overwritten */
 #include "fp_goodix_us2.h" /* read-only popsicle goodix_us2 FOD target hitbox (opt-in fod_probe=1) */
+#include "board.h"
 #include <sys/systm.h>
 #include <vm/vm_kern.h>
 #include <vm/vm_kern_xnu.h>  /* xnu-12377: the KMA flags and kmem_alloc moved to the internal header */
@@ -1583,8 +1584,10 @@ touch_start(void)
 		touch_max_x = tcm_in[4 + 32] | tcm_in[4 + 33] << 8;
 		touch_max_y = tcm_in[4 + 34] | tcm_in[4 + 35] << 8;
 		if (touch_max_x < 2 || touch_max_y < 2) {
-			touch_max_x = 1200;
-			touch_max_y = 2608;
+			const bool pandora = hakios_board_named("pandora");
+
+			touch_max_x = pandora ? 1220 : 1200;    /* the panel's pixels */
+			touch_max_y = pandora ? 2656 : 2608;
 		}
 	}
 	report = TCM_REPORT_THP;

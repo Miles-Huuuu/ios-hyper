@@ -36,6 +36,7 @@
 #include <stddef.h>
 #include <stdarg.h>
 
+#include "board.h"             /* hakios_peach_board_file() */
 #include "cache.h"
 #include "kernel.h"
 
@@ -47,6 +48,11 @@
 
 extern uint32_t hakios_backlight_power(void) __attribute__((weak));
 static int pk_power_save = 1;
+static unsigned int pk_keepalive_s = 45;
+static uint64_t pk_ka_sent;
+static uint64_t pk_last_tx_us;
+static uint64_t pk_last_tx_seen;
+static unsigned pk_standby_retries;
 #include "PeachHtt.h"
 #include "PeachWmi.h"
 #include "PeachSrng.h"
@@ -264,45 +270,41 @@ wifi_dma_health(void)
 #define WIFI_IOVA_LIMIT 0xb0010000ull   /* the DDR range told to the firmware, as CNSS's host_cap on these phones */
 #define WIFI_MSI_OFFSET 0x808000u
 #define WIFI_RECOVERIES 3u
+#define PK_DMA_MAX_BLOCKS 256u
 
-#define PK_DMA_POOL_MAX 96u
-struct pk_dma_slot {
-	void    *bytes;
+struct pk_dma_block {
+	void *bytes;
 	uint64_t iova;
-	size_t   rounded;
-	bool     in_use;
-	bool     pinned;
+	size_t rounded;
+	bool in_use;
 };
-static struct pk_dma_slot pk_dma_pool[PK_DMA_POOL_MAX];
-static unsigned pk_dma_pool_count;
-static unsigned pk_dma_reused;
+
 static uint64_t pk_dma_total;
+static uint64_t pk_dma_used;
+static struct pk_dma_block pk_dma_blocks[PK_DMA_MAX_BLOCKS];
+static unsigned pk_dma_block_count;
+static PeachMhiDma pk_arena_dma;
+static PeachMhiDma wifi_rddm;
+static PeachMhiDma pk_second_extra_dma;
+static PeachMhiDma pk_cal_dma;
 
 static void
-wifi_dma_pin(uint64_t iova)
+wifi_recycle_dma(const void *keep_cal)
 {
-	if (iova == 0) {
-		return;
-	}
-	for (unsigned i = 0; i < pk_dma_pool_count; i++) {
-		if (pk_dma_pool[i].iova == iova) {
-			pk_dma_pool[i].pinned = true;
-			return;
-		}
-	}
-}
+	uint64_t kept = 0;
 
-static void
-wifi_dma_release_mission(uint64_t keep_cal_iova)
-{
-	for (unsigned i = 0; i < pk_dma_pool_count; i++) {
-		if (pk_dma_pool[i].pinned || (keep_cal_iova != 0 && pk_dma_pool[i].iova == keep_cal_iova)) {
-			continue;
+	for (unsigned i = 0; i < pk_dma_block_count; i++) {
+		void *b = pk_dma_blocks[i].bytes;
+		bool keep = (b != NULL) && (b == pk_arena_dma.bytes || b == wifi_rddm.bytes ||
+		    b == pk_second_extra_dma.bytes || b == pk_cal_dma.bytes ||
+		    (keep_cal != NULL && b == keep_cal));
+
+		pk_dma_blocks[i].in_use = keep;
+		if (keep) {
+			kept += pk_dma_blocks[i].rounded;
 		}
-		pk_dma_pool[i].in_use = false;
 	}
-	peach_station_ba_pool = (PeachMhiDma){ 0 };
-	peach_station_ba_pool_used = 0;
+	pk_dma_used = kept;
 }
 
 static int
@@ -311,22 +313,37 @@ wifi_allocate_dma(void *unused, size_t bytes, PeachMhiDma *out)
 	vm_offset_t va = 0;
 	size_t rounded = round_page(bytes);
 	uint64_t iova;
+	int reuse = -1;
 
 	(void)unused;
 	if (out == NULL || bytes == 0 || rounded < bytes) {
 		return ENOMEM;
 	}
-	/* Reuse exact-size released mission DMA slots after wifi_reset_endpoint() to prevent IOVA/RAM exhaustion. */
-	for (unsigned i = 0; i < pk_dma_pool_count; i++) {
-		if (!pk_dma_pool[i].in_use && !pk_dma_pool[i].pinned && pk_dma_pool[i].rounded == rounded) {
-			memset(pk_dma_pool[i].bytes, 0, rounded);
-			hakios_cache_flush((uintptr_t)pk_dma_pool[i].bytes, (uintptr_t)pk_dma_pool[i].bytes + rounded);
-			__asm__ volatile ("dsb sy" ::: "memory");
-			pk_dma_pool[i].in_use = true;
-			pk_dma_reused++;
-			*out = (PeachMhiDma){ pk_dma_pool[i].bytes, pk_dma_pool[i].iova, bytes };
-			return 0;
+	for (unsigned i = 0; i < pk_dma_block_count; i++) {
+		if (!pk_dma_blocks[i].in_use && pk_dma_blocks[i].rounded == rounded) {
+			reuse = (int)i;
+			break;
 		}
+	}
+	if (reuse < 0) {
+		for (unsigned i = 0; i < pk_dma_block_count; i++) {
+			if (!pk_dma_blocks[i].in_use && pk_dma_blocks[i].rounded >= rounded &&
+			    pk_dma_blocks[i].rounded <= rounded * 2 &&
+			    (reuse < 0 || pk_dma_blocks[i].rounded < pk_dma_blocks[(unsigned)reuse].rounded)) {
+				reuse = (int)i;
+			}
+		}
+	}
+	if (reuse >= 0) {
+		struct pk_dma_block *blk = &pk_dma_blocks[(unsigned)reuse];
+
+		blk->in_use = true;
+		memset(blk->bytes, 0, rounded);
+		hakios_cache_flush((uintptr_t)blk->bytes, (uintptr_t)blk->bytes + rounded);
+		__asm__ volatile ("dsb sy" ::: "memory");
+		pk_dma_used += blk->rounded;
+		*out = (PeachMhiDma){ blk->bytes, blk->iova, bytes };
+		return 0;
 	}
 	if (kmem_alloc(kernel_map, &va, rounded, KMA_KOBJECT | KMA_ZERO | KMA_DATA | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
 		pk_note("no %lu bytes of memory for DMA", (unsigned long)rounded);
@@ -347,13 +364,13 @@ wifi_allocate_dma(void *unused, size_t bytes, PeachMhiDma *out)
 		return ENOMEM;
 	}
 	pk_dma_total += rounded;
-	if (pk_dma_pool_count < PK_DMA_POOL_MAX) {
-		pk_dma_pool[pk_dma_pool_count++] = (struct pk_dma_slot){
+	pk_dma_used += rounded;
+	if (pk_dma_block_count < PK_DMA_MAX_BLOCKS) {
+		pk_dma_blocks[pk_dma_block_count++] = (struct pk_dma_block){
 			.bytes = (void *)va,
 			.iova = iova,
 			.rounded = rounded,
 			.in_use = true,
-			.pinned = false,
 		};
 	}
 	*out = (PeachMhiDma){ (void *)va, iova, bytes };
@@ -382,8 +399,6 @@ static int pk_bd_mode = -1;             /* -1=boot-arg nw_pk_bd, 0=bd_p2.elf, 1=
 static const char *pk_bd_active = "bd_p2.elf";
 static uint32_t pk_want_restart;
 static uint32_t pk_want_scan;
-static PeachMhiDma pk_arena_dma;
-static PeachMhiDma pk_rddm_dma;
 
 static const uint8_t *
 pk_file(const char *name, uint64_t *size)
@@ -397,7 +412,7 @@ pk_file(const char *name, uint64_t *size)
 		if (bd < 0) {
 			bd = pk_arg("nw_pk_bd", 0) == 1 ? 1 : 0;
 		}
-		base = bd == 1 ? "bdwlan.elf" : "bd_p2.elf";
+		base = bd == 1 ? "bdwlan.elf" : hakios_peach_board_file();
 		pk_bd_active = base;
 	}
 	return hakios_nw_fw_file("fw", base, size, NULL);
@@ -471,7 +486,6 @@ pk_read_mac(void)
 /* ---- the core's state (pandora_wifi.c's) ---- */
 
 static PeachMhiFirmware wifi_firmware;
-static PeachMhiDma wifi_rddm;
 static uint32_t wifi_rddm_session;
 static PeachMhiHost wifi_host;
 static PeachWlfw wifi_wlfw;
@@ -1722,13 +1736,12 @@ wifi_second_ring0(unsigned pdev)
 static int
 wifi_second_buffers(void)
 {
-	static PeachMhiDma extra;       /* 63 MB, kept across recoveries: the radio was reset in between */
-
-	if (extra.bytes == NULL) {
-		WIFI_TRY(wifi_allocate_dma(NULL, (size_t)(PEACH_RX_BUFFERS_MAX - PEACH_RX_BUFFERS) * PEACH_RX_BUFFER_BYTES, &extra));
-		wifi_dma_pin(extra.iova);
+	/* 63 MB, kept across recoveries: the radio was reset in between */
+	if (pk_second_extra_dma.bytes == NULL) {
+		WIFI_TRY(wifi_allocate_dma(NULL, (size_t)(PEACH_RX_BUFFERS_MAX - PEACH_RX_BUFFERS) * PEACH_RX_BUFFER_BYTES,
+		    &pk_second_extra_dma));
 	}
-	return peach_rx_second(&wifi_rx, extra);
+	return peach_rx_second(&wifi_rx, pk_second_extra_dma);
 }
 
 /* the second MAC's monitor status ring kept full: its buffers are used again in the order they were taken */
@@ -2060,13 +2073,11 @@ wifi_boot_firmware(PeachMhiDma calibration)
 	}
 	WIFI_TRY(wifi_poll_bar(wifi_firmware.bhi + 0x28, 0xffffffffu, 1, 10000));
 	wifi_step = "prearm firmware crash reason";
-	if (!pk_rddm_dma.bytes) {
-		WIFI_TRY(wifi_allocate_dma(NULL, 0x601000, &pk_rddm_dma));
-		wifi_dma_pin(pk_rddm_dma.iova);
+	if (!wifi_rddm.bytes) {
+		WIFI_TRY(wifi_allocate_dma(NULL, 0x601000, &wifi_rddm));
 	} else {
-		memset(pk_rddm_dma.bytes, 0, 0x601000);
+		memset(wifi_rddm.bytes, 0, 0x601000);
 	}
-	wifi_rddm = pk_rddm_dma;
 	{
 		PeachMhiDma dump = { wifi_rddm.bytes, wifi_rddm.iova, 0x600000 };
 		PeachMhiDma vectors = { (unsigned char *)wifi_rddm.bytes + 0x600000, wifi_rddm.iova + 0x600000, 0x1000 };
@@ -2230,7 +2241,6 @@ wifi_start(void)
 	wifi_step = "DMA arena";
 	if (pk_arena_dma.bytes == NULL) {
 		WIFI_TRY(wifi_allocate_dma(NULL, WIFI_DMA_BYTES, &pk_arena_dma));
-		wifi_dma_pin(pk_arena_dma.iova);
 	} else {
 		memset(pk_arena_dma.bytes, 0, WIFI_DMA_BYTES);
 	}
@@ -2246,9 +2256,14 @@ wifi_start(void)
 		return EIO;
 	}
 	calibration = wifi_wlfw.calibration;
-	wifi_dma_pin(calibration.iova);
+	if (pk_cal_dma.bytes == NULL) {
+		pk_cal_dma = calibration;
+	}
 	WIFI_TRY(wifi_reset_endpoint());
-	wifi_dma_release_mission(calibration.iova);
+	if (wifi_rddm.bytes != NULL) {
+		memset(wifi_rddm.bytes, 0, 0x601000);
+	}
+	wifi_recycle_dma(calibration.bytes);
 	pk_note("endpoint reset after calibration; CAL DMA kept (IOVA %#llx)", calibration.iova);
 	return wifi_mission_start(calibration);
 }
@@ -2538,13 +2553,17 @@ wifi_restart_mission(PeachMhiDma calibration)
 	pk_awdl_epoch++;                        /* (AirDrop) awdl0's vdevs are gone with the firmware */
 	wifi_step = "firmware restart";
 	WIFI_TRY(wifi_reset_endpoint());
-	if (!need_cal) {
-		wifi_dma_pin(calibration.iova);
+	peach_station_ba_pool = (PeachMhiDma){ 0 };
+	peach_station_ba_pool_used = 0;
+	wifi_ba_watch = 0;
+	wifi_mon_memory = (PeachMhiDma){ 0 };
+	wifi_mon_put = wifi_mon_last = wifi_mon_taken = 0;
+	if (wifi_rddm.bytes != NULL) {
+		memset(wifi_rddm.bytes, 0, 0x601000);
 	}
-	wifi_dma_release_mission(need_cal ? 0 : calibration.iova);
+	wifi_recycle_dma(calibration.bytes);
 	if (pk_arena_dma.bytes == NULL) {
 		WIFI_TRY(wifi_allocate_dma(NULL, WIFI_DMA_BYTES, &pk_arena_dma));
-		wifi_dma_pin(pk_arena_dma.iova);
 	} else {
 		memset(pk_arena_dma.bytes, 0, WIFI_DMA_BYTES);
 	}
@@ -2552,7 +2571,6 @@ wifi_restart_mission(PeachMhiDma calibration)
 	wifi_arena = (vm_offset_t)arena.bytes;
 	wifi_arena_iova = arena.iova;
 	memset(&wifi_firmware, 0, sizeof(wifi_firmware));
-	memset(&wifi_rddm, 0, sizeof(wifi_rddm));
 	wifi_rddm_session = 0;
 	memset(&wifi_host, 0, sizeof(wifi_host));
 	memset(&wifi_wlfw, 0, sizeof(wifi_wlfw));
@@ -2581,28 +2599,32 @@ wifi_restart_mission(PeachMhiDma calibration)
 			return EIO;
 		}
 		calibration = wifi_wlfw.calibration;
-		wifi_dma_pin(calibration.iova);
 		WIFI_TRY(wifi_reset_endpoint());
-		wifi_dma_release_mission(calibration.iova);
+		if (wifi_rddm.bytes != NULL) {
+			memset(wifi_rddm.bytes, 0, 0x601000);
+		}
+		wifi_recycle_dma(calibration.bytes);
 		memset(pk_arena_dma.bytes, 0, WIFI_DMA_BYTES);
 	}
-	err = wifi_mission_start(calibration);
-	pk_note("mission restart: err=%d DMA %llu KiB (pool %u, reused %u)",
-	    err, pk_dma_total >> 10, pk_dma_pool_count, pk_dma_reused);
-	return err;
+	{
+		int merr = wifi_mission_start(calibration);
+
+		if (!merr && calibration.bytes != NULL) {
+			pk_cal_dma = calibration;
+		}
+		return merr;
+	}
 }
 
 static int
 wifi_firmware_recover(int error)
 {
-	PeachMhiDma calibration;
+	PeachMhiDma calibration = pk_cal_dma.bytes != NULL ? pk_cal_dma : wifi_wlfw.calibration;
 	unsigned char mac[6];
 
-	if (wifi_fault || wifi_recoveries >= WIFI_RECOVERIES || !wifi_wlfw.calibration_done || !wifi_wlfw.calibration.bytes ||
-	    !wifi_wmi.ready) {
+	if (wifi_fault || wifi_recoveries >= WIFI_RECOVERIES || calibration.bytes == NULL || !wifi_wmi.ready) {
 		return error;
 	}
-	calibration = wifi_wlfw.calibration;
 	memcpy(mac, wifi_wmi.mac, sizeof(mac));
 	wifi_net_state = PeachNetRecovering;
 	pk_awdl_crashed = true;
@@ -2631,11 +2653,31 @@ wifi_firmware_recover(int error)
 		error = err;
 		wifi_sleep(NULL, 100000);
 	}
+	if (!wifi_fault) {
+		int err;
+
+		pk_note("firmware recovery: warm calibration failed, trying cold calibration reload");
+		wifi_mhi_failure();
+		err = wifi_restart_mission((PeachMhiDma){ 0 });
+		if (!err && memcmp(mac, wifi_wmi.mac, sizeof(mac)) == 0) {
+			wifi_net_state = PeachNetReady;
+			peach_net_status(&wifi_wmi, wifi_net_state, 0);
+			pk_note("firmware recovered via cold calibration; en0 kept, a new join may be asked");
+			if (pk_arg("nw_pk_cycle", 1)) {
+				hakios_sta_cycle_power();
+			}
+			return 0;
+		}
+		if (err) {
+			error = err;
+		}
+	}
 	return error;
 }
 
 /* the Wi-Fi thread: board/pcie.c's peach_thread, peach_wait s after the drivers (nw_pk=1 in place of hakios_nw_start) */
 static bool pk_off_test;        /* nw_pk_off_s: the radio switched off on purpose (a test) */
+static uint32_t pk_standby_wait(bool have_cal);
 
 int
 hakios_pk_start(void)
@@ -2682,6 +2724,7 @@ hakios_pk_start(void)
 		__atomic_store_n(&peach_station_max_bw, max_bw >= 160 ? 160u : 80u, __ATOMIC_RELEASE);
 	}
 	pk_5ghz_off = pk_arg("nw_pk_5ghz", 1) == 0;
+	pk_keepalive_s = pk_arg("nw_pk_ka_s", 45);
 	peach_wmi_chain_mask = pk_arg("nw_pk_chains", 0);
 	peach_wmi_scan_active = pk_arg("nw_pk_active", 0) != 0;
 	peach_station_ba_enable = pk_arg("nw_pk_ba", 1) != 0;
@@ -2749,6 +2792,50 @@ hakios_pk_start(void)
 		extern bool pk_has_tx_pending(void);
 		extern void pk_wait_us(unsigned us);
 
+		{
+			uint32_t req_restart = __atomic_load_n(&pk_want_restart, __ATOMIC_ACQUIRE);
+
+			if (req_restart != 0 && (!wifi_wmi.scan_active || wifi_net_state == PeachNetRecovering)) {
+				for (;;) {
+					PeachMhiDma prev_cal = pk_cal_dma.bytes != NULL ? pk_cal_dma : wifi_wlfw.calibration;
+					bool have_cal = prev_cal.bytes != NULL;
+					int rerr = 0;
+
+					__atomic_store_n(&pk_want_restart, 0, __ATOMIC_RELEASE);
+					wifi_recoveries = 0;
+					pk_note("runtime restart(%u): bd=%s chains=%u antldo=%d sar=%u", req_restart,
+					    pk_bd_active, peach_wmi_chain_mask, hakios_pcie_antldo_get() ? 1 : 0, peach_wmi_txpower_sar);
+					if (wifi_tx.bound) {
+						wifi_net_state = PeachNetReady;
+						peach_net_leave();
+						peach_rsn_clear(&wifi_rsn);
+					}
+					wifi_mhi_failure();
+					rerr = wifi_restart_mission((req_restart >= 2 || !have_cal) ? (PeachMhiDma){ 0 } : prev_cal);
+					if (rerr != 0 && req_restart >= 2 && have_cal) {
+						pk_note("runtime restart(%u) cold reload failed (%d), retrying warm cal", req_restart, rerr);
+						wifi_sleep(NULL, 200000);
+						wifi_mhi_failure();
+						rerr = wifi_restart_mission(prev_cal);
+					}
+					if (!rerr) {
+						wifi_net_state = PeachNetReady;
+						peach_net_status(&wifi_wmi, wifi_net_state, 0);
+						if (pk_arg("nw_pk_cycle", 1)) {
+							hakios_sta_cycle_power();
+						}
+						break;
+					}
+					wifi_net_state = PeachNetRecovering;
+					peach_net_recovering(rerr);
+					pk_note("runtime restart(%u) FAILED %d in %s; standby (%s)",
+					    req_restart, rerr, wifi_step,
+					    pk_standby_retries < 3 ? "auto-retry in 15 s" : "awaiting Wi-Fi toggle or hw.hakios_wifi_restart");
+					req_restart = pk_standby_wait(pk_cal_dma.bytes != NULL);
+				}
+				continue;
+			}
+		}
 		err = peach_htc_poll(&wifi_htc);
 		if (!err) {
 			err = wifi_station.error;
@@ -2768,52 +2855,6 @@ hakios_pk_start(void)
 		}
 		if (!err && pk_awdl_q != NULL) {
 			err = wifi_awdl();
-		}
-		{
-			uint32_t req_restart = __atomic_load_n(&pk_want_restart, __ATOMIC_ACQUIRE);
-
-			if (!err && req_restart != 0 && !wifi_wmi.scan_active) {
-				PeachMhiDma prev_cal = wifi_wlfw.calibration;
-				bool have_cal = wifi_wlfw.calibration_done && prev_cal.bytes != NULL;
-				int rerr = 0;
-
-				for (;;) {
-					__atomic_store_n(&pk_want_restart, 0, __ATOMIC_RELEASE);
-					wifi_recoveries = 0;
-					pk_note("runtime restart(%u): bd=%s chains=%u antldo=%d sar=%u", req_restart,
-					    pk_bd_active, peach_wmi_chain_mask, hakios_pcie_antldo_get() ? 1 : 0, peach_wmi_txpower_sar);
-					if (wifi_tx.bound) {
-						wifi_net_state = PeachNetReady;
-						peach_net_leave();
-						peach_rsn_clear(&wifi_rsn);
-					}
-					wifi_mhi_failure();
-					rerr = wifi_restart_mission(req_restart >= 2 ? (PeachMhiDma){ 0 } : prev_cal);
-					if (rerr != 0 && req_restart >= 2 && have_cal) {
-						pk_note("runtime restart(%u) cold reload failed (%d), retrying warm cal", req_restart, rerr);
-						wifi_sleep(NULL, 200000);
-						wifi_mhi_failure();
-						rerr = wifi_restart_mission(prev_cal);
-					}
-					if (!rerr) {
-						wifi_net_state = PeachNetReady;
-						peach_net_status(&wifi_wmi, wifi_net_state, 0);
-						if (pk_arg("nw_pk_cycle", 1)) {
-							hakios_sta_cycle_power();
-						}
-						break;
-					}
-					wifi_net_state = PeachNetRecovering;
-					peach_net_status(&wifi_wmi, wifi_net_state, rerr);
-					pk_note("runtime restart(%u) FAILED %d in %s; standby awaiting hw.hakios_wifi_restart",
-					    req_restart, rerr, wifi_step);
-					do {
-						pk_wait_us(100000);
-						req_restart = __atomic_load_n(&pk_want_restart, __ATOMIC_ACQUIRE);
-					} while (req_restart == 0);
-				}
-				continue;
-			}
 		}
 		{
 			uint32_t req_scan = __atomic_load_n(&pk_want_scan, __ATOMIC_ACQUIRE);
@@ -2854,10 +2895,37 @@ hakios_pk_start(void)
 		if (!err && wifi_tx.authorized) {
 			if (wifi_net_state != PeachNetOnline) {
 				wifi_net_state = PeachNetOnline;
+				pk_last_tx_seen = wifi_tx.submitted;
+				pk_last_tx_us = wifi_now(NULL);
 				peach_net_status(&wifi_wmi, wifi_net_state, 0);
-				pk_note("connected [%llu ms]: en0 link up, DHCP next", wifi_now(NULL) / 1000);
+				pk_note("connected [%llu ms]: en0 link up, DHCP next", pk_last_tx_us / 1000);
 			}
 			err = peach_net_transmit(&wifi_tx);
+			if (!err) {
+				uint64_t now_us = wifi_now(NULL);
+				unsigned int ka_s = __atomic_load_n(&pk_keepalive_s, __ATOMIC_RELAXED);
+
+				if (wifi_tx.submitted != pk_last_tx_seen) {
+					pk_last_tx_seen = wifi_tx.submitted;
+					pk_last_tx_us = now_us;
+				} else if (ka_s != 0 && now_us - pk_last_tx_us >= (uint64_t)ka_s * 1000000ull) {
+					uint8_t ka[14];
+					int kerr;
+
+					memcpy(ka, wifi_station.bssid, 6);
+					memcpy(ka + 6, wifi_wmi.mac, 6);
+					ka[12] = 0x88;
+					ka[13] = 0xb5;
+					kerr = peach_tx_send(&wifi_tx, ka, sizeof(ka), 0);
+					if (kerr == 0) {
+						pk_ka_sent++;
+						pk_last_tx_seen = wifi_tx.submitted;
+						pk_last_tx_us = now_us;
+					} else if (kerr != PeachCeFull) {
+						err = kerr;
+					}
+				}
+			}
 		} else if (!err && wifi_net_attached && wifi_net_state == PeachNetOnline) {
 			wifi_net_state = PeachNetHandshake;
 			peach_net_status(&wifi_wmi, wifi_net_state, 0);
@@ -2865,11 +2933,31 @@ hakios_pk_start(void)
 		if (err && wifi_net_attached) {
 			err = wifi_firmware_recover(err);
 		}
+		if (err && wifi_net_attached && !pk_off_test && !wifi_fault) {
+			uint32_t req_restart, expected = 0;
+
+			wifi_net_state = PeachNetRecovering;
+			pk_awdl_crashed = true;
+			peach_net_recovering(err);
+			peach_rsn_clear(&wifi_rsn);
+			wifi_mhi_failure();
+			pk_note("recovery exhausted (%d in %s); standby (%s)", err, wifi_step,
+			    pk_standby_retries < 3 ? "auto-retry in 15 s" : "awaiting Wi-Fi toggle or hw.hakios_wifi_restart");
+			req_restart = pk_standby_wait(pk_cal_dma.bytes != NULL);
+			(void)__atomic_compare_exchange_n(&pk_want_restart, &expected, req_restart, false,
+			    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+			wifi_recoveries = 0;
+			err = 0;
+			continue;
+		}
 		if (!err && wifi_now(NULL) - beat >= 10000000) {
 			static unsigned online_beats;
 
 			/* (12-06) two minutes online: earlier firmware recoveries no longer count against the limit */
 			online_beats = wifi_net_state == PeachNetOnline ? online_beats + 1 : 0;
+			if (online_beats >= 3) {
+				pk_standby_retries = 0;
+			}
 			if (online_beats >= 12 && wifi_recoveries != 0) {
 				pk_note("online 2 min: recoveries %u -> 0", wifi_recoveries);
 				wifi_recoveries = 0;
@@ -3114,6 +3202,7 @@ hakios_pk_start(void)
 static LCK_GRP_DECLARE(pk_grp, "hakios_pk");
 static LCK_MTX_DECLARE(pk_lock, &pk_grp);
 static bool pk_tx_wake;
+static bool pk_in_standby;
 char pk_want_cc[4];
 static PeachNetRequest pk_request;
 static unsigned pk_state = PeachNetStarting, pk_scan_pending, pk_join_pending, pk_leave_pending, pk_online, pk_radio_up;
@@ -3146,6 +3235,8 @@ peach_net_request(const PeachNetRequest *request)
 		err = EBUSY;
 	} else if (pk_state == PeachNetFailed) {
 		err = ENXIO;
+	} else if (pk_state == PeachNetRecovering || pk_in_standby) {
+		err = ENETDOWN;
 	} else {
 		pk_request = *request;
 		if (request->action == PeachControlScan) {
@@ -3187,6 +3278,41 @@ pk_wait_us(unsigned us)
 	}
 	pk_tx_wake = false;
 	lck_mtx_unlock(&pk_lock);
+}
+
+static uint32_t
+pk_standby_wait(bool have_cal)
+{
+	uint64_t deadline = wifi_now(NULL) + 15000000ull;
+	uint32_t req = 0;
+
+	lck_mtx_lock(&pk_lock);
+	pk_in_standby = true;
+	for (;;) {
+		req = __atomic_load_n(&pk_want_restart, __ATOMIC_ACQUIRE);
+		if (req != 0) {
+			pk_standby_retries = 0;
+			break;
+		}
+		if (pk_standby_retries < 3) {
+			struct timespec ts = { 0, 100000000L };
+
+			if (wifi_now(NULL) >= deadline) {
+				pk_standby_retries++;
+				req = have_cal ? 1u : 2u;
+				break;
+			}
+			(void)msleep(&pk_tx_wake, &pk_lock, PZERO, "pk_stby", &ts);
+		} else {
+			struct timespec ts = { 1, 0 };
+
+			(void)msleep(&pk_tx_wake, &pk_lock, PZERO, "pk_stby", &ts);
+		}
+	}
+	pk_in_standby = false;
+	pk_tx_wake = false;
+	lck_mtx_unlock(&pk_lock);
+	return req;
 }
 
 int
@@ -3535,9 +3661,17 @@ sta_power(bool on)
 		r.action = PeachControlLeave;
 		(void)pk_ask(&r, &pk_leave_gen, 60);
 	} else if (on) {
-		/* Force fresh full-band scan after user toggles Wi-Fi back on. */
+		/* Force fresh full-band scan after user toggles Wi-Fi back on; wake recovery standby if needed. */
 		lck_mtx_lock(&pk_lock);
 		pk_bss_at_us = 0;
+		if (pk_in_standby) {
+			uint32_t expected = 0;
+
+			(void)__atomic_compare_exchange_n(&pk_want_restart, &expected, 1u, false,
+			    __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+			pk_tx_wake = true;
+			wakeup(&pk_tx_wake);
+		}
 		lck_mtx_unlock(&pk_lock);
 	}
 	return 0;
@@ -3560,6 +3694,7 @@ sta_scan(const struct hakios_sta_scan *what)
 	}
 	/* joined, or a scan heard something not long ago: what it heard (a passive sweep takes the radio off its channel) */
 	if (pk_online || pk_join_pending || (pk_bss_count != 0 && wifi_now(NULL) - pk_bss_at_us < (uint64_t)min_s * 1000000)) {
+		/* only the network it is joined to is heard now (or fresh < min_s cache for CarPlay retries) */
 		lck_mtx_lock(&pk_lock);
 		uint64_t now = wifi_now(NULL);
 		if (pk_online) {
@@ -3765,6 +3900,9 @@ SYSCTL_PROC(_hw, OID_AUTO, hakios_wifi_maxbw, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
 
 SYSCTL_INT(_hw, OID_AUTO, hakios_wifi_power_save, CTLFLAG_RW | CTLFLAG_LOCKED,
     &pk_power_save, 0, "Peach Wi-Fi idle poll backoff (0=off, 1=on)");
+
+SYSCTL_UINT(_hw, OID_AUTO, hakios_wifi_keepalive_s, CTLFLAG_RW | CTLFLAG_LOCKED,
+    &pk_keepalive_s, 0, "Peach Wi-Fi idle L2 keepalive interval in seconds (0=off, default 45)");
 
 static int
 sysctl_hakios_wifi_scan_active(struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2, struct sysctl_req *req)
@@ -4015,7 +4153,7 @@ SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_diag, CTLTYPE_STRING | CTLFLAG_RD | CTL
 static int
 sysctl_hakios_wifi_stats(struct sysctl_oid *oidp __unused, void *arg1 __unused, int arg2 __unused, struct sysctl_req *req)
 {
-	char buf[320];
+	char buf[384];
 	const PeachWmiRegDomain *reg = &wifi_wmi.regulatory[wifi_wmi.radio.phy];
 	char c0 = (char)(reg->alpha2 & 0xff), c1 = (char)((reg->alpha2 >> 8) & 0xff);
 	unsigned ch2 = 0, ch5 = 0;
@@ -4028,14 +4166,16 @@ sysctl_hakios_wifi_stats(struct sysctl_oid *oidp __unused, void *arg1 __unused, 
 	if (c1 < 'A' || c1 > 'Z') c1 = '?';
 	snprintf(buf, sizeof(buf),
 	    "state=%u freq=%u bw=%u he=%u nss=%u cc=%c%c rssi=%d rx_kbps=%u tx_kbps=%u "
-	    "ba=%u/%u/%u rx=%llu tx=%llu drop=%llu tx_full=%llu rx_bufs=%u ch=%u/%u r5=%u:%#x h5=%u/%u/%u bss=%u",
+	    "ba=%u/%u/%u rx=%llu tx=%llu drop=%llu tx_full=%llu rx_bufs=%u ch=%u/%u r5=%u:%#x h5=%u/%u/%u bss=%u "
+	    "dma_kb=%llu/%llu rec=%u ka=%llu",
 	    wifi_net_state, wifi_wmi.vdev_frequency, wifi_wmi.vdev_bw ? wifi_wmi.vdev_bw : 20u,
 	    wifi_wmi.vdev_he, wifi_wmi.vdev_streams, c0, c1,
 	    (int)wifi_wmi.peer_rssi, wifi_wmi.peer_rx_kbps, wifi_wmi.peer_tx_kbps,
 	    peach_station_ba_max, wifi_station.ba_requests, wifi_station.ba_answered,
 	    wifi_rx.received, wifi_tx.submitted, wifi_rx.discarded, pk_tx_full, PEACH_RX_BUFFERS,
 	    ch2, ch5, reg->count_5g, r5f,
-	    wifi_wmi.heard[1][0], wifi_wmi.heard[1][3], wifi_wmi.heard[1][4], wifi_wmi.bss_count);
+	    wifi_wmi.heard[1][0], wifi_wmi.heard[1][3], wifi_wmi.heard[1][4], wifi_wmi.bss_count,
+	    pk_dma_used >> 10, pk_dma_total >> 10, wifi_recoveries, pk_ka_sent);
 	return SYSCTL_OUT(req, buf, strlen(buf) + 1);
 }
 SYSCTL_PROC(_kern_hakios, OID_AUTO, wifi_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,

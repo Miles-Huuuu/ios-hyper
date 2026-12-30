@@ -748,10 +748,9 @@ echo "/hakios/lib/libhakios-weather-xr.dylib Weather" >> $T/etc/inject.conf
 # (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:
 # components/wallpaper/inject_heicpng.c)
 echo "/hakios/lib/libhakios-heicpng.dylib PosterBoard PhotosPosterProvider PhotosPicker com.apple.photos.ImageConversionService PhotosFileProvider" >> $T/etc/inject.conf
-# CoreImage .scube 3D LUT + Photo/Video .metallib are now kept natively in system27.apfs
-# (select-system.py WHOLE_MODELS + mkimage26.py PortraitFilters). Keep lightweight
-# libhakios-photoluts.dylib as a zero-overhead fallback/diagnostic safety net without
-# duplicating ~1.5 MB of .scube/.metallib assets inside boot_b.img.
+# CoreImage .scube 3D LUT + Photo/Video .metallib are kept natively in system27.apfs.
+# Photos & Video Edit (Filters / Adjustments): CIKernel reflection redirect + .scube/.metallib fallback
+# (src: components/wallpaper/inject_photoluts.m)
 echo "/hakios/lib/libhakios-photoluts.dylib Photos Camera PhotosPosterProvider PhotosFileProvider com.apple.photos.ImageConversionService" >> $T/etc/inject.conf
 [ "${POSTERHOST:-1}" = 0 ] || echo "/hakios/lib/libhakios-posterhost.dylib Preferences SpringBoard PosterBoard" >> $T/etc/inject.conf
 # CollectionsPoster, the WallpaperKit extension that draws the collections poster (src: components/wallpaper/inject_wallpaper.m)
