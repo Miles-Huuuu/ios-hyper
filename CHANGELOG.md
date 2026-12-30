@@ -278,6 +278,7 @@ tags yet, so the current work is one section.
 - Waits in Apple's apps no longer grow with the time since the start
 - Control Center: the controls for the rear screen and HyperOS are together under "Xiaomi"; Headphone Levels is there once
 - Apps from the App Store start with iOS's own saved start data again, unless Back gesture is on
+- Rows in a scrolled list no longer show another row's title
 
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
