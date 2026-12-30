@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Build an APFS container from directories: the port's own read-only volumes, as images.
 
-usage: mkapfs.py -o IMAGE [-z [--plain DIR]...] [--time SECONDS] [--slack BLOCKS] NAME=DIR[,manifest=FILE] [NAME=DIR ...]
+usage: mkapfs.py -o IMAGE [-z [--plain PATH]...] [--time SECONDS] [--slack BLOCKS] NAME=DIR[,manifest=FILE] [NAME=DIR ...]
 
 Each NAME=DIR becomes one volume of the container (volume 0 first), case-sensitive and
 normalization-insensitive like the Darwin volumes, unencrypted, read-only content laid out once.
@@ -914,7 +914,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     ap.add_argument('-o', '--output', required=True)
     ap.add_argument('-z', '--compress', action='store_true', help='zlib in the resource fork where it saves space')
-    ap.add_argument('--plain', action='append', default=[], help='with -z: never compress what is under this directory')
+    ap.add_argument('--plain', action='append', default=[], help='with -z: never compress this file, or what is under this directory')
     ap.add_argument('--time', type=int, default=1683900000, help='every timestamp, in seconds')
     ap.add_argument('--slack', type=int, default=256, help='free blocks to leave (at least)')
     ap.add_argument('volumes', nargs='+', help='NAME=DIR[,manifest=FILE]')
