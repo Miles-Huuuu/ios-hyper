@@ -276,7 +276,16 @@ _Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct 
 
 /* Apple80211's events (APPLE80211_M_...) */
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
-       EVENT_SCAN_DONE = 10 };
+       EVENT_SCAN_DONE = 10, EVENT_LQM_CHANGED = 39 };
+
+struct apple80211_lqm_event {
+	uint8_t rssi_valid;
+	uint8_t pad0[3];
+	int32_t rssi;
+	uint8_t rest[472 - 8];
+};
+_Static_assert(sizeof(struct apple80211_lqm_event) == 0x1d8 && offsetof(struct apple80211_lqm_event, rssi) == 4,
+    "LQM event (39) layout must match IO80211 parser (0x1d8 bytes, valid@0, rssi@4)");
 
 _Static_assert(offsetof(struct apple80211_assoc_27, ssid_length) == 0x10 && offsetof(struct apple80211_assoc_27, bssid) == 0x34 &&
     offsetof(struct apple80211_assoc_27, key_length) == 0x40 && offsetof(struct apple80211_assoc_27, key_cipher) == 0x44 &&
@@ -664,6 +673,16 @@ get(struct apple80211req *request)
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
 		break;
 	}
+	case 17: {                              /* noise floor in dBm, same layout as RSSI (16) */
+		struct {
+			uint32_t version, radios, unit;
+			int32_t each[4], all, each_ext[4], all_ext;
+		} answer = { .version = 1, .radios = 1, .each = { NOISE_FLOOR }, .all = NOISE_FLOOR,
+			     .each_ext = { NOISE_FLOOR }, .all_ext = NOISE_FLOOR };
+
+		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give(request, &answer, sizeof(answer));
+		break;
+	}
 	case 103:                               /* all of it, as a scan's result */
 		error = state->phase != HAKIOS_STA_JOINED ? ENXIO : give_network(request, &state->bss);
 		break;
@@ -1038,15 +1057,40 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 
 		if (state != NULL) {
 			hakios_sta_state(state);
-			link.rssi = status == 1 ? state->bss.rssi : 0;
+			if (status == 1) {
+				link.rssi = state->bss.rssi;
+				link.noise = (uint16_t)(int16_t)NOISE_FLOOR;
+				link.snr = (uint16_t)(state->bss.rssi > NOISE_FLOOR ? state->bss.rssi - NOISE_FLOOR : 0);
+			}
 			kfree_data(state, sizeof(*state));
 		}
 		post(EVENT_SSID_CHANGED, NULL, 0);
 		post(EVENT_BSSID_CHANGED, NULL, 0);
 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
+		if (status == 1 && link.rssi >= -120 && link.rssi <= -10) {
+			struct apple80211_lqm_event lqm;
+			bzero(&lqm, sizeof(lqm));
+			lqm.rssi_valid = 1;
+			lqm.rssi = link.rssi;
+			post(EVENT_LQM_CHANGED, &lqm, sizeof(lqm));
+		}
 		break;
 	}
 	}
+}
+
+void
+hakios_apple80211_lqm(int32_t rssi)
+{
+	struct apple80211_lqm_event lqm;
+
+	if (rssi < -120 || rssi > -10) {
+		return;
+	}
+	bzero(&lqm, sizeof(lqm));
+	lqm.rssi_valid = 1;
+	lqm.rssi = rssi;
+	post(EVENT_LQM_CHANGED, &lqm, sizeof(lqm));
 }
 
 /* ---- the requests as they arrive --------------------------------------------------------------------- */

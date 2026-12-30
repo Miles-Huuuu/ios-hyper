@@ -399,6 +399,11 @@ static int pk_bd_mode = -1;             /* -1=boot-arg nw_pk_bd, 0=bd_p2.elf, 1=
 static const char *pk_bd_active = "bd_p2.elf";
 static uint32_t pk_want_restart;
 static uint32_t pk_want_scan;
+static volatile int pk_restarting;
+static uint64_t pk_last_loss_restart_us;
+static void pk_sync_current(uint64_t now);
+static void pk_begin_link_loss(int set_restarting);
+static void pk_end_link_loss_restart(void);
 
 static const uint8_t *
 pk_file(const char *name, uint64_t *size)
@@ -957,6 +962,7 @@ static struct pk_awdl_air {
 static struct awdl_joining pk_awdl_join;
 static unsigned pk_awdl_packets, pk_awdl_frames, pk_awdl_full;  /* since the last speed line: acknowledged, and times the firmware had no room */
 static struct awdl_rate pk_awdl_rate;
+static uint64_t pk_awdl_data_until_us;  /* cooldown window while large AWDL/AirDrop frames are active */
 static unsigned pk_awdl_depth = 4;      /* frames with the firmware at once (awdl_depth=1..8); 1 after crash restart */
 static unsigned pk_awdl_again, pk_awdl_late, pk_awdl_lost, pk_awdl_silent, pk_awdl_reclaimed, pk_awdl_most;
 static unsigned pk_awdl_bytes;          /* data acknowledged since the last speed line */
@@ -1000,6 +1006,9 @@ pk_awdl_tx(const uint8_t *frame, size_t length, int token, uint64_t for_us)
 		q->token = token;
 		q->until = wifi_now(NULL) + for_us;
 		pk_awdl_count++;
+		if (length > 500) {
+			__atomic_store_n(&pk_awdl_data_until_us, wifi_now(NULL) + 10000000ULL, __ATOMIC_RELAXED);
+		}
 		r = 0;
 	} else {
 		pk_awdl_refused++;
@@ -2339,6 +2348,30 @@ wifi_select_bss(const PeachControlJoinData *j)
 }
 
 static int
+pk_silent_restart_vdev(PeachMhiDma saved_cal)
+{
+	unsigned char mac[6];
+	int err = 0;
+
+	memcpy(mac, wifi_wmi.mac, sizeof(mac));
+	for (unsigned attempt = 0; attempt < 3; attempt++) {
+		if (attempt > 0) {
+			pk_note("leave/switch restart retry %u/2 (prev err %d in %s)", attempt, err, wifi_step);
+			wifi_mhi_failure();
+			wifi_sleep(NULL, 200000);
+		}
+		err = wifi_restart_mission(saved_cal);
+		if (!err && memcmp(mac, wifi_wmi.mac, sizeof(mac))) {
+			err = EIO;
+		}
+		if (!err) {
+			break;
+		}
+	}
+	return err;
+}
+
+static int
 wifi_connection_request(void)
 {
 	PeachControlJoinData *j;
@@ -2379,24 +2412,9 @@ wifi_connection_request(void)
 		peach_net_leave();
 		peach_rsn_clear(&wifi_rsn);
 		{
-			unsigned char mac[6];
 			PeachMhiDma saved_cal = wifi_wlfw.calibration;
 
-			memcpy(mac, wifi_wmi.mac, sizeof(mac));
-			for (unsigned attempt = 0; attempt < 3; attempt++) {
-				if (attempt > 0) {
-					pk_note("leave/switch restart retry %u/2 (prev err %d in %s)", attempt, err, wifi_step);
-					wifi_mhi_failure();
-					wifi_sleep(NULL, 200000);
-				}
-				err = wifi_restart_mission(saved_cal);
-				if (!err && memcmp(mac, wifi_wmi.mac, sizeof(mac))) {
-					err = EIO;
-				}
-				if (!err) {
-					break;
-				}
-			}
+			err = pk_silent_restart_vdev(saved_cal);
 		}
 		if (err) {
 			goto clear_request;
@@ -3029,52 +3047,131 @@ hakios_pk_start(void)
 			}
 			/* (12-06) the chip's own view of the link: last answer logged, next one asked */
 			{
+				extern void hakios_apple80211_lqm(int32_t rssi);
 				static unsigned last_peer_stats_seen, weak_rssi_beats, dead_rx_beats;
-				static uint64_t last_rx_for_loss, last_tx_for_loss;
+				static unsigned peer_stall_beats, no_stats_beats, lqm_skip_beats;
+				static int last_lqm_rssi;
+				static uint64_t last_rx_for_loss;
 
-				if (wifi_tx.authorized && wifi_net_state == PeachNetOnline) {
-					int loss_dbm = -(int)pk_arg("nw_pk_loss_dbm", 90);
+				if (wifi_tx.authorized && wifi_net_state == PeachNetOnline && !pk_restarting) {
+					int loss_dbm = -(int)pk_arg("nw_pk_loss_dbm", 82);
 					unsigned loss_beats = pk_arg("nw_pk_loss_beats", 3);
+					const char *loss_reason = NULL;
 
 					if (wifi_wmi.peer_stats != 0) {
 						/* (12-06) peer_rssi is signed dBm on this firmware (-52 read as 4294967244) */
 						int rssi = (int)wifi_wmi.peer_rssi;
-						pk_note("link: RX rate %u kb/s, TX rate %u kb/s, signal %d dBm, answer %u",
-						    wifi_wmi.peer_rx_kbps, wifi_wmi.peer_tx_kbps, rssi, wifi_wmi.peer_stats);
+						no_stats_beats = 0;
+						pk_note("link: RX rate %u kb/s, TX rate %u kb/s, signal %d dBm, answer %u (weak %u dead %u stall %u)",
+						    wifi_wmi.peer_rx_kbps, wifi_wmi.peer_tx_kbps, rssi, wifi_wmi.peer_stats,
+						    weak_rssi_beats, dead_rx_beats, peer_stall_beats);
+						printf("nw: pk: link: RX %u TX %u kbps signal %d dBm ans %u (w%u d%u s%u)\n",
+						    wifi_wmi.peer_rx_kbps, wifi_wmi.peer_tx_kbps, rssi, wifi_wmi.peer_stats,
+						    weak_rssi_beats, dead_rx_beats, peer_stall_beats);
 						if (wifi_wmi.peer_stats != last_peer_stats_seen) {
 							last_peer_stats_seen = wifi_wmi.peer_stats;
 							dead_rx_beats = 0;
+							peer_stall_beats = 0;
 							if (rssi <= loss_dbm && rssi >= -120) {
 								weak_rssi_beats++;
 							} else {
 								weak_rssi_beats = 0;
 							}
-						} else if (wifi_rx.received == last_rx_for_loss && wifi_tx.submitted != last_tx_for_loss) {
-							dead_rx_beats++;
+							pk_sync_current(wifi_now(NULL));
+							if (rssi >= -120 && rssi <= -10) {
+								int diff = rssi - last_lqm_rssi;
+								if (last_lqm_rssi == 0 || diff >= 2 || diff <= -2 || ++lqm_skip_beats >= 3) {
+									last_lqm_rssi = rssi;
+									lqm_skip_beats = 0;
+									hakios_apple80211_lqm(rssi);
+								}
+							}
+						} else if (!wifi_wmi.scan_active) {
+							peer_stall_beats++;
+							if (wifi_rx.received == last_rx_for_loss) {
+								dead_rx_beats++;
+							} else {
+								dead_rx_beats = 0;
+							}
 						} else {
 							dead_rx_beats = 0;
 						}
 						last_rx_for_loss = wifi_rx.received;
-						last_tx_for_loss = wifi_tx.submitted;
-						if (loss_beats != 0 && (dead_rx_beats >= loss_beats || weak_rssi_beats >= loss_beats)) {
-							pk_note("link lost (%s: rssi %d dBm, weak %u, dead_rx %u, answer %u): dropping en0 cleanly",
-							    dead_rx_beats >= loss_beats ? "stale peer_stats + active TX/no RX" : "weak RSSI",
-							    rssi, weak_rssi_beats, dead_rx_beats, wifi_wmi.peer_stats);
-							weak_rssi_beats = dead_rx_beats = 0;
-							(void)peach_tx_authorize(&wifi_tx, 0);
-							peach_rsn_clear(&wifi_rsn);
-							wifi_net_state = PeachNetReady;
-							peach_net_status(&wifi_wmi, PeachNetReady, EHOSTUNREACH);
+						if (loss_beats != 0) {
+							if (weak_rssi_beats >= loss_beats) {
+								loss_reason = "weak_rssi";
+							} else if (dead_rx_beats >= loss_beats) {
+								loss_reason = "dead_rx";
+							} else if (peer_stall_beats >= loss_beats * 2) {
+								loss_reason = "peer_stall";
+							}
+						}
+					} else if (!wifi_wmi.scan_active) {
+						if (wifi_rx.received == last_rx_for_loss) {
+							no_stats_beats++;
+						} else {
+							no_stats_beats = 0;
+						}
+						last_rx_for_loss = wifi_rx.received;
+						if (loss_beats != 0 && no_stats_beats >= loss_beats + 1) {
+							loss_reason = "no_peer_stats";
 						}
 					}
-					if (wifi_tx.authorized && wifi_net_state == PeachNetOnline) {
+					if (loss_reason != NULL) {
+						uint64_t now_us = wifi_now(NULL);
+						uint64_t cooldown_us = (uint64_t)pk_arg("nw_pk_loss_restart_cooldown_s", 60) * 1000000ULL;
+						int need_silent_restart = (wifi_tx.bound != 0 &&
+						    (pk_last_loss_restart_us == 0 || now_us < pk_last_loss_restart_us ||
+						     now_us - pk_last_loss_restart_us >= cooldown_us));
+						PeachMhiDma saved_cal = pk_cal_dma.bytes != NULL ? pk_cal_dma : wifi_wlfw.calibration;
+
+						pk_note("link lost (%s: rssi %d dBm, weak %u, dead_rx %u, stall %u, no_stats %u, answer %u, restart %d): dropping en0 cleanly",
+						    loss_reason, (int)wifi_wmi.peer_rssi, weak_rssi_beats, dead_rx_beats,
+						    peer_stall_beats, no_stats_beats, wifi_wmi.peer_stats, need_silent_restart);
+						weak_rssi_beats = dead_rx_beats = peer_stall_beats = no_stats_beats = 0;
+						last_peer_stats_seen = 0;
+
+						/* Clear stale scan cache and block concurrent requests/scans, but leave
+						 * pk_online untouched here so peach_net_status() observes 1->0 and emits
+						 * hakios_net_link_state(false) + hakios_sta_lost(ENETDOWN). */
+						pk_begin_link_loss(need_silent_restart);
+						wifi_wmi.peer_stats = 0;
+						wifi_wmi.peer_rssi = 0;
+						wifi_wmi.bss_count = 0;
+						wifi_wmi.scan_done = 0;
+						wifi_wmi.scan_finished = 0;
+						(void)peach_tx_authorize(&wifi_tx, 0);
+						peach_rsn_clear(&wifi_rsn);
+						wifi_net_state = PeachNetReady;
+						peach_net_status(NULL, PeachNetReady, EHOSTUNREACH);
+
+						if (need_silent_restart) {
+							int rerr;
+
+							pk_last_loss_restart_us = now_us;
+							rerr = pk_silent_restart_vdev(saved_cal);
+							if (!rerr) {
+								wifi_net_state = PeachNetReady;
+								peach_net_status(&wifi_wmi, PeachNetReady, 0);
+							} else {
+								err = rerr;
+								pk_note("link lost silent restart failed (%d in %s)", rerr, wifi_step);
+							}
+							pk_end_link_loss_restart();
+						}
+					}
+					if (!err && wifi_tx.authorized && wifi_net_state == PeachNetOnline && !pk_restarting) {
 						(void)peach_wmi_request_peer_stats(&wifi_wmi, wifi_station.bssid);
 					}
 				} else {
-					last_peer_stats_seen = wifi_wmi.peer_stats;
+					last_peer_stats_seen = 0;
+					weak_rssi_beats = 0;
+					dead_rx_beats = 0;
+					peer_stall_beats = 0;
+					no_stats_beats = 0;
+					last_lqm_rssi = 0;
+					lqm_skip_beats = 0;
 					last_rx_for_loss = wifi_rx.received;
-					last_tx_for_loss = wifi_tx.submitted;
-					weak_rssi_beats = dead_rx_beats = 0;
 				}
 			}
 			{
@@ -3211,6 +3308,76 @@ static uint32_t pk_scan_gen, pk_join_gen, pk_leave_gen;
 static PeachWmiBss pk_bss[PEACH_WMI_BSS_ENTRIES], pk_current;
 static unsigned pk_bss_count;
 static uint64_t pk_bss_at_us;
+static uint64_t pk_online_scan_attempt_us;
+
+/* Caller must hold pk_lock. Keep pk_current and matching pk_bss[] entry synced
+ * with live WMI peer_rssi (both signed dBm) and current timestamp. */
+static void
+pk_sync_current_locked(uint64_t now)
+{
+	int live_rssi;
+	int have_rssi;
+
+	if (!pk_online) {
+		return;
+	}
+	live_rssi = (wifi_wmi.peer_stats != 0) ? (int)wifi_wmi.peer_rssi : 0;
+	have_rssi = (live_rssi <= -10 && live_rssi >= -100);
+	pk_current.seen_us = now;
+	if (have_rssi) {
+		pk_current.rssi = live_rssi;
+	}
+	for (unsigned k = 0; k < pk_bss_count; k++) {
+		if (memcmp(pk_bss[k].bssid, pk_current.bssid, sizeof(pk_current.bssid)) == 0) {
+			pk_bss[k].seen_us = now;
+			if (have_rssi) {
+				pk_bss[k].rssi = live_rssi;
+			}
+		}
+	}
+}
+
+static void
+pk_sync_current(uint64_t now)
+{
+	lck_mtx_lock(&pk_lock);
+	pk_sync_current_locked(now);
+	lck_mtx_unlock(&pk_lock);
+}
+
+static void
+pk_begin_link_loss(int set_restarting)
+{
+	lck_mtx_lock(&pk_lock);
+	pk_bss_count = 0;
+	pk_bss_at_us = 0;
+	pk_online_scan_attempt_us = 0;
+	if (set_restarting) {
+		pk_restarting = 1;
+	}
+	lck_mtx_unlock(&pk_lock);
+}
+
+static void
+pk_end_link_loss_restart(void)
+{
+	lck_mtx_lock(&pk_lock);
+	pk_restarting = 0;
+	wakeup(&pk_request);
+	lck_mtx_unlock(&pk_lock);
+}
+
+static bool
+pk_awdl_data_busy(uint64_t now)
+{
+	uint64_t until = __atomic_load_n(&pk_awdl_data_until_us, __ATOMIC_RELAXED);
+	unsigned queued;
+
+	lck_mtx_lock(&pk_awdl_lock);
+	queued = pk_awdl_count;
+	lck_mtx_unlock(&pk_awdl_lock);
+	return queued > 0 || (until != 0 && now < until);
+}
 static PeachWmiScanChannel pk_channels[PEACH_WMI_SCAN_CHANNELS];
 static unsigned pk_channel_count;
 static struct { uint16_t length; uint8_t bytes[HAKIOS_NET_FRAME_MAX]; } *pk_txq;
@@ -3231,7 +3398,7 @@ peach_net_request(const PeachNetRequest *request)
 	int err = 0;
 
 	lck_mtx_lock(&pk_lock);
-	if (pk_request.action != 0 || pk_scan_pending || pk_join_pending || pk_leave_pending) {
+	if (pk_restarting || pk_request.action != 0 || pk_scan_pending || pk_join_pending || pk_leave_pending) {
 		err = EBUSY;
 	} else if (pk_state == PeachNetFailed) {
 		err = ENXIO;
@@ -3681,30 +3848,42 @@ static int
 sta_scan(const struct hakios_sta_scan *what)
 {
 	uint32_t min_s = pk_arg("nw_pk_scan_s", 10);
+	uint32_t online_scan_s = pk_arg("nw_pk_online_scan_s", 60);
 	bool directed = what != NULL && (what->frequency_count > 0 || what->ssid_length > 0);
+	bool allow_online_passive = false;
+	uint64_t scan_now;
 	PeachNetRequest r;
 	int err;
 
 	if (!pk_radio_up) {
 		return ENETDOWN;
 	}
+	if (pk_restarting) {
+		return 0;
+	}
 	/* Targeted single-channel/SSID scans while disconnected (e.g. CarPlay 5g36 auto-join) need fresher scans. */
 	if (!pk_online && directed && min_s > 2) {
 		min_s = 2;
 	}
-	/* joined, or a scan heard something not long ago: what it heard (a passive sweep takes the radio off its channel) */
-	if (pk_online || pk_join_pending || (pk_bss_count != 0 && wifi_now(NULL) - pk_bss_at_us < (uint64_t)min_s * 1000000)) {
-		/* only the network it is joined to is heard now (or fresh < min_s cache for CarPlay retries) */
+	scan_now = wifi_now(NULL);
+	if (pk_online && !pk_join_pending && wifi_tx.authorized && !wifi_wmi.scan_active &&
+	    online_scan_s != 0 && !pk_awdl_data_busy(scan_now)) {
+		uint64_t ref_us = pk_online_scan_attempt_us != 0 ? pk_online_scan_attempt_us : pk_bss_at_us;
+		if (ref_us == 0 || scan_now < ref_us ||
+		    scan_now - ref_us >= (uint64_t)online_scan_s * 1000000ULL) {
+			allow_online_passive = true;
+		}
+	}
+	/* joined (unless gated online passive scan is due), or a fresh disconnected cache: answer from pk_bss[] */
+	if ((pk_online && !allow_online_passive) || pk_join_pending ||
+	    (!pk_online && pk_bss_count != 0 && scan_now >= pk_bss_at_us &&
+	     scan_now - pk_bss_at_us < (uint64_t)min_s * 1000000ULL)) {
 		lck_mtx_lock(&pk_lock);
 		uint64_t now = wifi_now(NULL);
 		if (pk_online) {
-			pk_current.seen_us = now;
-			for (unsigned k = 0; k < pk_bss_count; k++) {
-				if (memcmp(pk_bss[k].bssid, pk_current.bssid, sizeof(pk_current.bssid)) == 0) {
-					pk_bss[k].seen_us = now;
-				}
-			}
-		} else if (!pk_join_pending && pk_bss_count != 0 && now - pk_bss_at_us < (uint64_t)min_s * 1000000) {
+			pk_sync_current_locked(now);
+		} else if (!pk_join_pending && pk_bss_count != 0 && now >= pk_bss_at_us &&
+		    now - pk_bss_at_us < (uint64_t)min_s * 1000000ULL) {
 			/*
 			 * Freshly scanned (< min_s) cache returned to satisfy a rapid retry (e.g. CarPlay
 			 * maxCacheAge=18ms): refresh timestamps on matching entries so CoreWiFi does not
@@ -3728,6 +3907,11 @@ sta_scan(const struct hakios_sta_scan *what)
 		}
 		lck_mtx_unlock(&pk_lock);
 		return 0;
+	}
+	if (allow_online_passive) {
+		lck_mtx_lock(&pk_lock);
+		pk_online_scan_attempt_us = scan_now;
+		lck_mtx_unlock(&pk_lock);
 	}
 	bzero(&r, sizeof(r));
 	r.action = PeachControlScan;
@@ -3763,16 +3947,61 @@ static void
 sta_heard(void (*each)(const struct hakios_sta_bss *bss, void *context), void *context)
 {
 	static struct hakios_sta_bss out;
+	static const uint8_t zero_mac[6];
+	uint64_t now = wifi_now(NULL);
+	uint64_t online_ttl_us = (uint64_t)pk_arg("nw_pk_online_bss_ttl_s", 120) * 1000000ULL;
+	bool emitted_curr = false;
+
+	lck_mtx_lock(&pk_lock);
+	if (pk_restarting) {
+		lck_mtx_unlock(&pk_lock);
+		return;
+	}
+	if (pk_online) {
+		pk_sync_current_locked(now);
+	}
+	lck_mtx_unlock(&pk_lock);
 
 	for (unsigned k = 0;; k++) {
+		bool skip = false;
+
 		lck_mtx_lock(&pk_lock);
-		if (k >= pk_bss_count) {
+		if (pk_restarting || k >= pk_bss_count) {
 			lck_mtx_unlock(&pk_lock);
 			break;
 		}
-		pk_bss_to_sta(&pk_bss[k], &out);
+		bool is_curr = pk_online &&
+		    memcmp(pk_bss[k].bssid, pk_current.bssid, sizeof(pk_current.bssid)) == 0;
+		if (!is_curr && pk_online && online_ttl_us != 0) {
+			uint64_t seen = pk_bss[k].seen_us;
+			if (seen == 0 || now < seen || (now - seen) > online_ttl_us) {
+				skip = true;
+			}
+		}
+		if (!skip) {
+			if (is_curr) {
+				emitted_curr = true;
+			}
+			pk_bss_to_sta(&pk_bss[k], &out);
+		}
 		lck_mtx_unlock(&pk_lock);
-		each(&out, context);
+		if (!skip) {
+			each(&out, context);
+		}
+	}
+	if (!emitted_curr) {
+		bool have_curr = false;
+
+		lck_mtx_lock(&pk_lock);
+		if (!pk_restarting && pk_online &&
+		    (pk_current.ssid_bytes != 0 || memcmp(pk_current.bssid, zero_mac, 6) != 0)) {
+			pk_bss_to_sta(&pk_current, &out);
+			have_curr = true;
+		}
+		lck_mtx_unlock(&pk_lock);
+		if (have_curr) {
+			each(&out, context);
+		}
 	}
 }
 
