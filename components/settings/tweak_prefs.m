@@ -2253,6 +2253,760 @@ install_settings_stability_guards(void)
 	say(@"stability guards: NSURL nil-path (%d/4), CRCarKitServiceClient (%s)", url_ok, ck_ok ? "hooked" : "absent");
 }
 
+/*
+ * Settings bottom search local cache & fallback overlay.
+ * On iOS 27 where CoreSpotlight returns no results for Settings queries and pressing
+ * Return on the bottom search field can pop back to the previous page, this caches
+ * indexed com.apple.Preferences items (plus curated root deep-link entries), matches
+ * Chinese/English/Pinyin locally, shows a native blurred results overlay above the
+ * floating search bar, and intercepts textFieldShouldReturn: to dismiss the keyboard
+ * instead of popping the navigation stack.
+ */
+static IMP orig_csq_start, orig_cuq_start, orig_csq_handle, orig_coord_return;
+static NSMutableDictionary<NSString *, id> *g_cached_search_items;
+static NSMutableArray<NSDictionary *> *g_cached_entries;
+static id g_search_cache_lock;
+static const void *kSearchWrappedKey = &kSearchWrappedKey;
+
+static BOOL
+search_is_zh(void)
+{
+	NSString *lang = NSLocale.preferredLanguages.firstObject;
+	return [lang isKindOfClass:[NSString class]] && [lang hasPrefix:@"zh"];
+}
+
+static NSString *
+search_item_str(id obj, const char *sel_name)
+{
+	SEL sel = sel_registerName(sel_name);
+	if (obj == nil || ![obj respondsToSelector:sel]) {
+		return nil;
+	}
+	id v = ((id (*)(id, SEL))objc_msgSend)(obj, sel);
+	return [v isKindOfClass:[NSString class]] ? (NSString *)v : nil;
+}
+
+static NSString *
+search_strip_spaces(NSString *src)
+{
+	if (src.length == 0) {
+		return @"";
+	}
+	NSMutableString *m = [NSMutableString stringWithCapacity:src.length];
+	for (NSUInteger i = 0; i < src.length; i++) {
+		unichar ch = [src characterAtIndex:i];
+		if (ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' ||
+		    ch == 0x2006 || ch == 0x00A0 || ch == '-' || ch == '_') {
+			continue;
+		}
+		[m appendFormat:@"%C", ch];
+	}
+	return m.lowercaseString ?: @"";
+}
+
+static NSString *
+search_to_pinyin(NSString *src)
+{
+	if (src.length == 0) {
+		return @"";
+	}
+	NSMutableString *m = [src mutableCopy];
+	CFStringTransform((__bridge CFMutableStringRef)m, NULL, kCFStringTransformToLatin, false);
+	CFStringTransform((__bridge CFMutableStringRef)m, NULL, kCFStringTransformStripDiacritics, false);
+	return search_strip_spaces(m);
+}
+
+typedef struct {
+	const char *title_zh;
+	const char *title_en;
+	const char *desc_zh;
+	const char *desc_en;
+	const char *keywords;
+	const char *url;
+} HKQuickSettingEntry;
+
+static const HKQuickSettingEntry kQuickSettings[] = {
+	{ "无线局域网", "Wi-Fi", "网络", "Network", "wifi,wlan,wl,无线,网络,无线网", "prefs:root=WIFI" },
+	{ "蓝牙", "Bluetooth", "设备连接", "Connections", "bt,bluetooth,lanya,蓝牙,耳机,音箱", "prefs:root=Bluetooth" },
+	{ "蜂窝网络", "Cellular", "网络", "Network", "cellular,mobile,sim,5g,4g,流量,蜂窝,电话卡", "prefs:root=MOBILE_DATA_SETTINGS_ID" },
+	{ "个人热点", "Personal Hotspot", "网络", "Network", "hotspot,tether,ap,热点,个人热点,共享网络", "prefs:root=INTERNET_TETHERING" },
+	{ "飞行模式", "Airplane Mode", "网络", "Network", "airplane,flight,飞行,飞机,飞行模式", "prefs:root=AIRPLANE_MODE" },
+	{ "VPN", "VPN", "通用→VPN与设备管理", "General > VPN & Device Management", "vpn,proxy,代理", "prefs:root=General&path=ManagedConfigurationList/VPN" },
+	{ "通知", "Notifications", "提醒", "Alerts", "notifications,alert,通知,消息,推送,角标", "prefs:root=NOTIFICATIONS_ID" },
+	{ "声音与触感", "Sounds & Haptics", "音频与振动", "Audio & Vibration", "sound,haptic,ringtone,volume,声音,触感,铃声,振动,震动", "prefs:root=Sounds" },
+	{ "专注模式", "Focus", "勿扰", "Do Not Disturb", "focus,dnd,勿扰,专注,睡眠", "prefs:root=DO_NOT_DISTURB" },
+	{ "屏幕使用时间", "Screen Time", "统计与限制", "Usage & Limits", "screentime,屏幕时间,屏幕使用时间", "prefs:root=SCREEN_TIME" },
+	{ "通用", "General", "系统", "System", "general,tongyong,通用", "prefs:root=General" },
+	{ "关于本机", "About", "通用→关于本机", "General > About", "about,version,serial,关于,关于本机,版本,序列号,型号", "prefs:root=General&path=About" },
+	{ "软件更新", "Software Update", "通用→软件更新", "General > Software Update", "update,ios,ota,更新,软件更新,升级", "prefs:root=General&path=SOFTWARE_UPDATE_LINK" },
+	{ "隔空投送", "AirDrop", "通用→隔空投送", "General > AirDrop", "airdrop,awdl,隔空,隔空投送,投送", "prefs:root=General&path=AIRDROP_LINK" },
+	{ "车载", "CarPlay", "通用→CarPlay车载", "General > CarPlay", "carplay,car,车载,汽车,投屏", "prefs:root=General&path=CARPLAY" },
+	{ "iPhone储存空间", "iPhone Storage", "通用→储存空间", "General > Storage", "storage,space,储存,存储,空间,容量", "prefs:root=General&path=STORAGE_MGMT" },
+	{ "键盘", "Keyboard", "通用→键盘", "General > Keyboard", "keyboard,ime,input,键盘,输入法,拼音", "prefs:root=General&path=Keyboard" },
+	{ "语言与地区", "Language & Region", "通用→语言与地区", "General > Language & Region", "language,region,locale,语言,地区,中文,英文", "prefs:root=General&path=INTERNATIONAL" },
+	{ "日期与时间", "Date & Time", "通用→日期与时间", "General > Date & Time", "date,time,timezone,日期,时间,时区", "prefs:root=General&path=DATE_AND_TIME" },
+	{ "VPN与设备管理", "VPN & Device Management", "通用→VPN与设备管理", "General > VPN & Device Management", "profile,mdm,cert,描述文件,证书,设备管理", "prefs:root=General&path=ManagedConfigurationList" },
+	{ "控制中心", "Control Center", "显示与操作", "Display & Controls", "control,控制中心", "prefs:root=ControlCenter" },
+	{ "显示与亮度", "Display & Brightness", "显示与操作", "Display & Controls", "display,brightness,dark,font,显示,亮度,深色模式,暗黑,文字大小,熄屏,息屏", "prefs:root=DISPLAY" },
+	{ "墙纸", "Wallpaper", "外观", "Appearance", "wallpaper,锁屏,桌面,墙纸,壁纸", "prefs:root=Wallpaper" },
+	{ "辅助功能", "Accessibility", "显示与操作", "Display & Controls", "accessibility,voiceover,touch,zoom,辅助功能,无障碍,旁白,触控,缩放", "prefs:root=ACCESSIBILITY" },
+	{ "搜索", "Search", "Siri与搜索", "Siri & Search", "search,spotlight,搜索,聚焦", "prefs:root=SIRI" },
+	{ "电池", "Battery", "电源", "Power", "battery,charging,power,电池,电量,充电,低电量,健康", "prefs:root=BATTERY_USAGE" },
+	{ "隐私与安全性", "Privacy & Security", "安全", "Security", "privacy,security,location,camera,mic,隐私,安全,定位,相机,麦克风,权限", "prefs:root=Privacy" },
+	{ "定位服务", "Location Services", "隐私与安全性→定位服务", "Privacy & Security > Location Services", "location,gps,定位,位置,地图", "prefs:root=Privacy&path=LOCATION" },
+	{ "相机", "Camera", "App→相机", "Apps > Camera", "camera,photo,video,相机,拍照,录像,长焦", "prefs:root=CAMERA" },
+	{ "照片", "Photos", "App→照片", "Apps > Photos", "photos,gallery,照片,相册,图库", "prefs:root=Photos" },
+	{ "Safari浏览器", "Safari", "App→Safari浏览器", "Apps > Safari", "safari,browser,浏览器,网页", "prefs:root=SAFARI" },
+	{ "电话", "Phone", "App→电话", "Apps > Phone", "phone,call,电话,通话,来电", "prefs:root=Phone" },
+	{ "信息", "Messages", "App→信息", "Apps > Messages", "messages,sms,imessage,信息,短信", "prefs:root=MESSAGES" },
+	{ "App", "Apps", "已安装的App", "Installed Apps", "apps,application,应用,软件,程序", "prefs:root=APPS" },
+	{ "开发者", "Developer", "调试", "Debugging", "developer,debug,开发者,调试", "prefs:root=DEVELOPER" },
+	{ "App Store", "App Store", "App→App Store", "Apps > App Store", "appstore,store,商店,下载,应用商店", "prefs:root=STORE" },
+	{ "密码", "Passwords", "安全", "Security", "password,passkey,密码,钥匙串", "prefs:root=PASSWORDS" },
+	{ "面容ID与密码", "Face ID & Passcode", "安全", "Security", "faceid,passcode,fingerprint,密码,锁屏密码,指纹,面容", "prefs:root=PASSCODE" },
+	{ "Apple账户", "Apple Account", "顶部账户", "Account", "icloud,account,appleid,账户,账号,云盘,icloud", "prefs:root=APPLE_ACCOUNT" },
+};
+
+static NSString *
+search_url_for_entry(NSString *uid, NSString *dom, NSString *title, NSString *desc, NSString *explicitUrl)
+{
+	if (explicitUrl.length > 0) {
+		return explicitUrl;
+	}
+	NSString *d = dom ?: @"";
+	NSString *u = uid ?: @"";
+	NSString *dc = desc ?: @"";
+	NSString *tt = title ?: @"";
+	NSString *all = [NSString stringWithFormat:@"%@ %@ %@ %@", d, u, dc, tt];
+
+	if ([d containsString:@"OpenInstalledAppsSettingsDeepLinks"]) {
+		NSString *prefix = @"OpenInstalledAppsSettingsDeepLinks.InstalledAppsSettingsDeepLinks.";
+		if ([u hasPrefix:prefix]) {
+			NSString *bid = [u substringFromIndex:prefix.length];
+			if ([bid isEqualToString:@"root"]) {
+				return @"prefs:root=APPS";
+			}
+			if (bid.length > 0) {
+				return [NSString stringWithFormat:@"prefs:root=%@", bid];
+			}
+		}
+	}
+	if ([all containsString:@"AIRDROP"] || [all containsString:@"AirDrop"] || [all containsString:@"隔空投送"])
+		return @"prefs:root=General&path=AIRDROP_LINK";
+	if ([all containsString:@"CARPLAY"] || [all containsString:@"CarPlay"] || [all containsString:@"车载"])
+		return @"prefs:root=General&path=CARPLAY";
+	if ([all containsString:@"KEYBOARDS"] || [all containsString:@"Keyboard"] || [dc hasPrefix:@"通用→键盘"])
+		return @"prefs:root=General&path=Keyboard";
+	if ([all containsString:@"LegalAndRegulatory"] || [dc containsString:@"法律与监管"])
+		return @"prefs:root=General&path=About/LEGAL_AND_REGULATORY";
+	if ([dc containsString:@"通用→关于本机"] || [all containsString:@"AboutSettings"])
+		return @"prefs:root=General&path=About";
+	if ([dc containsString:@"通用→软件更新"] || [all containsString:@"SoftwareUpdate"])
+		return @"prefs:root=General&path=SOFTWARE_UPDATE_LINK";
+	if ([dc containsString:@"通用→语言与地区"])
+		return @"prefs:root=General&path=INTERNATIONAL";
+	if ([dc containsString:@"通用→日期与时间"])
+		return @"prefs:root=General&path=DATE_AND_TIME";
+	if ([dc containsString:@"通用→储存空间"] || [all containsString:@"Storage"])
+		return @"prefs:root=General&path=STORAGE_MGMT";
+	if ([dc hasPrefix:@"通用"] || [dc hasPrefix:@"General"])
+		return @"prefs:root=General";
+	if ([all containsString:@"NetworkDetails"] || [dc hasPrefix:@"Wi-Fi"] || [dc hasPrefix:@"无线局域网"])
+		return @"prefs:root=WIFI";
+	if ([dc hasPrefix:@"蓝牙"] || [all containsString:@"BluetoothSettings"])
+		return @"prefs:root=Bluetooth";
+	if ([dc hasPrefix:@"蜂窝网络"] || [all containsString:@"Cellular"])
+		return @"prefs:root=MOBILE_DATA_SETTINGS_ID";
+	if ([dc containsString:@"个人热点"] || [all containsString:@"Hotspot"])
+		return @"prefs:root=INTERNET_TETHERING";
+	if ([dc hasPrefix:@"无障碍"] || [dc hasPrefix:@"辅助功能"] || [all containsString:@"Accessibility"])
+		return @"prefs:root=ACCESSIBILITY";
+	if ([dc hasPrefix:@"隐私与安全性"] || [all containsString:@"Privacy"])
+		return @"prefs:root=Privacy";
+	if ([dc hasPrefix:@"显示与亮度"] || [all containsString:@"Display"])
+		return @"prefs:root=DISPLAY";
+	if ([dc hasPrefix:@"声音与触感"] || [all containsString:@"Sounds"])
+		return @"prefs:root=Sounds";
+	if ([dc hasPrefix:@"通知"] || [all containsString:@"Notification"])
+		return @"prefs:root=NOTIFICATIONS_ID";
+	if ([dc hasPrefix:@"专注模式"] || [all containsString:@"Focus"])
+		return @"prefs:root=DO_NOT_DISTURB";
+	if ([dc hasPrefix:@"电池"] || [all containsString:@"Battery"])
+		return @"prefs:root=BATTERY_USAGE";
+	if ([dc hasPrefix:@"墙纸"] || [all containsString:@"Wallpaper"])
+		return @"prefs:root=Wallpaper";
+	if ([dc hasPrefix:@"控制中心"] || [all containsString:@"ControlCenter"])
+		return @"prefs:root=ControlCenter";
+	if ([dc hasPrefix:@"相机"] || [all containsString:@"Camera"])
+		return @"prefs:root=CAMERA";
+	if ([dc hasPrefix:@"照片"] || [all containsString:@"Photos"])
+		return @"prefs:root=Photos";
+	if ([dc hasPrefix:@"Safari"] || [all containsString:@"Safari"])
+		return @"prefs:root=SAFARI";
+	if ([dc hasPrefix:@"Siri"] || [dc hasPrefix:@"搜索"] || [all containsString:@"Siri"])
+		return @"prefs:root=SIRI";
+	if ([dc hasPrefix:@"屏幕使用时间"])
+		return @"prefs:root=SCREEN_TIME";
+	if ([dc hasPrefix:@"信息"] || [all containsString:@"Messages"])
+		return @"prefs:root=MESSAGES";
+	if ([dc hasPrefix:@"电话"] || [all containsString:@"Phone"])
+		return @"prefs:root=Phone";
+	if ([dc hasPrefix:@"TV"])
+		return @"prefs:root=TVAPP";
+	if ([dc hasPrefix:@"音乐"] || [all containsString:@"Music"])
+		return @"prefs:root=MUSIC";
+	if ([dc hasPrefix:@"App Store"] || [all containsString:@"AppStore"])
+		return @"prefs:root=STORE";
+	return @"";
+}
+
+static void
+cache_search_items(NSArray *items)
+{
+	if (![items isKindOfClass:[NSArray class]] || items.count == 0) {
+		return;
+	}
+	@synchronized(g_search_cache_lock) {
+		for (id item in items) {
+			NSString *uid = search_item_str(item, "uniqueIdentifier");
+			if (uid.length == 0 || g_cached_search_items[uid] != nil || g_cached_search_items.count >= 4096) {
+				continue;
+			}
+			NSString *dom = search_item_str(item, "domainIdentifier") ?: @"";
+			id attrs = [item respondsToSelector:sel_registerName("attributeSet")]
+			    ? ((id (*)(id, SEL))objc_msgSend)(item, sel_registerName("attributeSet")) : nil;
+			NSString *title = search_item_str(attrs, "title") ?: search_item_str(attrs, "displayName") ?: @"";
+			if (title.length == 0) {
+				continue;
+			}
+			NSString *desc = search_item_str(attrs, "contentDescription") ?: @"";
+			id kw = (attrs && [attrs respondsToSelector:sel_registerName("keywords")])
+			    ? ((id (*)(id, SEL))objc_msgSend)(attrs, sel_registerName("keywords")) : nil;
+			NSString *kwStr = [kw isKindOfClass:[NSArray class]] ? [((NSArray *)kw) componentsJoinedByString:@","] : @"";
+			NSString *combined = search_strip_spaces([NSString stringWithFormat:@"%@ %@ %@ %@", title, desc, kwStr, uid]);
+			NSString *py = search_to_pinyin([NSString stringWithFormat:@"%@ %@ %@", title, desc, kwStr]);
+			g_cached_search_items[uid] = item;
+			[g_cached_entries addObject:@{
+				@"uid": uid,
+				@"dom": dom,
+				@"title": title,
+				@"desc": desc,
+				@"url": search_url_for_entry(uid, dom, title, desc, nil),
+				@"txt": combined,
+				@"py": py,
+			}];
+		}
+	}
+}
+
+static NSArray<NSDictionary *> *
+local_search_entries(NSString *raw_query)
+{
+	NSString *q = search_strip_spaces(raw_query ?: @"");
+	if (q.length == 0) {
+		return @[];
+	}
+	BOOL zh = search_is_zh();
+	NSString *qpy = search_to_pinyin(raw_query ?: @"");
+	NSMutableArray<NSDictionary *> *top = [NSMutableArray array];
+	NSMutableArray<NSDictionary *> *rest = [NSMutableArray array];
+	NSMutableSet<NSString *> *seenTitles = [NSMutableSet set];
+
+	size_t nq = sizeof(kQuickSettings) / sizeof(kQuickSettings[0]);
+	for (size_t i = 0; i < nq; i++) {
+		NSString *tzh = [NSString stringWithUTF8String:kQuickSettings[i].title_zh];
+		NSString *ten = [NSString stringWithUTF8String:kQuickSettings[i].title_en];
+		NSString *dzh = [NSString stringWithUTF8String:kQuickSettings[i].desc_zh];
+		NSString *den = [NSString stringWithUTF8String:kQuickSettings[i].desc_en];
+		NSString *kws = [NSString stringWithUTF8String:kQuickSettings[i].keywords];
+		NSString *url = [NSString stringWithUTF8String:kQuickSettings[i].url];
+		NSString *hay = search_strip_spaces([NSString stringWithFormat:@"%@ %@ %@ %@ %@", tzh, ten, dzh, den, kws]);
+		NSString *py = search_to_pinyin([NSString stringWithFormat:@"%@ %@ %@", tzh, dzh, kws]);
+		if ([hay containsString:q] || (qpy.length > 0 && [py containsString:qpy])) {
+			NSString *title = zh ? tzh : ten;
+			NSString *desc = zh ? dzh : den;
+			[top addObject:@{
+				@"uid": [NSString stringWithFormat:@"hk.quick.%zu", i],
+				@"dom": @"hk.quick",
+				@"title": title,
+				@"desc": desc,
+				@"url": url,
+			}];
+			[seenTitles addObject:title];
+		}
+	}
+
+	@synchronized(g_search_cache_lock) {
+		for (NSDictionary *e in g_cached_entries) {
+			NSString *title = e[@"title"];
+			NSString *txt = e[@"txt"];
+			NSString *py = e[@"py"];
+			if ((txt && [txt containsString:q]) || (qpy.length > 0 && py && [py containsString:qpy])) {
+				if ([seenTitles containsObject:title] && ((NSString *)e[@"desc"]).length == 0) {
+					continue;
+				}
+				NSString *tn = search_strip_spaces(title);
+				if ([tn containsString:q] || (qpy.length > 0 && [search_to_pinyin(title) containsString:qpy])) {
+					[top addObject:e];
+				} else {
+					[rest addObject:e];
+				}
+				if (top.count + rest.count >= 80) {
+					break;
+				}
+			}
+		}
+	}
+	[top addObjectsFromArray:rest];
+	return top;
+}
+
+static NSArray *
+local_search_match(NSString *raw_query)
+{
+	NSArray<NSDictionary *> *entries = local_search_entries(raw_query);
+	NSMutableArray *hits = [NSMutableArray arrayWithCapacity:entries.count];
+	@synchronized(g_search_cache_lock) {
+		for (NSDictionary *e in entries) {
+			id it = g_cached_search_items[e[@"uid"]];
+			if (it != nil) {
+				[hits addObject:it];
+			}
+		}
+	}
+	return hits;
+}
+
+static void
+wrap_query_start(id self, SEL _cmd, IMP orig_imp)
+{
+	if (objc_getAssociatedObject(self, kSearchWrappedKey) != nil) {
+		((void (*)(id, SEL))orig_imp)(self, _cmd);
+		return;
+	}
+	objc_setAssociatedObject(self, kSearchWrappedKey, @YES, OBJC_ASSOCIATION_RETAIN);
+	NSString *uq = search_item_str(self, "userQueryString");
+	NSString *qs = search_item_str(self, "queryString");
+	NSString *qstr = (uq.length > 0) ? uq : (qs ?: uq);
+	NSString *qtrim = [qstr ?: @"" stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+	BOOL is_empty_q = (qtrim.length == 0);
+	__block BOOL delivered_any = NO;
+	void (^saved_orig_found)(NSArray *) = nil;
+
+	if ([self respondsToSelector:sel_registerName("foundItemHandler")] &&
+	    [self respondsToSelector:sel_registerName("setFoundItemHandler:")]) {
+		void (^orig_single)(id) = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("foundItemHandler"));
+		if (orig_single != nil) {
+			void (^wrap_single)(id) = ^(id item) {
+				if (item != nil) {
+					delivered_any = YES;
+					cache_search_items(@[item]);
+				}
+				orig_single(item);
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setFoundItemHandler:"), wrap_single);
+		}
+	}
+
+	if ([self respondsToSelector:sel_registerName("foundItemsHandler")] &&
+	    [self respondsToSelector:sel_registerName("setFoundItemsHandler:")]) {
+		void (^orig_found)(NSArray *) = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("foundItemsHandler"));
+		if (orig_found != nil) {
+			saved_orig_found = orig_found;
+			void (^wrap_found)(NSArray *) = ^(NSArray *items) {
+				if ([items isKindOfClass:[NSArray class]] && items.count > 0) {
+					delivered_any = YES;
+					cache_search_items(items);
+				}
+				orig_found(items);
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setFoundItemsHandler:"), wrap_found);
+		}
+	}
+
+	if ([self respondsToSelector:sel_registerName("completionHandler")] &&
+	    [self respondsToSelector:sel_registerName("setCompletionHandler:")]) {
+		void (^orig_cb)(NSError *) = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("completionHandler"));
+		void (^wrap_cb)(NSError *) = ^(NSError *err) {
+			if (!is_empty_q && !delivered_any && saved_orig_found != nil) {
+				NSArray *hits = local_search_match(qtrim);
+				if (hits.count > 0) {
+					saved_orig_found(hits);
+					if (orig_cb) {
+						orig_cb(nil);
+					}
+					return;
+				}
+			}
+			if (orig_cb) {
+				orig_cb(err);
+			}
+		};
+		((void (*)(id, SEL, id))objc_msgSend)(self, sel_registerName("setCompletionHandler:"), wrap_cb);
+	}
+	((void (*)(id, SEL))orig_imp)(self, _cmd);
+}
+
+static void
+my_csq_start(id self, SEL _cmd)
+{
+	wrap_query_start(self, _cmd, orig_csq_start);
+}
+
+static void
+my_cuq_start(id self, SEL _cmd)
+{
+	wrap_query_start(self, _cmd, orig_cuq_start);
+}
+
+static void
+my_csq_handle_found(id self, SEL _cmd, NSArray *items)
+{
+	if ([items isKindOfClass:[NSArray class]] && items.count > 0) {
+		cache_search_items(items);
+	}
+	((void (*)(id, SEL, id))orig_csq_handle)(self, _cmd, items);
+}
+
+static void
+preload_settings_search_items(void)
+{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(800 * NSEC_PER_MSEC)),
+	    dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+		Class cuq = objc_getClass("CSUserQuery");
+		Class ctxCls = objc_getClass("CSUserQueryContext");
+		if (cuq == Nil || ctxCls == Nil) {
+			return;
+		}
+		id ctx = [[ctxCls alloc] init];
+		if ([ctx respondsToSelector:sel_registerName("setFetchAttributes:")]) {
+			NSArray *attrs = @[@"title", @"displayName", @"contentDescription", @"keywords", @"contentURL"];
+			((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setFetchAttributes:"), attrs);
+		}
+		if ([ctx respondsToSelector:sel_registerName("setBundleIDs:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(ctx, sel_registerName("setBundleIDs:"), @[@"com.apple.Preferences"]);
+		}
+		if ([ctx respondsToSelector:sel_registerName("setDisableSemanticSearch:")]) {
+			((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, sel_registerName("setDisableSemanticSearch:"), YES);
+		}
+		if ([ctx respondsToSelector:sel_registerName("setMaxResultCount:")]) {
+			((void (*)(id, SEL, NSInteger))objc_msgSend)(ctx, sel_registerName("setMaxResultCount:"), 2000);
+		}
+		if ([ctx respondsToSelector:sel_registerName("setMaxItemCount:")]) {
+			((void (*)(id, SEL, NSInteger))objc_msgSend)(ctx, sel_registerName("setMaxItemCount:"), 2000);
+		}
+		SEL initSel = sel_registerName("initWithUserQueryString:userQueryContext:");
+		if (![cuq instancesRespondToSelector:initSel]) {
+			return;
+		}
+		id q = ((id (*)(id, SEL, id, id))objc_msgSend)([cuq alloc], initSel, @"", ctx);
+		if (q == nil) {
+			return;
+		}
+		void (^onItems)(NSArray *) = ^(NSArray *items) {
+			cache_search_items(items);
+		};
+		if ([q respondsToSelector:sel_registerName("setFoundItemsHandler:")]) {
+			((void (*)(id, SEL, id))objc_msgSend)(q, sel_registerName("setFoundItemsHandler:"), onItems);
+		}
+		if (orig_cuq_start != NULL) {
+			((void (*)(id, SEL))orig_cuq_start)(q, @selector(start));
+		} else if (orig_csq_start != NULL) {
+			((void (*)(id, SEL))orig_csq_start)(q, @selector(start));
+		} else {
+			((void (*)(id, SEL))objc_msgSend)(q, @selector(start));
+		}
+	});
+}
+
+@interface HKSettingsSearchOverlay : UIView <UITableViewDataSource, UITableViewDelegate>
+@property (nonatomic, strong) UIVisualEffectView *bgView;
+@property (nonatomic, strong) UITableView *table;
+@property (nonatomic, strong) UILabel *headerLabel;
+@property (nonatomic, strong) UIView *bottomLine;
+@property (nonatomic, strong) NSArray<NSDictionary *> *results;
+@property (nonatomic, copy) NSString *currentQuery;
+@property (nonatomic, weak) UITextField *sourceField;
+@property (nonatomic, assign) CGFloat kbHeight;
+@end
+
+static HKSettingsSearchOverlay *g_search_overlay;
+
+static UIWindow *
+hk_active_window(void)
+{
+	for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+		if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+		UIWindowScene *ws = (UIWindowScene *)sc;
+		if (ws.activationState != UISceneActivationStateForegroundActive) continue;
+		for (UIWindow *w in ws.windows) {
+			if (w.isKeyWindow) return w;
+		}
+		if (ws.windows.count > 0) return ws.windows.firstObject;
+	}
+	return UIApplication.sharedApplication.windows.firstObject;
+}
+
+@implementation HKSettingsSearchOverlay
+
+- (instancetype)initWithFrame:(CGRect)frame {
+	self = [super initWithFrame:frame];
+	if (self) {
+		self.backgroundColor = UIColor.clearColor;
+		self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+		self.clipsToBounds = YES;
+
+		UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterial];
+		_bgView = [[UIVisualEffectView alloc] initWithEffect:blur];
+		_bgView.frame = CGRectZero;
+		_bgView.clipsToBounds = YES;
+		_bgView.layer.cornerRadius = 22.0;
+		_bgView.layer.maskedCorners = kCALayerMinXMaxYCorner | kCALayerMaxXMaxYCorner;
+		[self addSubview:_bgView];
+
+		_headerLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+		_headerLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+		_headerLabel.textColor = UIColor.secondaryLabelColor;
+		[self addSubview:_headerLabel];
+
+		_table = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStyleInsetGrouped];
+		_table.backgroundColor = UIColor.clearColor;
+		_table.dataSource = self;
+		_table.delegate = self;
+		_table.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+		_table.rowHeight = UITableViewAutomaticDimension;
+		_table.estimatedRowHeight = 56;
+		_table.separatorInset = UIEdgeInsetsMake(0, 16, 0, 0);
+		[self addSubview:_table];
+
+		_bottomLine = [[UIView alloc] initWithFrame:CGRectZero];
+		_bottomLine.backgroundColor = [UIColor.separatorColor colorWithAlphaComponent:0.5];
+		[self addSubview:_bottomLine];
+
+		self.results = @[];
+	}
+	return self;
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+	/* Pass touches below the results panel straight through to the floating search bar and keyboard. */
+	if (point.y > CGRectGetMaxY(_bgView.frame)) {
+		return nil;
+	}
+	return [super hitTest:point withEvent:event];
+}
+
+- (void)layoutSubviews {
+	[super layoutSubviews];
+	UIWindow *w = self.window ?: hk_active_window();
+	UIEdgeInsets sa = w ? w.safeAreaInsets : self.safeAreaInsets;
+	CGFloat top = sa.top + 6;
+	CGFloat barTop = 0;
+	if (_sourceField != nil && _sourceField.window == w && w != nil) {
+		CGRect fr = [_sourceField convertRect:_sourceField.bounds toView:w];
+		if (fr.origin.y > top + 80) {
+			barTop = fr.origin.y - 16.0;
+		}
+	}
+	CGFloat panelBottom;
+	if (barTop > top + 100) {
+		panelBottom = barTop;
+	} else {
+		CGFloat bottomPad = _kbHeight > 0 ? (_kbHeight + 76) : (sa.bottom + 90);
+		panelBottom = self.bounds.size.height - bottomPad;
+	}
+	if (panelBottom < top + 120) panelBottom = top + 120;
+	_bgView.frame = CGRectMake(0, 0, self.bounds.size.width, panelBottom);
+	_headerLabel.frame = CGRectMake(22, top, self.bounds.size.width - 44, 22);
+	_table.frame = CGRectMake(0, top + 24, self.bounds.size.width, panelBottom - (top + 24));
+	_bottomLine.frame = CGRectMake(20, panelBottom - 0.5, self.bounds.size.width - 40, 0.5);
+}
+
+- (void)updateQuery:(NSString *)q field:(UITextField *)field {
+	self.sourceField = field;
+	self.currentQuery = q ?: @"";
+	NSString *stripped = search_strip_spaces(self.currentQuery);
+	if (stripped.length == 0) {
+		[self dismiss];
+		return;
+	}
+	BOOL zh = search_is_zh();
+	NSArray<NSDictionary *> *hits = local_search_entries(self.currentQuery);
+	self.results = hits;
+	if (zh) {
+		_headerLabel.text = hits.count > 0
+		    ? [NSString stringWithFormat:@"搜索「%@」· %lu 项设置", stripped, (unsigned long)hits.count]
+		    : [NSString stringWithFormat:@"未找到「%@」相关设置", stripped];
+	} else {
+		_headerLabel.text = hits.count > 0
+		    ? [NSString stringWithFormat:@"Search \"%@\" · %lu result%s", stripped, (unsigned long)hits.count, hits.count == 1 ? "" : "s"]
+		    : [NSString stringWithFormat:@"No settings found for \"%@\"", stripped];
+	}
+	[_table reloadData];
+	if (self.superview == nil) {
+		UIWindow *w = hk_active_window();
+		if (w != nil) {
+			self.frame = w.bounds;
+			self.alpha = 0;
+			[w addSubview:self];
+			[UIView animateWithDuration:0.16 animations:^{
+				self.alpha = 1;
+			}];
+		}
+	}
+	[self setNeedsLayout];
+}
+
+- (void)dismiss {
+	if (self.superview != nil) {
+		[self removeFromSuperview];
+	}
+}
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+	return (NSInteger)self.results.count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+	static NSString *cid = @"HKSearchCell";
+	UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+	if (!cell) {
+		cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
+		cell.backgroundColor = UIColor.secondarySystemGroupedBackgroundColor;
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		cell.textLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightRegular];
+		cell.detailTextLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightRegular];
+		cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
+	}
+	NSDictionary *e = self.results[(NSUInteger)ip.row];
+	cell.textLabel.text = e[@"title"] ?: @"";
+	NSString *desc = e[@"desc"] ?: @"";
+	cell.detailTextLabel.text = desc.length > 0 ? desc : nil;
+	return cell;
+}
+
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+	[tv deselectRowAtIndexPath:ip animated:YES];
+	if ((NSUInteger)ip.row >= self.results.count) return;
+	NSDictionary *e = self.results[(NSUInteger)ip.row];
+	NSString *urlStr = e[@"url"] ?: @"";
+	[self.sourceField resignFirstResponder];
+	[self dismiss];
+	if (urlStr.length > 0) {
+		NSURL *u = [NSURL URLWithString:urlStr];
+		if (u != nil) {
+			BOOL ok = NO;
+			Class wsCls = objc_getClass("LSApplicationWorkspace");
+			id ws = (wsCls && [wsCls respondsToSelector:sel_registerName("defaultWorkspace")])
+			    ? ((id (*)(id, SEL))objc_msgSend)(wsCls, sel_registerName("defaultWorkspace")) : nil;
+			if (ws && [ws respondsToSelector:sel_registerName("openSensitiveURL:withOptions:")]) {
+				ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(ws, sel_registerName("openSensitiveURL:withOptions:"), u, nil);
+			}
+			if (!ok) {
+				[UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
+			}
+		}
+	}
+}
+
+@end
+
+static BOOL
+my_coord_return(id self, SEL _cmd, UITextField *tf)
+{
+	if (g_search_overlay != nil && g_search_overlay.superview != nil) {
+		[tf resignFirstResponder];
+		return YES;
+	}
+	return ((BOOL (*)(id, SEL, id))orig_coord_return)(self, _cmd, tf);
+}
+
+static void
+ensure_search_overlay(id field)
+{
+	if (g_search_overlay == nil) {
+		g_search_overlay = [[HKSettingsSearchOverlay alloc] initWithFrame:UIScreen.mainScreen.bounds];
+	}
+	if (orig_coord_return == NULL && field != nil && [field respondsToSelector:@selector(delegate)]) {
+		id del = ((id (*)(id, SEL))objc_msgSend)(field, @selector(delegate));
+		if (del != nil) {
+			Class coord = object_getClass(del);
+			if (coord != Nil && class_getInstanceMethod(coord, @selector(textFieldShouldReturn:)) != NULL) {
+				(void)replace(coord, @selector(textFieldShouldReturn:), (IMP)my_coord_return, &orig_coord_return);
+			}
+		}
+	}
+}
+
+static void
+install_settings_search_fallback(void)
+{
+	g_search_cache_lock = [[NSObject alloc] init];
+	g_cached_search_items = [NSMutableDictionary dictionary];
+	g_cached_entries = [NSMutableArray array];
+
+	[[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardWillChangeFrameNotification
+	                                                  object:nil
+	                                                   queue:[NSOperationQueue mainQueue]
+	                                              usingBlock:^(NSNotification *note) {
+		if (g_search_overlay == nil) return;
+		CGRect endR = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+		UIWindow *w = hk_active_window();
+		if (w == nil) return;
+		CGRect conv = [w convertRect:endR fromWindow:nil];
+		g_search_overlay.kbHeight = MAX(0, w.bounds.size.height - conv.origin.y);
+		[g_search_overlay setNeedsLayout];
+	}];
+
+	[[NSNotificationCenter defaultCenter] addObserverForName:UITextFieldTextDidChangeNotification
+	                                                  object:nil
+	                                                   queue:[NSOperationQueue mainQueue]
+	                                              usingBlock:^(NSNotification *note) {
+		id obj = note.object;
+		static Class stf;
+		if (stf == Nil) stf = objc_getClass("UISearchTextField");
+		if (stf != Nil && [obj isKindOfClass:stf]) {
+			NSString *t = [obj respondsToSelector:@selector(text)] ? ((id (*)(id, SEL))objc_msgSend)(obj, @selector(text)) : @"";
+			ensure_search_overlay(obj);
+			[g_search_overlay updateQuery:t field:(UITextField *)obj];
+		}
+	}];
+
+	[[NSNotificationCenter defaultCenter] addObserverForName:UITextFieldTextDidEndEditingNotification
+	                                                  object:nil
+	                                                   queue:[NSOperationQueue mainQueue]
+	                                              usingBlock:^(NSNotification *note) {
+		id obj = note.object;
+		static Class stf;
+		if (stf == Nil) stf = objc_getClass("UISearchTextField");
+		if (stf != Nil && [obj isKindOfClass:stf]) {
+			NSString *t = [obj respondsToSelector:@selector(text)] ? ((id (*)(id, SEL))objc_msgSend)(obj, @selector(text)) : @"";
+			if (search_strip_spaces(t ?: @"").length == 0 && g_search_overlay != nil) {
+				[g_search_overlay dismiss];
+			}
+		}
+	}];
+
+	Class csq = objc_getClass("CSSearchQuery");
+	if (csq == Nil) {
+		(void)dlopen("/System/Library/Frameworks/CoreSpotlight.framework/CoreSpotlight", RTLD_LAZY);
+		csq = objc_getClass("CSSearchQuery");
+	}
+	Class cuq = objc_getClass("CSUserQuery");
+	if (csq != Nil) {
+		(void)replace(csq, @selector(start), (IMP)my_csq_start, &orig_csq_start);
+		(void)replace(csq, sel_registerName("handleFoundItems:"), (IMP)my_csq_handle_found, &orig_csq_handle);
+	}
+	if (cuq != Nil && class_getInstanceMethod(cuq, @selector(start)) != NULL) {
+		Method m_cuq = class_getInstanceMethod(cuq, @selector(start));
+		Method m_csq = csq != Nil ? class_getInstanceMethod(csq, @selector(start)) : NULL;
+		if (m_cuq != m_csq) {
+			(void)replace(cuq, @selector(start), (IMP)my_cuq_start, &orig_cuq_start);
+		}
+	}
+	preload_settings_search_items();
+}
+
 __attribute__((constructor)) static void
 hakios_tweakprefs_init(void)
 {
@@ -2260,6 +3014,7 @@ hakios_tweakprefs_init(void)
 		return;
 	}
 	install_settings_stability_guards();
+	install_settings_search_fallback();
 	BOOL a = replace([UICollectionView class], @selector(layoutSubviews), (IMP)my_layout, &orig_layout);
 	BOOL b = replace([UICollectionView class], @selector(didMoveToWindow), (IMP)my_move, &orig_move);
 	Class sui = objc_getClass(SUI_CV);
