@@ -2516,6 +2516,33 @@ hm_boot_arg_set(const char *what)
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, what) != NULL;
 }
 
+static bool
+hm_m2v_enabled(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0) {
+		return strstr(args, "metal_m2v=1") != NULL;
+	}
+	/* App Store third-party apps have kern.bootargs denied by MiniSandboxPolicy (Wave 57/57c).
+	 * On SM8850 (Adreno 840), falling through to the legacy a6xx (0x6030500) path always yields
+	 * no device, so default to Turnip metal2vulkan whenever linked in. */
+	return true;
+}
+
+static bool
+hm_appdump_enabled(void)
+{
+	char args[1024] = "";
+	size_t size = sizeof(args) - 1;
+
+	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		return false;
+	}
+	return strstr(args, "m2v_appdump=0") == NULL;
+}
+
 /*
  * (hakios frames, 2026-11-28) An application's CAMetalLayer drawables, counted -- apps that draw through a CAMetalLayer (Subway
  * Surfers, Angry Birds, Maps) froze after their first frames: black, or the main thread hung (0x8badf00d). On 24A437 a drawable
@@ -3167,7 +3194,7 @@ hm_own_cache_dir(const char *dir)
 	}
 	/* (hakios) metal_m2v=1: the device is UniXNU's Metal on Vulkan instead (AdrenoMetal's frontend over metal2vulkan
 	 * over Turnip, tools/mk-m2v.sh; linked in by userland/userland/build.sh M2V=1): its own objects, from the device down */
-	if (native_bridge_metal_open != NULL && hm_boot_arg_set("metal_m2v=1") && !hm_native_wanted(getprogname())) {
+	if (native_bridge_metal_open != NULL && hm_m2v_enabled() && !hm_native_wanted(getprogname())) {
 		/* boot-arg tu_debug=FLAGS[,FLAGS]: Turnip's TU_DEBUG in the window server (sysmem, gmem, forcebin, ...) */
 		{
 			char args[1024] = "", value[64] = "";
@@ -3202,6 +3229,9 @@ hm_own_cache_dir(const char *dir)
 			const char *at;
 
 			if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+				setenv("METAL2VULKAN_BLOCK_MB", "16", 0);
+				setenv("METAL2VULKAN_SPARE_COMMAND_POOLS", "96", 0);
+				hm_print("metal2vulkan: kern.bootargs denied (sandbox): defaulting BLOCK_MB=16, SPARE_COMMAND_POOLS=96\n");
 				args[0] = 0;
 			}
 			if ((at = strstr(args, "m2v_block=")) != NULL) {
@@ -3238,7 +3268,7 @@ hm_own_cache_dir(const char *dir)
 		 * every pass's attachments, load/store, its first draws with their state, and each target read back -- mean, black %,
 		 * an 8 x 32 grid). Unity's drawables were all zero at -present: this shows what its passes write. m2v_appdump=0: neither.
 		 */
-		if (!hm_window_server() && !hm_boot_arg_set("m2v_appdump=0")) {
+		if (!hm_window_server() && hm_appdump_enabled()) {
 			const char *path = _dyld_get_image_name(0);
 
 			if (path != NULL && (strncmp(path, "/private/var/containers/Bundle/", 31) == 0 ||
