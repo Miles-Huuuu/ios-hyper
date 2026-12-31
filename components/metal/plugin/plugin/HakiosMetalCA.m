@@ -2529,8 +2529,13 @@ hm_boot_arg_set(const char *what)
  * (2027-01-01 r90) AMapiPhone (Gaode Maps) flickered on NativeMetal V2: log 2027-01-01 00:29, AMapiPhone[414]
  * hit 13 GPU SMMU refusals (fsr 80000402 fsynr0 00190012, addresses 0x0..0xac0), 123 ms preemption spikes and a
  * 491 ms main-thread drawable unstick; it needs metal2vulkan's Depth16->Depth32Float patch (23fc8de). No spaces after commas.
+ * (2027-01-01 r91) lock screen flicker / GPU hang on the 02:08 and 02:15 logs: cameracaptured[142] (NM-V2) failed
+ * gisp AIR compile (llvm.usub.sat.i32), stalled submission 1321 -> "dgpu: gpu: no answer" -> RECOVERY 1, and the
+ * lock screen's poster services (PosterBoard, PhotosPosterProvider, SBRendererService, WidgetRenderer_Default)
+ * ran NM-V2 with 3x "THE SMMU REFUSED ... refused 0x1240: NOT MAPPED" and a 100% empty poster snapshot.
+ * Keep them on metal2vulkan (Turnip) until the NM-V2 paths for them are fixed.
  */
-#define HM_NM_APP_NOT  "Aweme,TikTok,AMapiPhone"
+#define HM_NM_APP_NOT  "Aweme,TikTok,AMapiPhone,PosterBoard,PhotosPosterProvider,SBRendererService,WidgetRenderer_Default,cameracaptured"
 
 static bool
 hm_nm_wanted(const char *name)

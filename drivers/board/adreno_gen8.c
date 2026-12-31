@@ -4168,10 +4168,11 @@ static TUNABLE(uint32_t, gpu_gov_on, "gpu8_gov", 1);
  * waits below are times now, whatever the look: resting after 300 ms of nothing, down after 200 ms, stuck after 5 s.
  * gpu8_look_ms=50 gpu8_wake_mhz=646: as before.
  */
-/* (2026-12-31, r89 perf) Restore 902 MHz wake / 16 ms look (r76's 646/32 pinned GPU at 422 MHz 53-73% of active time); thermal guard still caps under heat. */
-static TUNABLE(uint32_t, gov_look_ms, "gpu8_look_ms", 16);
-static TUNABLE(uint32_t, gov_wake_mhz, "gpu8_wake_mhz", 902);
-#define GOV_LOOK_MS             (gov_look_ms >= 4 && gov_look_ms <= 200 ? gov_look_ms : 16)
+/* (2027-01-01, r91) Compromise between r76 (646/32, slow first frames) and r89 (902/16, ran 902-1050 MHz through
+ * the 2027-01-01 logs and 89-92.7 C parks): wake at 826 MHz, look every 20 ms. thermal guard still caps under heat. */
+static TUNABLE(uint32_t, gov_look_ms, "gpu8_look_ms", 20);
+static TUNABLE(uint32_t, gov_wake_mhz, "gpu8_wake_mhz", 826);
+#define GOV_LOOK_MS             (gov_look_ms >= 4 && gov_look_ms <= 200 ? gov_look_ms : 20)
 #define GOV_IDLE_LOOKS          ((300 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
 #define GOV_REST                2               /* 222 MHz, the memory at 5.3 GB/s */
 #define GOV_LEAST               5               /* 422 MHz: the least while something is drawn */

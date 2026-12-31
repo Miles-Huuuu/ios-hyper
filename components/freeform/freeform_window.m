@@ -44,6 +44,25 @@ ffw_app_icon(NSString *bid)
 	return nil;
 }
 
+/* r91: Flyme/HarmonyOS-style chrome metrics: 32 pt top drag bar, 26 pt bottom fullscreen bar. */
+static const CGFloat kFFBarH = 32.0;
+static const CGFloat kFFBottomBarH = 26.0;
+
+/* Device body corner radius: UIScreen._displayCornerRadius when available, else 12.5% of width. */
+static CGFloat
+ffw_device_corner_radius(CGSize scr)
+{
+	CGFloat r = 0.0;
+	SEL s = sel_registerName("_displayCornerRadius");
+	if ([UIScreen.mainScreen respondsToSelector:s]) {
+		r = ((CGFloat (*)(id, SEL))objc_msgSend)(UIScreen.mainScreen, s);
+	}
+	if (!(r >= 20.0)) {
+		r = scr.width * 0.125;
+	}
+	return r;
+}
+
 typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	HKFFDragHintNone       = 0,
 	HKFFDragHintDockLeft   = 1,
@@ -58,6 +77,10 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 @property (nonatomic, weak) UIView *activeHitView;
 @property (nonatomic, copy) void (^onTouchInside)(void);
 @property (nonatomic, copy) void (^onTouchOutside)(void);
+/* r91 (review P0-2): only swallow outside touches when the "tap outside to close" pref is on AND the
+ * card is not docked; touches in the keyboard region always fall through to the keyboard. */
+@property (nonatomic, assign) BOOL swallowOutsideTouch;
+@property (nonatomic, assign) CGFloat keyboardTop;
 @end
 
 @implementation HKFreeformPassThroughWindow {
@@ -76,8 +99,10 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}
 	CGPoint local = [target convertPoint:point fromView:self];
 	BOOL inside = CGRectContainsPoint(target.bounds, local);
+	BOOL inKeyboard = (!inside && self.keyboardTop < self.bounds.size.height - 10.0 &&
+	    point.y >= self.keyboardTop - 1.0);
 
-	if (event != nil && event.type == UIEventTypeTouches) {
+	if (event != nil && event.type == UIEventTypeTouches && !inKeyboard) {
 		NSTimeInterval ts = event.timestamp;
 		int cur = inside ? 1 : 0;
 		if (fabs(ts - _lastEventTS) > 0.0005 || cur != _lastEventInside) {
@@ -92,7 +117,16 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}
 
 	if (!inside) {
-		return nil; /* Pass touch straight through to underlying fullscreen app */
+		/* r91: tapping the blank area (or the app behind the card) dismisses the floating
+		 * window like Flyme does, and the tap is swallowed so the app underneath is not
+		 * activated accidentally. Touches over the system keyboard are never swallowed (typing
+		 * into the floating app must work); with the pref off / while docked the touch falls
+		 * through to the fullscreen app as before. */
+		if (inKeyboard || !self.swallowOutsideTouch) {
+			return nil;
+		}
+		UIView *root = self.rootViewController.view;
+		return (root.userInteractionEnabled && !root.hidden) ? root : self;
 	}
 	return [super hitTest:point withEvent:event];
 }
@@ -123,6 +157,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	UILabel *_statusLabel;
 	UIView *_resizeBL;
 	UIView *_resizeBR;
+	UIView *_bottomBar;
+	UIView *_bottomGrabber;
 
 	/* Live drag-zone preview overlay */
 	CAShapeLayer *_zonePreviewLayer;
@@ -142,6 +178,16 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	BOOL _focused;
 	BOOL _tempHidden;
 	CGFloat _kbShiftY;
+	/* r91 additions */
+	CGRect _baseCardFrame;        /* geometry without keyboard avoidance */
+	CGFloat _kbTop;               /* current keyboard top (screen coords), scr.height if hidden */
+	NSTimer *_kbTimer;
+	BOOL _resizeDockArmed;
+	BOOL _resizeDockRight;
+	CGFloat _dragFullProgress;
+	CGRect _bottomStartFrame;
+	int _kbMissTicks;
+	BOOL _isInteracting;
 }
 
 - (instancetype)init
@@ -151,9 +197,18 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		_prefs = hk_freeform_load_prefs();
 		_dockYRatio = 0.34;
 		_dockOnRight = YES;
+		_kbTop = UIScreen.mainScreen.bounds.size.height;
 		[NSNotificationCenter.defaultCenter addObserver:self
 		                                       selector:@selector(keyboardWillChange:)
 		                                           name:UIKeyboardWillChangeFrameNotification
+		                                         object:nil];
+		[NSNotificationCenter.defaultCenter addObserver:self
+		                                       selector:@selector(keyboardWillChange:)
+		                                           name:UIKeyboardWillShowNotification
+		                                         object:nil];
+		[NSNotificationCenter.defaultCenter addObserver:self
+		                                       selector:@selector(keyboardWillChange:)
+		                                           name:UIKeyboardWillHideNotification
 		                                         object:nil];
 	}
 	return self;
@@ -178,6 +233,9 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 - (void)applyPrefs:(NSDictionary *)prefs
 {
 	_prefs = [prefs copy] ?: hk_freeform_load_prefs();
+	if (_hostWin && !_isDocked) {
+		_hostWin.swallowOutsideTouch = [_prefs[@"tapOutsideCloses"] boolValue];
+	}
 	[self updateFocusAppearance];
 }
 
@@ -193,14 +251,14 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 - (CGRect)initialCardFrameForScreen:(CGSize)scr
 {
-	CGFloat barH = 28.0;
-	/* H2: only reuse saved geometry when it was written by the r90 schema AND still matches the
-	 * selected scale/aspect presets; r89 squashed frames or stale preset frames fall through. */
+	CGFloat barH = kFFBarH + kFFBottomBarH;
+	/* H2: only reuse saved geometry when it was written by the r91 schema AND still matches the
+	 * selected scale/aspect presets; r89/r90 frames fall through. */
 	NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:HK_FREEFORM_STATE_PATH];
 	NSInteger scalePreset = [_prefs[@"defaultScale"] integerValue];
 	NSInteger aspectPreset = [_prefs[@"contentAspectMode"] integerValue];
 	BOOL stateValid = [st isKindOfClass:[NSDictionary class]] &&
-	    [st[@"schemaVer"] integerValue] == 2 &&
+	    [st[@"schemaVer"] integerValue] == 3 &&
 	    [st[@"scalePreset"] integerValue] == scalePreset &&
 	    [st[@"aspectPreset"] integerValue] == aspectPreset;
 	if (stateValid &&
@@ -208,8 +266,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	    [st[@"h"] isKindOfClass:[NSNumber class]] &&
 	    [st[@"cx"] isKindOfClass:[NSNumber class]] &&
 	    [st[@"cy"] isKindOfClass:[NSNumber class]]) {
-		CGFloat w = MIN(MAX([st[@"w"] doubleValue], scr.width * 0.48), scr.width * 0.92);
-		CGFloat h = MIN(MAX([st[@"h"] doubleValue], 280.0), scr.height * 0.86);
+		CGFloat w = MIN(MAX([st[@"w"] doubleValue], scr.width * 0.34), scr.width * 0.92);
+		CGFloat h = MIN(MAX([st[@"h"] doubleValue], 220.0), scr.height * 0.86);
 		CGFloat cx = MIN(MAX([st[@"cx"] doubleValue], w / 2.0 + 8.0), scr.width - w / 2.0 - 8.0);
 		CGFloat cy = MIN(MAX([st[@"cy"] doubleValue], h / 2.0 + 56.0), scr.height - h / 2.0 - 36.0);
 		return CGRectMake(round(cx - w / 2.0), round(cy - h / 2.0), round(w), round(h));
@@ -236,7 +294,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 - (void)persistCardFrame:(CGRect)fr
 {
 	NSDictionary *st = @{
-		@"schemaVer": @2,
+		@"schemaVer": @3,
 		@"scalePreset": @([_prefs[@"defaultScale"] integerValue]),
 		@"aspectPreset": @([_prefs[@"contentAspectMode"] integerValue]),
 		@"w": @(fr.size.width),
@@ -267,10 +325,13 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}
 
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	CGFloat barH = 28.0;
+	CGFloat barH = kFFBarH;
 	CGRect cardFrame = [self initialCardFrameForScreen:scr];
 	CGFloat cardW = cardFrame.size.width;
 	CGFloat cardH = cardFrame.size.height;
+	_kbTop = scr.height;
+	_kbShiftY = 0;
+	_baseCardFrame = cardFrame;
 
 	_hostWin = [[HKFreeformPassThroughWindow alloc] initWithWindowScene:scene];
 	_hostWin.rootViewController = [HKFreeformRootVC new];
@@ -278,11 +339,15 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_hostWin.windowLevel = 1000000 - 14;
 	_hostWin.backgroundColor = UIColor.clearColor;
 	_hostWin.opaque = NO;
+	_hostWin.swallowOutsideTouch = [_prefs[@"tapOutsideCloses"] boolValue];
+	_hostWin.keyboardTop = CGFLOAT_MAX;
 	_hostWin.rootViewController.view.backgroundColor = UIColor.clearColor;
 
 	__weak HKFreeformWindowController *me = self;
 	_hostWin.onTouchInside = ^{ [me handleWindowFocused:YES]; };
-	_hostWin.onTouchOutside = ^{ [me handleWindowFocused:NO]; };
+	/* r91: one handler decides from the live pref/dock state whether an outside touch dismisses
+	 * (tapOutsideCloses) or just dims focus; swallowing is controlled by swallowOutsideTouch. */
+	_hostWin.onTouchOutside = ^{ [me handleOutsideTouch]; };
 
 	UIView *root = _hostWin.rootViewController.view;
 
@@ -315,11 +380,11 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_cardShadow.layer.shadowOffset = CGSizeMake(0, 10.0);
 	[root addSubview:_cardShadow];
 
-	/* Clipped rounded Flyme window surface */
+	/* Clipped rounded Flyme window surface; r91 corner radius = device body ratio */
 	_cardClip = [[UIView alloc] initWithFrame:_cardShadow.bounds];
 	_cardClip.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	_cardClip.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.97 alpha:1], [UIColor colorWithWhite:0.12 alpha:1]);
-	_cardClip.layer.cornerRadius = 22.0;
+	_cardClip.layer.cornerRadius = hk_freeform_card_corner_radius(ffw_device_corner_radius(scr), cardW, scr.width);
 	_cardClip.layer.cornerCurve = kCACornerCurveContinuous;
 	_cardClip.layer.borderWidth = 0.8;
 	_cardClip.layer.borderColor = ffw_dyn([UIColor colorWithWhite:0 alpha:0.12], [UIColor colorWithWhite:1 alpha:0.18]).CGColor;
@@ -333,7 +398,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	[_cardClip addSubview:_topBar];
 
 	/* Center capsule indicator */
-	UIView *pill = [[UIView alloc] initWithFrame:CGRectMake((cardW - 38) / 2, 11.5, 38, 4.5)];
+	UIView *pill = [[UIView alloc] initWithFrame:CGRectMake((cardW - 40) / 2, 13.5, 40, 5.0)];
 	pill.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
 	pill.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.70 alpha:1], [UIColor colorWithWhite:0.48 alpha:1]);
 	pill.layer.cornerRadius = 2.25;
@@ -344,7 +409,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 	/* Top-left: Edge Mini-Dock button */
 	UIButton *dockBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-	dockBtn.frame = CGRectMake(8, 2, 28, 24);
+	dockBtn.frame = CGRectMake(8, 3, 28, 26);
 	dockBtn.tintColor = UIColor.secondaryLabelColor;
 	[dockBtn setImage:[UIImage systemImageNamed:@"minus.rectangle" withConfiguration:btnCfg] forState:UIControlStateNormal];
 	[dockBtn addAction:[UIAction actionWithHandler:^(UIAction *a) {
@@ -354,7 +419,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	[_topBar addSubview:dockBtn];
 
 	/* Subtle app name next to dock button (fades cleanly when narrow) */
-	_barTitle = [[UILabel alloc] initWithFrame:CGRectMake(38, 4, MAX(cardW - 108, 40), 20)];
+	_barTitle = [[UILabel alloc] initWithFrame:CGRectMake(38, 6, MAX(cardW - 108, 40), 20)];
 	_barTitle.autoresizingMask = UIViewAutoresizingFlexibleWidth;
 	_barTitle.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
 	_barTitle.textColor = UIColor.tertiaryLabelColor;
@@ -365,7 +430,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 	/* Top-right: Fullscreen & Close buttons */
 	UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-	closeBtn.frame = CGRectMake(cardW - 34, 2, 26, 24);
+	closeBtn.frame = CGRectMake(cardW - 34, 3, 26, 26);
 	closeBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
 	closeBtn.tintColor = UIColor.secondaryLabelColor;
 	[closeBtn setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:btnCfg] forState:UIControlStateNormal];
@@ -376,7 +441,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	[_topBar addSubview:closeBtn];
 
 	UIButton *fullBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-	fullBtn.frame = CGRectMake(cardW - 62, 2, 26, 24);
+	fullBtn.frame = CGRectMake(cardW - 62, 3, 26, 26);
 	fullBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
 	fullBtn.tintColor = UIColor.secondaryLabelColor;
 	[fullBtn setImage:[UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right" withConfiguration:btnCfg] forState:UIControlStateNormal];
@@ -393,12 +458,30 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	dblTap.numberOfTapsRequired = 2;
 	[_topBar addGestureRecognizer:dblTap];
 
-	/* Content viewport */
-	_contentHost = [[UIView alloc] initWithFrame:CGRectMake(0, barH, cardW, cardH - barH)];
+	/* Content viewport (top bar 32 pt + bottom fullscreen bar 26 pt are chrome, not app layout) */
+	_contentHost = [[UIView alloc] initWithFrame:CGRectMake(0, barH, cardW, cardH - barH - kFFBottomBarH)];
 	_contentHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	_contentHost.backgroundColor = ffw_dyn(UIColor.systemBackgroundColor, [UIColor colorWithWhite:0.08 alpha:1]);
 	_contentHost.clipsToBounds = YES;
 	[_cardClip addSubview:_contentHost];
+
+	/* r91: Flyme-style bottom indicator — drag down for fullscreen, sideways to dock. */
+	_bottomBar = [[UIView alloc] initWithFrame:CGRectMake(0, cardH - kFFBottomBarH, cardW, kFFBottomBarH)];
+	_bottomBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
+	_bottomBar.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.95 alpha:0.96], [UIColor colorWithWhite:0.16 alpha:0.96]);
+	[_cardClip addSubview:_bottomBar];
+	_bottomGrabber = [[UIView alloc] initWithFrame:CGRectMake((cardW - 54) / 2, (kFFBottomBarH - 5) / 2, 54, 5)];
+	_bottomGrabber.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
+	_bottomGrabber.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.62 alpha:1], [UIColor colorWithWhite:0.52 alpha:1]);
+	_bottomGrabber.layer.cornerRadius = 2.5;
+	_bottomGrabber.userInteractionEnabled = NO;
+	[_bottomBar addSubview:_bottomGrabber];
+	_bottomBar.userInteractionEnabled = YES;
+	UIPanGestureRecognizer *bottomPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleBottomPan:)];
+	[_bottomBar addGestureRecognizer:bottomPan];
+	UITapGestureRecognizer *bottomDbl = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(expandToFullscreen)];
+	bottomDbl.numberOfTapsRequired = 2;
+	[_bottomBar addGestureRecognizer:bottomDbl];
 
 	/* Start FrontBoard scene session */
 	_session = [[HKFreeformSceneSession alloc] initWithBundleID:bundleID];
@@ -412,7 +495,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	};
 	[self buildPlaceholderForSession:_session];
 
-	/* Bottom-left & bottom-right corner resize handles */
+	/* Bottom-left & bottom-right corner resize handles, placed at the content corners above the bottom bar */
 	_resizeBL = [self makeResizeCornerOnRight:NO inCardSize:cardFrame.size];
 	_resizeBR = [self makeResizeCornerOnRight:YES inCardSize:cardFrame.size];
 	[_cardClip addSubview:_resizeBL];
@@ -440,6 +523,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	} completion:nil];
 
 	/* Attach live FBScene presenter */
+	[self startKeyboardMonitor];
+
 	CGSize logicalSize = [self logicalSceneSizeForViewport:_contentHost.bounds.size];
 	[_session attachWithLogicalSize:logicalSize completion:^(BOOL live, NSString *status) {
 		HKFreeformWindowController *s = me;
@@ -482,6 +567,11 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 - (void)layoutPresentationView
 {
+	CGSize scrNow = UIScreen.mainScreen.bounds.size;
+	if (_cardShadow && _cardClip) {
+		_cardClip.layer.cornerRadius = hk_freeform_card_corner_radius(
+		    ffw_device_corner_radius(scrNow), _cardShadow.bounds.size.width, scrNow.width);
+	}
 	UIView *pv = _session.presentationView;
 	if (!pv || pv.superview != _contentHost) {
 		return;
@@ -557,7 +647,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 - (UIView *)makeResizeCornerOnRight:(BOOL)right inCardSize:(CGSize)sz
 {
 	CGFloat hit = 28.0;
-	UIView *v = [[UIView alloc] initWithFrame:CGRectMake(right ? (sz.width - hit) : 0, sz.height - hit, hit, hit)];
+	UIView *v = [[UIView alloc] initWithFrame:CGRectMake(right ? (sz.width - hit) : 0,
+	    sz.height - kFFBottomBarH - hit, hit, hit)];
 	v.autoresizingMask = (right ? UIViewAutoresizingFlexibleLeftMargin : UIViewAutoresizingFlexibleRightMargin)
 	    | UIViewAutoresizingFlexibleTopMargin;
 	v.backgroundColor = UIColor.clearColor;
@@ -587,52 +678,86 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
 	BOOL right = (gr.view.tag == 1);
 	if (gr.state == UIGestureRecognizerStateBegan) {
+		_isInteracting = YES;
 		_resizeStartFrame = _cardShadow.frame;
+		_resizeDockArmed = NO;
+		_resizeDockRight = right;
 		[self.delegate freeformFireHapticSelection:NO];
 		[UIView animateWithDuration:0.14 animations:^{ self->_barTitle.alpha = 1.0; }];
 		return;
 	}
 	if (gr.state == UIGestureRecognizerStateChanged) {
-		/* r90: lock the CONTENT aspect (card minus the 28 pt bar) and back-calculate width when
-		 * the height cap is hit, so the card can never be stretched out of proportion. */
-		CGFloat barH = 28.0;
+		/* r91: lock the CONTENT aspect and allow shrinking down to a mini card (34% width);
+		 * pushing inward to the minimum arms the edge mini-dock (Flyme-style shrink & hang). */
+		CGFloat chromeH = kFFBarH + kFFBottomBarH;
 		CGPoint t = [gr translationInView:_hostWin.rootViewController.view];
 		CGFloat dx = right ? t.x : -t.x;
 		CGFloat startW = MAX(_resizeStartFrame.size.width, 1.0);
-		CGFloat startContentH = MAX(_resizeStartFrame.size.height - barH, 100.0);
+		CGFloat startContentH = MAX(_resizeStartFrame.size.height - chromeH, 100.0);
 		CGFloat contentAspect = startContentH / startW;
-		CGFloat minW = scr.width * 0.48;
+		CGFloat minW = scr.width * 0.34;
 		CGFloat maxW = scr.width * 0.92;
 		CGFloat maxCardH = scr.height * 0.86;
 		CGFloat newW = MIN(MAX(startW + dx, minW), maxW);
-		CGFloat newH = newW * contentAspect + barH;
+		/* r91 review P1-5: merely reaching minW keeps a minimum-size card; the dock arms only when
+		 * the finger keeps pushing 24 pt past the minimum. */
+		BOOL atMin = (startW + dx < minW - 24.0);
+		if (newW <= minW + 0.5) {
+			newW = minW;
+		}
+		CGFloat newH = newW * contentAspect + chromeH;
 		if (newH > maxCardH) {
 			newH = maxCardH;
-			newW = MIN(MAX((newH - barH) / contentAspect, minW), maxW);
-			newH = MIN(newW * contentAspect + barH, maxCardH);
+			newW = MIN(MAX((newH - chromeH) / contentAspect, minW), maxW);
+			newH = MIN(newW * contentAspect + chromeH, maxCardH);
 		}
-		/* L2: never push the card's bottom past the screen while dragging down */
+		/* L2: never push the card's bottom past the screen while dragging */
 		CGFloat maxBottomH = scr.height - _resizeStartFrame.origin.y - 8.0;
 		if (newH > maxBottomH) {
-			newH = MAX(maxBottomH, 280.0);
-			newW = MIN(MAX((newH - barH) / contentAspect, minW), maxW);
-			newH = MIN(newW * contentAspect + barH, MAX(maxBottomH, 280.0));
+			newH = MAX(maxBottomH, 220.0);
+			newW = MIN(MAX((newH - chromeH) / contentAspect, minW), maxW);
+			newH = MIN(newW * contentAspect + chromeH, MAX(maxBottomH, 220.0));
 		}
-		if (newH < 280.0) {
-			newH = 280.0;
-			newW = MIN(MAX((newH - barH) / contentAspect, minW), maxW);
+		if (newH < 220.0) {
+			newH = 220.0;
+			newW = MIN(MAX((newH - chromeH) / contentAspect, minW), maxW);
 		}
 		CGFloat newX = right ? _resizeStartFrame.origin.x : (CGRectGetMaxX(_resizeStartFrame) - newW);
 		newX = MIN(MAX(newX, 8.0), scr.width - newW - 8.0);
 		_cardShadow.frame = CGRectMake(newX, _resizeStartFrame.origin.y, newW, newH);
+
+		BOOL armDock = atMin && [_prefs[@"edgeDockEnabled"] boolValue];
+		if (armDock != _resizeDockArmed) {
+			_resizeDockArmed = armDock;
+			[self.delegate freeformFireHapticSelection:armDock];
+		}
+		_zoneHintBadge.text = armDock
+		    ? (ffw_zh() ? @"再向内推 · 松手贴边挂起" : @"Keep pushing · release to Mini-Dock")
+		    : (ffw_zh() ? @"缩至最小可挂起" : @"Shrink to mini-dock");
+		[_zoneHintBadge sizeToFit];
+		CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
+		_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, scr.height - 110.0, bw, 30.0);
+		_zoneHintBadge.alpha = 1.0;
 		[self layoutPresentationView];
 		return;
 	}
 	if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+		_isInteracting = NO;
+		[UIView animateWithDuration:0.15 animations:^{ self->_zoneHintBadge.alpha = 0.0; self->_barTitle.alpha = 0.0; }];
+		if (_resizeDockArmed && gr.state == UIGestureRecognizerStateEnded && [_prefs[@"edgeDockEnabled"] boolValue]) {
+			_resizeDockArmed = NO;
+			_dockYRatio = MIN(MAX(CGRectGetMidY(_cardShadow.frame) / MAX(scr.height, 1.0), 0.16), 0.80);
+			[self.delegate freeformFireHapticSelection:YES];
+			[self collapseToEdgeDockOnRight:_resizeDockRight];
+			return;
+		}
+		_resizeDockArmed = NO;
 		_savedCardFrame = _cardShadow.frame;
+		_baseCardFrame = _savedCardFrame;
 		[self persistCardFrame:_savedCardFrame];
-		[_session updateLogicalSize:[self logicalSceneSizeForViewport:_contentHost.bounds.size]];
-		[UIView animateWithDuration:0.22 animations:^{ self->_barTitle.alpha = 0.0; }];
+		if (_session) {
+			[_session updateLogicalSize:[self logicalSceneSizeForViewport:_contentHost.bounds.size]];
+		}
 	}
 }
 
@@ -752,6 +877,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		} completion:^(BOOL finished) {
 			(void)finished;
 			self->_savedCardFrame = self->_cardShadow.frame;
+			self->_baseCardFrame = self->_savedCardFrame;
 			[self persistCardFrame:self->_savedCardFrame];
 		}];
 	}
@@ -765,34 +891,38 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_isDocked = YES;
 	_dockOnRight = right;
 	_savedCardFrame = _cardShadow.frame;
+	_hostWin.swallowOutsideTouch = NO; /* docked pill must never swallow the rest of the screen */
 	[_session releaseKeyboardFocus];
 
+	/* r91: mini-dock pill = frozen snapshot of the floating app (falls back to the app icon),
+	 * 52 x 68 pt, tap to restore, drag to move, long-press to close. */
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	CGFloat pw = 46.0, ph = 62.0;
+	CGFloat pw = 52.0, ph = 68.0;
 	CGFloat py = round(_dockYRatio * scr.height - ph / 2.0);
 	py = MIN(MAX(py, 76.0), scr.height - ph - 76.0);
-	CGRect pillFrame = CGRectMake(right ? (scr.width - pw + 6.0) : -6.0, py, pw, ph);
+	CGRect pillFrame = CGRectMake(right ? (scr.width - pw + 10.0) : -10.0, py, pw, ph);
 
 	if (_dockPill == nil) {
 		_dockPill = [[UIView alloc] initWithFrame:pillFrame];
 		_dockPill.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.97 alpha:0.94], [UIColor colorWithWhite:0.16 alpha:0.94]);
-		_dockPill.layer.cornerRadius = 16.0;
+		_dockPill.layer.cornerRadius = hk_freeform_card_corner_radius(ffw_device_corner_radius(scr), pw, scr.width);
 		_dockPill.layer.cornerCurve = kCACornerCurveContinuous;
 		_dockPill.layer.shadowColor = UIColor.blackColor.CGColor;
 		_dockPill.layer.shadowOpacity = 0.24f;
 		_dockPill.layer.shadowRadius = 10.0;
 		_dockPill.layer.shadowOffset = CGSizeMake(0, 3.0);
+		_dockPill.clipsToBounds = NO; /* keep the layer shadow; icon/snapshot clip themselves */
 
 		UIImageView *iv = [[UIImageView alloc] initWithImage:ffw_app_icon(_session.bundleID)];
 		iv.tag = 101;
-		iv.frame = CGRectMake(right ? 6 : 10, 12, 30, 30);
-		iv.layer.cornerRadius = 7.5;
+		iv.frame = CGRectMake(8, 10, 36, 36);
+		iv.layer.cornerRadius = 9.0;
 		iv.layer.cornerCurve = kCACornerCurveContinuous;
 		iv.clipsToBounds = YES;
 		[_dockPill addSubview:iv];
 
 		/* Live active status dot under icon */
-		UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(right ? 18 : 22, 48, 6, 6)];
+		UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(pw / 2.0 - 3.0, ph - 11.0, 6, 6)];
 		dot.tag = 102;
 		dot.backgroundColor = [UIColor colorWithRed:0.18 green:0.78 blue:0.44 alpha:1.0];
 		dot.layer.cornerRadius = 3.0;
@@ -810,9 +940,27 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		_dockPill.frame = pillFrame;
 		UIView *iv = [_dockPill viewWithTag:101];
 		UIView *dot = [_dockPill viewWithTag:102];
-		if (iv) iv.frame = CGRectMake(right ? 6 : 10, 12, 30, 30);
-		if (dot) dot.frame = CGRectMake(right ? 18 : 22, 48, 6, 6);
+		if (iv) iv.frame = CGRectMake(8, 10, 36, 36);
+		if (dot) dot.frame = CGRectMake(pw / 2.0 - 3.0, ph - 11.0, 6, 6);
 	}
+	/* Refresh the frozen preview snapshot */
+	UIView *oldSnap = [_dockPill viewWithTag:103];
+	if (oldSnap) [oldSnap removeFromSuperview];
+	if (_contentHost && _contentHost.bounds.size.width > 20) {
+		UIView *snap = [_contentHost snapshotViewAfterScreenUpdates:NO];
+		if (snap) {
+			snap.tag = 103;
+			snap.frame = CGRectMake(5, 5, pw - 10, ph - 16);
+			snap.layer.cornerRadius = hk_freeform_card_corner_radius(ffw_device_corner_radius(scr), pw - 10, scr.width);
+			snap.layer.cornerCurve = kCACornerCurveContinuous;
+			snap.clipsToBounds = YES;
+			snap.userInteractionEnabled = NO;
+			[_dockPill addSubview:snap];
+			UIView *dotV = [_dockPill viewWithTag:102];
+			if (dotV) [_dockPill bringSubviewToFront:dotV];
+		}
+	}
+	_dockPill.layer.cornerRadius = hk_freeform_card_corner_radius(ffw_device_corner_radius(scr), pw, scr.width);
 
 	_dockPill.alpha = 0.0;
 	_dockPill.hidden = NO;
@@ -834,6 +982,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 {
 	if (!_isDocked || !_cardShadow) return;
 	_isDocked = NO;
+	_hostWin.swallowOutsideTouch = [_prefs[@"tapOutsideCloses"] boolValue];
 	[self.delegate freeformFireHapticSelection:NO];
 
 	_cardShadow.hidden = NO;
@@ -849,7 +998,10 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	} completion:^(BOOL finished) {
 		(void)finished;
 		self->_dockPill.hidden = YES;
+		self->_savedCardFrame = dst;
+		self->_baseCardFrame = dst;
 		[self handleWindowFocused:YES];
+		[self applyKeyboardTop:self->_kbTop];
 	}];
 }
 
@@ -878,8 +1030,10 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		[UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.2
 		                    options:UIViewAnimationOptionAllowUserInteraction animations:^{
 			self->_dockPill.center = CGPointMake(targetX, self->_dockPill.center.y);
-			if (iv) iv.frame = CGRectMake(nowRight ? 6 : 10, 12, 30, 30);
-			if (dot) dot.frame = CGRectMake(nowRight ? 18 : 22, 48, 6, 6);
+			if (iv) iv.frame = CGRectMake(8, 10, 36, 36);
+			if (dot) dot.frame = CGRectMake(23, 57, 6, 6);
+			UIView *snap = [self->_dockPill viewWithTag:103];
+			if (snap) snap.frame = CGRectMake(5, 5, 42, 52);
 		} completion:nil];
 	}
 }
@@ -918,19 +1072,230 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 - (void)keyboardWillChange:(NSNotification *)note
 {
-	if (!_cardShadow || _isDocked || !_focused) return;
-	CGRect kbEnd = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	BOOL kbVisible = (kbEnd.origin.y < scr.height - 10.0);
-	CGFloat overlap = kbVisible ? (CGRectGetMaxY(_savedCardFrame) - (kbEnd.origin.y - 12.0)) : 0.0;
-	CGFloat shift = (overlap > 0) ? MIN(overlap, _savedCardFrame.origin.y - 54.0) : 0.0;
-	if (fabs(shift - _kbShiftY) < 1.0) return;
-	_kbShiftY = shift;
-	CGRect shifted = _savedCardFrame;
-	shifted.origin.y -= shift;
-	[UIView animateWithDuration:0.25 animations:^{
-		self->_cardShadow.frame = shifted;
+	if ([note.name isEqualToString:UIKeyboardWillHideNotification]) {
+		[self applyKeyboardTop:scr.height];
+		return;
+	}
+	CGRect kbEnd = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+	BOOL kbVisible = (kbEnd.origin.y < scr.height - 10.0) && (kbEnd.size.height > 60.0);
+	[self applyKeyboardTop:(kbVisible ? kbEnd.origin.y : scr.height)];
+}
+
+/* r91: keyboard avoidance for the floating window. The keyboard may belong to the hosted app
+ * (another process), so SpringBoard might not always post the notifications; a light 0.25 s
+ * scan of SpringBoard's own keyboard windows while the card is visible covers that case. */
+- (void)startKeyboardMonitor
+{
+	[_kbTimer invalidate];
+	__weak HKFreeformWindowController *me = self;
+	_kbTimer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) {
+		(void)t;
+		[me kbTick];
 	}];
+	[NSRunLoop.mainRunLoop addTimer:_kbTimer forMode:NSRunLoopCommonModes];
+}
+
+- (CGFloat)detectKeyboardTopForScreen:(CGSize)scr
+{
+	CGFloat top = scr.height;
+	for (UIWindow *w in UIApplication.sharedApplication.windows) {
+		if (!w || w.hidden || w.alpha < 0.02) continue;
+		NSString *cn = NSStringFromClass(w.class);
+		BOOL isKeyboard = [cn containsString:@"Keyboard"] || [cn containsString:@"TextEffects"];
+		if (!isKeyboard) continue;
+		CGRect f = w.frame;
+		if (f.size.height < 120.0 || f.size.height > scr.height * 0.65) continue;
+		if (f.size.width < scr.width * 0.85) continue;
+		if (f.origin.y < top) top = f.origin.y;
+	}
+	return top;
+}
+
+- (void)kbTick
+{
+	if (!_cardShadow || _isDocked || _isInteracting) return;
+	CGSize scr = UIScreen.mainScreen.bounds.size;
+	CGFloat detected = [self detectKeyboardTopForScreen:scr];
+	if (detected < scr.height - 10.0) {
+		_kbMissTicks = 0;
+		if (detected < _kbTop - 1.0) {
+			[self applyKeyboardTop:detected];
+		}
+		return;
+	}
+	/* r91 review P1-4: the hosted app dismissed its keyboard without a SpringBoard notification:/n/t * two clean ticks in a row restore the card from the raised/scaled state. */
+	if (_kbTop < scr.height - 10.0) {
+		if (++_kbMissTicks >= 2) {
+			_kbMissTicks = 0;
+			[self applyKeyboardTop:scr.height];
+		}
+	} else {
+		_kbMissTicks = 0;
+	}
+}
+
+- (void)applyKeyboardTop:(CGFloat)top
+{
+	CGSize scr0 = UIScreen.mainScreen.bounds.size;
+	top = MIN(MAX(top, 0.0), scr0.height);
+	if (_hostWin) {
+		_hostWin.keyboardTop = (top < scr0.height - 10.0) ? top : CGFLOAT_MAX;
+	}
+	if (!_cardShadow || !_cardClip || _isDocked) return;
+	CGSize scr = scr0;
+	if (fabs(top - _kbTop) < 1.0) return;
+	_kbTop = top;
+	CGRect base = _baseCardFrame;
+	if (base.size.width < 50.0) {
+		base = _savedCardFrame;
+	}
+	if (base.size.width < 50.0) return;
+
+	CGRect target = base;
+	CGFloat gap = 8.0;
+	CGFloat minY = 8.0;
+	if (top < scr.height - 10.0) {
+		CGFloat availH = MAX(top - gap - minY, 200.0);
+		if (base.size.height <= availH) {
+			/* Card fits above the keyboard: slide it up just enough. */
+			CGFloat maxY = top - gap - base.size.height;
+			target.origin.y = MIN(MAX(base.origin.y, minY), MAX(maxY, minY));
+		} else {
+			/* Taller than the free space: scale the whole card down proportionally so the
+			 * keyboard never covers the floating app content. */
+			CGFloat k = availH / base.size.height;
+			CGFloat nw = round(base.size.width * k);
+			CGFloat nh = round(base.size.height * k);
+			CGFloat nx = MIN(MAX(round(CGRectGetMidX(base) - nw / 2.0), 8.0), scr.width - nw - 8.0);
+			target = CGRectMake(nx, minY, nw, nh);
+		}
+	}
+	hk_freeform_log(@"keyboard top=%.0f -> card %.0fx%.0f at %.0f,%.0f (base %.0fx%.0f)",
+	    top, target.size.width, target.size.height, target.origin.x, target.origin.y,
+	    base.size.width, base.size.height);
+	[UIView animateWithDuration:0.24 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+		self->_cardShadow.frame = target;
+		[self layoutPresentationView];
+	} completion:^(BOOL finished) {
+		(void)finished;
+		if (self->_session && self->_contentHost) {
+			[self->_session updateLogicalSize:[self logicalSceneSizeForViewport:self->_contentHost.bounds.size]];
+		}
+	}];
+}
+
+/* r91: drag the bottom-center indicator down to go fullscreen; drag it sideways to the nearest
+ * edge to collapse into the mini-dock (or keep small movement as a no-op). */
+- (void)handleBottomPan:(UIPanGestureRecognizer *)gr
+{
+	if (!_cardShadow || _isDocked) return;
+	CGSize scr = UIScreen.mainScreen.bounds.size;
+	UIView *root = _hostWin.rootViewController.view;
+	if (gr.state == UIGestureRecognizerStateBegan) {
+		_isInteracting = YES;
+		_bottomStartFrame = _cardShadow.frame;
+		_dragFullProgress = 0.0;
+		[self.delegate freeformFireHapticSelection:NO];
+		[UIView animateWithDuration:0.12 animations:^{ self->_bottomGrabber.transform = CGAffineTransformMakeScale(1.25, 1.25); }];
+		return;
+	}
+	CGPoint t = [gr translationInView:root];
+	CGPoint v = [gr velocityInView:root];
+	if (gr.state == UIGestureRecognizerStateChanged) {
+		if (t.y > 4.0 && fabs(t.y) >= fabs(t.x)) {
+			/* Downward drag: preview expanding toward the full screen */
+			CGFloat prog = MIN(MAX(t.y / 120.0, 0.0), 1.0);
+			_dragFullProgress = prog;
+			CGRect full = CGRectInset((CGRect){ CGPointZero, scr }, 6.0, 6.0);
+			CGRect f = CGRectMake(
+			    _bottomStartFrame.origin.x + (full.origin.x - _bottomStartFrame.origin.x) * prog,
+			    _bottomStartFrame.origin.y + (full.origin.y - _bottomStartFrame.origin.y) * prog,
+			    _bottomStartFrame.size.width + (full.size.width - _bottomStartFrame.size.width) * prog,
+			    _bottomStartFrame.size.height + (full.size.height - _bottomStartFrame.size.height) * prog);
+			_cardShadow.frame = f;
+			[self layoutPresentationView];
+			_zoneHintBadge.text = (prog >= 0.55)
+			    ? (ffw_zh() ? @"松手全屏显示" : @"Release for Fullscreen")
+			    : (ffw_zh() ? @"继续下拉进入全屏" : @"Pull down for fullscreen");
+			[_zoneHintBadge sizeToFit];
+			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
+			CGFloat by = (prog >= 0.55) ? 104.0 : (scr.height - 110.0);
+			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, by, bw, 30.0);
+			_zoneHintBadge.alpha = 1.0;
+			_zonePreviewLayer.opacity = 0.0;
+			return;
+		}
+		if (fabs(t.x) > 12.0 && fabs(t.x) > fabs(t.y)) {
+			/* Sideways drag: slide the card toward the chosen edge as a dock preview */
+			_dragFullProgress = 0.0;
+			CGFloat nx = MIN(MAX(_bottomStartFrame.origin.x + t.x, 8.0), scr.width - _bottomStartFrame.size.width - 8.0);
+			_cardShadow.frame = CGRectMake(nx, _bottomStartFrame.origin.y,
+			    _bottomStartFrame.size.width, _bottomStartFrame.size.height);
+			BOOL dockRight = t.x > 0;
+			HKFFDragHint hint = [_prefs[@"edgeDockEnabled"] boolValue]
+			    ? (dockRight ? HKFFDragHintDockRight : HKFFDragHintDockLeft) : HKFFDragHintNone;
+			if (hint != HKFFDragHintNone) {
+				_zoneHintBadge.text = ffw_zh() ? @"松手贴边挂起" : @"Release to Mini-Dock";
+				[_zoneHintBadge sizeToFit];
+				CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
+				_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, scr.height - 110.0, bw, 30.0);
+				_zoneHintBadge.alpha = 1.0;
+			} else {
+				_zoneHintBadge.alpha = 0.0;
+			}
+		}
+		return;
+	}
+	if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+		_isInteracting = NO;
+		[UIView animateWithDuration:0.15 animations:^{
+			self->_bottomGrabber.transform = CGAffineTransformIdentity;
+			self->_zoneHintBadge.alpha = 0.0;
+		}];
+		if (gr.state == UIGestureRecognizerStateCancelled) {
+			[UIView animateWithDuration:0.22 animations:^{ self->_cardShadow.frame = self->_bottomStartFrame; }];
+			return;
+		}
+		if (_dragFullProgress > 0.0 && (_dragFullProgress >= 0.55 || v.y > 700.0)) {
+			[self.delegate freeformFireHapticSelection:YES];
+			[self expandToFullscreen];
+			return;
+		}
+		if (fabs(t.x) > 60.0 && fabs(t.x) > fabs(t.y) && [_prefs[@"edgeDockEnabled"] boolValue]) {
+			_dockYRatio = MIN(MAX(CGRectGetMidY(_bottomStartFrame) / MAX(scr.height, 1.0), 0.16), 0.80);
+			/* restore the start frame first so the saved (restore) geometry is not the dragged preview */
+			_cardShadow.frame = _bottomStartFrame;
+			[self.delegate freeformFireHapticSelection:YES];
+			[self collapseToEdgeDockOnRight:(t.x > 0)];
+			return;
+		}
+		[UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.2
+		                    options:UIViewAnimationOptionAllowUserInteraction animations:^{
+			self->_cardShadow.frame = self->_bottomStartFrame;
+			[self layoutPresentationView];
+		} completion:nil];
+	}
+}
+
+- (void)handleOutsideTouch
+{
+	if (!_hostWin || _isDocked) return;
+	if ([_prefs[@"tapOutsideCloses"] boolValue]) {
+		[self dismissFromOutsideTap];
+	} else {
+		[self handleWindowFocused:NO];
+	}
+}
+
+- (void)dismissFromOutsideTap
+{
+	if (!_hostWin || _isDocked) return;
+	HKFreeformWindowController *strongSelf = self;
+	if (!strongSelf) return;
+	hk_freeform_log(@"outside tap -> dismiss %@", _session.bundleID ?: @"?");
+	[self.delegate freeformFireHapticSelection:NO];
+	[self dismissAnimated:YES];
 }
 
 - (void)expandToFullscreen
@@ -955,12 +1320,19 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_statusLabel = nil;
 	_resizeBL = nil;
 	_resizeBR = nil;
+	_bottomBar = nil;
+	_bottomGrabber = nil;
 	_zonePreviewLayer = nil;
 	_zoneHintBadge = nil;
 	_dockPill = nil;
 	_isDocked = NO;
 	_activeDragHint = HKFFDragHintNone;
 	_kbShiftY = 0;
+	_kbTop = UIScreen.mainScreen.bounds.size.height;
+	_resizeDockArmed = NO;
+	_dragFullProgress = 0.0;
+	[_kbTimer invalidate];
+	_kbTimer = nil;
 
 	if (!w) return;
 	if (!animated) {

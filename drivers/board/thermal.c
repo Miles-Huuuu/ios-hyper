@@ -318,7 +318,7 @@ guard_park(bool park)
  * cools within a second of their stopping, and given back at once they made it again as fast -- 66 -> 81 -> 101.5 C, parked,
  * back, again, through iOS's whole start-up (dd4-120). Looked at every look the guard is at 0 (guard_look_idle()).
  */
-#define TH_GUARD_PARK_S         12 /* 2026-12-31 r89 (jiuyan e293498): recover prime cores faster after brief spikes while keeping >=8s hold when cooled & 3-look critical */
+#define TH_GUARD_PARK_S         18 /* 2027-01-01 r91: r89's 12s let the phone go 92.7 C park -> 12s -> 92.7 C (2027-01-01 logs); 18s holds the prime cores out until really cool (still 8s when cooled <= clear-10) */
 static uint64_t guard_parked_at;
 static uint32_t guard_crit_streak;
 

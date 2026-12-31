@@ -440,7 +440,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 		return indexPath.row == 2 || indexPath.row == 3;
 	}
 	if (indexPath.section == HKFFSecWindow) {
-		return indexPath.row == 0 || indexPath.row == 1 || indexPath.row == 5;
+		return indexPath.row == 0 || indexPath.row == 1 || indexPath.row == 6;
 	}
 	return NO;
 }
@@ -457,7 +457,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	switch (section) {
 	case HKFFSecMaster:  return 1;
 	case HKFFSecTrigger: return 5;  /* right, left, trigger mode, hit-zone size, fan apps */
-	case HKFFSecWindow:  return 6;  /* size, aspect, edge dock, dim, landscape, haptics */
+	case HKFFSecWindow:  return 7;  /* size, aspect, edge dock, tap-outside, dim, landscape, haptics */
 	case HKFFSecDiag:    return 3;  /* demo window, diag page, reset */
 	default:             return 0;
 	}
@@ -485,12 +485,12 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 		    : @"Flyme-style floating window and bottom-corner Fan Dock launcher. On by default; create /var/jb/.freeform_disabled to disable safely.";
 	case HKFFSecTrigger:
 		return _zh
-		    ? @"从屏幕右下角（或左下角）向屏幕中央以 28°~75° 斜滑（约 18 pt 起触发）即可拉出扇形应用栏，滑到图标松手直接打开小窗，滑到空白处松手关闭；热区为 1/4 椭圆加贴边 L 型条，避开底部横条与侧滑返回区域。"
-		    : @"Swipe diagonally inward (28°–75°, from ~18 pt) from the bottom-right/left corner to open the radial Fan Dock; release on an app to open it, release elsewhere to close. Quarter-ellipse + bezel L-strip hit zone avoids the Home Bar and Edge Back.";
+		    ? @"从屏幕右下角或左下角向屏幕中央以 24°~78° 斜滑（约 16 pt 起触发）即可拉出扇形应用栏；热区默认 56 pt，1/4 椭圆加 20 pt 贴边 L 型条，避开底部横条与侧滑返回区域。"
+		    : @"Swipe diagonally inward (24°–78°, from ~16 pt) from the bottom-right/left corner to open the radial Fan Dock; the default 56 pt zone is a quarter ellipse plus a 20 pt bezel L-strip, clear of the Home Bar and Edge Back.";
 	case HKFFSecWindow:
 		return _zh
-		    ? @"小窗内容始终锁定 16:9 / 18:9 / 同屏比之一，底角等比缩放不会拉扁；拖动顶部胶囊移动（自动记忆），双击或下拖底部全屏，上甩关闭，拖至左右边缘贴边挂起。"
-		    : @"Card content keeps a fixed 16:9 / 18:9 / screen aspect on resize; drag the top pill to move (auto-saved), double-tap or drag down for fullscreen, flick up to close, drag to a side edge for the mini-dock.";
+		    ? @"小窗内容比例可选 3:4 / 标准(3:4.575) / 16:9 / 同屏，底角等比缩放不会拉扁；圆角按机身圆角同比例缩放；拖动顶部胶囊移动，双击或下拉底部指示条全屏，上甩关闭，向右/左边缘拖动或缩至最小松手贴边挂起；点击小窗外空白处关闭；弹出键盘时小窗自动上移/缩小避免遮挡。"
+		    : @"Content keeps 3:4 / Standard (3:4.575) / 16:9 / Screen aspect on resize; corner radius scales with the device body; drag the top pill to move, double-tap or pull the bottom indicator down for fullscreen, flick up to close, drag to an edge or shrink to minimum to hang in the mini-dock; tap outside to close; the card slides/scales above the keyboard.";
 	case HKFFSecDiag:
 		return _zh
 		    ? @"「测试小窗」立即呼出示例小窗；「小窗探针与日志」直达诊断页的小窗交互分类，可运行探针、查看探针/运行日志与配置。"
@@ -594,8 +594,8 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	 }
 	 if (indexPath.section == HKFFSecTrigger && indexPath.row == 3) {
 		HKFFPrefSeg *seg = [self makeSegWithItems:@[
-			_zh ? @"紧凑 40pt" : @"Compact 40pt", _zh ? @"标准 52pt" : @"Standard 52pt", _zh ? @"宽松 60pt" : @"Wide 60pt" ]
-		                                   values:@[ @40, @52, @60 ]
+			_zh ? @"紧凑 48pt" : @"Compact 48pt", _zh ? @"标准 56pt" : @"Standard 56pt", _zh ? @"宽松 64pt" : @"Wide 64pt" ]
+		                                   values:@[ @48, @56, @64 ]
 		                                      key:@"cornerSizePt"
 		                                  current:[_prefs[@"cornerSizePt"] integerValue]];
 		return [self segCellWithTitle:_zh ? @"角区热区大小" : @"Corner Hit-Zone Size" seg:seg];
@@ -609,13 +609,13 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 		return [self segCellWithTitle:_zh ? @"默认小窗尺寸（宽度）" : @"Default Window Width" seg:seg];
 	 }
 	 if (indexPath.section == HKFFSecWindow && indexPath.row == 1) {
-		HKFFPrefSeg *seg = [self makeSegWithItems:@[ @"16:9", @"18:9", (_zh ? @"同屏比" : @"Screen") ]
-		                                   values:@[ @(HKFreeformAspect16x9), @(HKFreeformAspect18x9), @(HKFreeformAspectScreen) ]
+		HKFFPrefSeg *seg = [self makeSegWithItems:@[ @"3:4", (_zh ? @"标准" : @"Std"), @"16:9", (_zh ? @"同屏" : @"Screen") ]
+		                                   values:@[ @(HKFreeformAspect3x4), @(HKFreeformAspectPhone), @(HKFreeformAspect16x9), @(HKFreeformAspectScreen) ]
 		                                      key:@"contentAspectMode"
 		                                  current:[_prefs[@"contentAspectMode"] integerValue]];
-		return [self segCellWithTitle:_zh ? @"小窗内容高宽比" : @"Content Aspect Ratio" seg:seg];
+		return [self segCellWithTitle:_zh ? @"小窗内容比例（高:宽）" : @"Content Aspect (H:W)" seg:seg];
 	 }
-	 if (indexPath.section == HKFFSecWindow && indexPath.row == 5) {
+	 if (indexPath.section == HKFFSecWindow && indexPath.row == 6) {
 		HKFFPrefSeg *seg = [self makeSegWithItems:@[
 			_zh ? @"关闭" : @"Off", _zh ? @"轻柔" : @"Light", _zh ? @"适中" : @"Medium", _zh ? @"清脆" : @"Crisp" ]
 		                                   values:@[ @(HKFreeformHapticOff), @(HKFreeformHapticLight), @(HKFreeformHapticMedium), @(HKFreeformHapticCrisp) ]
@@ -670,10 +670,14 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 			cell.accessoryView = [self makeSwitchForKey:@"edgeDockEnabled"];
 			break;
 		case 3:
+			cell.textLabel.text = _zh ? @"点击小窗外空白处关闭" : @"Tap Outside to Close";
+			cell.accessoryView = [self makeSwitchForKey:@"tapOutsideCloses"];
+			break;
+		case 4:
 			cell.textLabel.text = _zh ? @"非焦点轻微半透明" : @"Dim When Unfocused";
 			cell.accessoryView = [self makeSwitchForKey:@"dimWhenUnfocused"];
 			break;
-		case 4:
+		case 5:
 			cell.textLabel.text = _zh ? @"横屏防误触" : @"Suppress In Landscape";
 			cell.accessoryView = [self makeSwitchForKey:@"avoidLandscape"];
 			break;

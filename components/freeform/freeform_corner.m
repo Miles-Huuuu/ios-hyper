@@ -85,11 +85,37 @@ ff_installed_app_names(void)
 @end
 
 @implementation HKCornerOverlayWindow
-/* r90: same secure-overlay contract as RedwoodEdgeBack so screenshot previews/app switchers
- * never capture or suppress the trigger overlay. */
-+ (BOOL)_isSecure { return YES; }
-- (BOOL)_shouldCreateContextAsSecure { return YES; }
+/* r91: match the proven touch-receiving pattern of edge_tools.m's HKToolWindow (non-secure
+ * window, small frame, windowLevel 1000000-12): r90 marked this window _isSecure/_shouldCreate-
+ * ContextAsSecure and the 2027-01-01 log shows the trigger views never received a single touch.
+ * EdgeBack's secure window is display-only (_ignoresHitTest) and does not take input. */
++ (BOOL)_isSecure { return NO; }
 - (BOOL)canBecomeKeyWindow { return NO; }
+/* r91 review P0-1: a full-screen UIWindow's own -hitTest: returns self when no subview takes the
+ * point, which would swallow the whole screen. Only a real subview hit (corner trigger, or the fan
+ * dock's backdrop/buttons) is returned; the window/root itself lets the touch fall through. */
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
+{
+	UIView *v = [super hitTest:point withEvent:event];
+	if (v == self || v == self.rootViewController.view) {
+		return nil;
+	}
+	return v;
+}
+@end
+
+/* r91: triggers live in a full-screen pass-through window (UIWindowScene keeps resetting a small
+ * window's frame to the screen rect after hidden = NO). This root view returns nil for any point
+ * not covered by a subview (the corner trigger / fan dock), so the touch falls through to the App
+ * or Control Center below. */
+@interface HKCornerPassThroughView : UIView
+@end
+@implementation HKCornerPassThroughView
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
+{
+	UIView *v = [super hitTest:point withEvent:event];
+	return (v == self) ? nil : v;
+}
 @end
 
 @interface HKCornerOverlayRootVC : UIViewController
@@ -98,6 +124,12 @@ ff_installed_app_names(void)
 @implementation HKCornerOverlayRootVC
 - (BOOL)shouldAutorotate { return NO; }
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskPortrait; }
+- (void)loadView
+{
+	self.view = [[HKCornerPassThroughView alloc] initWithFrame:UIScreen.mainScreen.bounds];
+	self.view.backgroundColor = UIColor.clearColor;
+	self.view.opaque = NO;
+}
 @end
 
 /* ---------- Fan Dock Item View ---------- */
@@ -203,9 +235,9 @@ ff_installed_app_names(void)
 		return NO;
 	}
 	CGFloat norm = (dx * dx) / (_rx * _rx) + (dy * dy) / (_ry * _ry);
-	/* r90: large display corner radii eat the extreme bottom corner of the quarter ellipse;
-	 * keep a 16 pt bottom bezel strip plus a 16x30 pt patch up the outer edge (below the Tab Bar). */
-	BOOL inside = (norm <= 1.0) || dy <= 16.0 || (dx <= 16.0 && dy <= 30.0);
+	/* r91: large display corner radii eat the extreme bottom corner of the quarter ellipse;
+	 * keep a 20 pt bottom bezel strip plus a 20x44 pt patch up the outer edge (below the Tab Bar). */
+	BOOL inside = (norm <= 1.0) || dy <= 20.0 || (dx <= 20.0 && dy <= 44.0);
 	if (!inside) {
 		return NO;
 	}
@@ -315,19 +347,32 @@ ff_installed_app_names(void)
 - (HKCornerTriggerView *)attachTriggerOnRight:(BOOL)right cornerSize:(CGFloat)sz
 {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	/* r90: cornerSizePt is the horizontal reach; vertical reach is 1.25x (52 -> 52x65 pt). */
-	CGFloat rx = MIN(MAX(sz, 36.0), 64.0);
-	CGFloat ry = MIN(MAX(sz * 1.25, 48.0), 80.0);
-	CGRect frame = CGRectMake(right ? (scr.width - rx) : 0.0, scr.height - ry, rx, ry);
-	HKCornerOverlayWindow *win = [self makeWindowWithFrame:frame levelOffset:0];
+	/* r91: cornerSizePt is the horizontal reach; vertical reach is 1.25x (56 -> 56x70 pt). */
+	CGFloat rx = MIN(MAX(sz, 40.0), 72.0);
+	CGFloat ry = MIN(MAX(sz * 1.25, 52.0), 88.0);
+	CGRect full = CGRectMake(0.0, 0.0, scr.width, scr.height);
+	/* r91: full-screen pass-through window (same proven shape as _fanWin / edge_tools.m), the trigger
+	 * view sits at the absolute screen corner; HKCornerOverlayRootVC returns nil outside the trigger. */
+	HKCornerOverlayWindow *win = [self makeWindowWithFrame:full levelOffset:0];
 	if (win == nil) {
+		hk_freeform_log(@"trigger window nil (right=%d scene=%@)", right ? 1 : 0,
+		    [self.delegate freeformActiveWindowScene] ? @"ok" : @"nil");
 		return nil;
 	}
+	win.rootViewController.view.frame = win.bounds;
 	HKCornerTriggerView *v = [[HKCornerTriggerView alloc] initWithRightCorner:right rx:rx ry:ry];
+	CGRect vf = CGRectMake(right ? (scr.width - rx) : 0.0, scr.height - ry, rx, ry);
+	v.frame = vf;
+	v.autoresizingMask = UIViewAutoresizingNone;
 	v.windowHost = win;
 	v.triggerDelegate = self;
 	[win.rootViewController.view addSubview:v];
 	win.hidden = NO;
+	/* pin the frame after unhide too (UIWindowScene may have laid the window out full screen) */
+	win.frame = full;
+	hk_freeform_log(@"trigger attached right=%d win=%.0fx%.0f view=%.0f,%.0f %.0fx%.0f",
+	    right ? 1 : 0, win.frame.size.width, win.frame.size.height, v.frame.origin.x, v.frame.origin.y,
+	    v.frame.size.width, v.frame.size.height);
 	return v;
 }
 
@@ -349,7 +394,7 @@ ff_installed_app_names(void)
 	BOOL wantRight = enabled && !hidden && [_prefs[@"bottomRightTrigger"] boolValue];
 	BOOL wantLeft  = enabled && !hidden && [_prefs[@"bottomLeftTrigger"] boolValue];
 	CGFloat sz = (CGFloat)[_prefs[@"cornerSizePt"] integerValue];
-	if (sz < 28.0) sz = 52.0;
+	if (sz < 28.0) sz = 56.0;
 
 	if (hidden || !enabled) {
 		[self dismissFanDockAnimated:NO];
@@ -363,6 +408,9 @@ ff_installed_app_names(void)
 	}
 	if (wantLeft) {
 		_leftTrigger = [self attachTriggerOnRight:NO cornerSize:sz];
+	}
+	if (enabled && !hidden) {
+		hk_freeform_log(@"triggers attached: right=%d left=%d size=%.0fpt", _rightTrigger != nil, _leftTrigger != nil, sz);
 	}
 }
 
@@ -418,11 +466,11 @@ ff_installed_app_names(void)
 		if (inward > 3.0 && upward > 3.0) {
 			[view setPullGlowProgress:MIN(dist / 20.0, 1.0)];
 		}
-		if (inward > 5.0 && upward > 5.0 && dist >= 18.0) {
+		if (inward > 6.0 && upward > 6.0 && dist >= 16.0) {
 			double angleDeg = atan2(upward, inward) * (180.0 / M_PI);
-			if (angleDeg >= 28.0 && angleDeg <= 75.0) {
+			if (angleDeg >= 24.0 && angleDeg <= 78.0) {
 				if (mode == HKFreeformTriggerCurrentApp) {
-					if (!_directArmed && dist >= 40.0) {
+					if (!_directArmed && dist >= 36.0) {
 						_directArmed = YES;
 						[self.delegate freeformFireHapticSelection:YES];
 						[self showDirectPullFeedbackAtPoint:pt armed:YES];

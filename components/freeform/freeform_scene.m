@@ -15,6 +15,7 @@
  */
 #import "freeform_scene.h"
 #import "freeform_shared.h"
+#import "freeform_probe.h"
 
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -268,12 +269,46 @@ ff_resolve_display_name(NSString *bid)
 
 		id mgr = ff_msg0(mgrCls, "sharedInstance");
 		SEL createSel = sel_registerName("createSceneWithDefinition:initialParameters:");
-		if (!mgr || ![mgr respondsToSelector:createSel] || !defCls || !idCls || !cliCls || !specCls || !paramCls) {
+		/* r91 review P1-1: do not bail out when createSceneWithDefinition is not exported — the 4-arg
+		 * createSceneWithIdentifier:... path below may still work on iOS 27. */
+		if (!mgr || !defCls || !idCls || !cliCls || !specCls || !paramCls) {
+			hk_freeform_log(@"tryCreateScene: missing classes for %@ (mgr=%d def=%d id=%d cli=%d spec=%d param=%d)",
+			    bid, mgr ? 1 : 0, defCls ? 1 : 0, idCls ? 1 : 0, cliCls ? 1 : 0, specCls ? 1 : 0, paramCls ? 1 : 0);
 			return nil;
 		}
 
 		NSString *sceneIdStr = [NSString stringWithFormat:@"sceneID:%@-freeform", bid];
-		id identity = ff_msg1(idCls, "identityForIdentifier:", sceneIdStr);
+		/* r91: prefer identityForIdentifier:workspaceIdentifier: with the workspace id seen on an existing
+		 * app scene (the SpringBoard workspace that hosts app scenes); fall back to the single-arg identity. */
+		NSString *wsId = nil;
+		@try {
+			NSSet *allScenes = ff_msg0(mgr, "scenes");
+			if ([allScenes isKindOfClass:[NSSet class]]) {
+				for (id sc in allScenes) {
+					id idn = ff_msg0(sc, "identity");
+					NSString *wid = ff_msg0(idn, "workspaceIdentifier");
+					NSString *sid = ff_msg0(idn, "identifier");
+					if ([wid isKindOfClass:[NSString class]] && wid.length > 0 &&
+					    [sid isKindOfClass:[NSString class]] && [sid containsString:@"sceneID:"]) {
+						wsId = wid;
+						break;
+					}
+				}
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+		id identity = nil;
+		if (wsId != nil && [idCls respondsToSelector:sel_registerName("identityForIdentifier:workspaceIdentifier:")]) {
+			identity = ((id (*)(id, SEL, id, id))objc_msgSend)(
+			    idCls, sel_registerName("identityForIdentifier:workspaceIdentifier:"), sceneIdStr, wsId);
+			if (identity) {
+				hk_freeform_log(@"scene identity %@ with workspace %@", sceneIdStr, wsId);
+			}
+		}
+		if (!identity) {
+			identity = ff_msg1(idCls, "identityForIdentifier:", sceneIdStr);
+		}
 		id clientId = nil;
 		if (rbsIdCls && [rbsIdCls respondsToSelector:sel_registerName("identityForEmbeddedApplicationIdentifier:")]) {
 			id rbsId = ff_msg1(rbsIdCls, "identityForEmbeddedApplicationIdentifier:", bid);
@@ -286,6 +321,8 @@ ff_resolve_display_name(NSString *bid)
 		}
 		id spec = ff_msg0(specCls, "specification");
 		if (!identity || !clientId || !spec) {
+			hk_freeform_log(@"scene def inputs missing for %@: identity=%d client=%d spec=%d", bid,
+			    identity ? 1 : 0, clientId ? 1 : 0, spec ? 1 : 0);
 			return nil;
 		}
 
@@ -307,11 +344,107 @@ ff_resolve_display_name(NSString *bid)
 			((void (*)(id, SEL, id))objc_msgSend)(params, updSel, blk);
 		}
 
-		id scene = ((id (*)(id, SEL, id, id))objc_msgSend)(mgr, createSel, def, params);
-		hk_freeform_log(@"createSceneWithDefinition(%@) -> %@", sceneIdStr, scene ? @"OK" : @"nil");
-		return scene;
+		id scene = nil;
+		if ([mgr respondsToSelector:createSel]) {
+			scene = ((id (*)(id, SEL, id, id))objc_msgSend)(mgr, createSel, def, params);
+			hk_freeform_log(@"createSceneWithDefinition(%@) -> %@", sceneIdStr, scene ? @"OK" : @"nil");
+		} else {
+			hk_freeform_log(@"createSceneWithDefinition:initialParameters: not exported");
+		}
+		if (scene) {
+			return scene;
+		}
+
+		/* r91: iOS 27 path — createSceneWithIdentifier:parameters:clientProvider:transitionContext: with the
+		 * headless app's FBApplicationProcess as the provider (createSceneWithDefinition ignores the binding). */
+		SEL csel = sel_registerName("createSceneWithIdentifier:parameters:clientProvider:transitionContext:");
+		if ([mgr respondsToSelector:csel]) {
+			id proc = nil;
+			Class pmCls = objc_getClass("FBProcessManager");
+			id pm = ff_msg0(pmCls, "sharedInstance");
+			id procs = ff_msg1(pm, "applicationProcessesForBundleIdentifier:", bid);
+			if ([procs isKindOfClass:[NSArray class]] && [(NSArray *)procs count] > 0) {
+				proc = [(NSArray *)procs firstObject];
+			}
+			/* r91 review P1-2: never call the 4-arg create with a nil clientProvider */
+			if (!proc) {
+				hk_freeform_log(@"createSceneWithIdentifier(%@): no FBApplicationProcess yet -> skip", sceneIdStr);
+			} else {
+				id scene2 = ((id (*)(id, SEL, id, id, id, id))objc_msgSend)(mgr, csel, sceneIdStr, params, proc, nil);
+				hk_freeform_log(@"createSceneWithIdentifier(%@) proc=%s -> %@", sceneIdStr,
+				    object_getClassName(proc), scene2 ? @"OK" : @"nil");
+				if (scene2) {
+					return scene2;
+				}
+			}
+		} else {
+			hk_freeform_log(@"createSceneWithIdentifier:parameters:clientProvider:transitionContext: not exported");
+		}
+		return nil;
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"tryCreateScene exception for %@: %@", bid, ex.reason);
+		return nil;
+	}
+}
+
+/* r91: native SpringBoard route for iOS 27 (from the 2027-01-01 analysis): SBApplicationController -> SBApplication ->
+ * SBApplicationSceneHandleRequest -> SBSceneManagerCoordinator's main display scene manager ->
+ * fetchOrCreateApplicationSceneHandleForRequest: -> SBDeviceApplicationSceneHandle -> scene. Every step is probed
+ * and logged; any failure returns nil and the caller falls back to the old paths. */
+- (id)tryCreateSceneViaSpringBoardForBundleID:(NSString *)bid logicalSize:(CGSize)logicalSize
+{
+	(void)logicalSize;
+	@try {
+		Class ctrlCls = objc_getClass("SBApplicationController");
+		id ctrl = ff_msg0(ctrlCls, "sharedInstance");
+		id app = ff_msg1(ctrl, "applicationWithBundleIdentifier:", bid);
+		if (!app) {
+			hk_freeform_log(@"sb-scene: no SBApplication for %@", bid);
+			return nil;
+		}
+		Class reqCls = objc_getClass("SBApplicationSceneHandleRequest");
+		Class dispCls = objc_getClass("FBDisplayManager");
+		id display = ff_msg0(dispCls, "mainIdentity");
+		/* r91 review P1-3: never pass a nil sceneIdentity into SpringBoard's request factory (asserts inside). */
+		Class ffIdCls = objc_getClass("FBSSceneIdentity");
+		NSString *sceneIdStr = [NSString stringWithFormat:@"sceneID:%@-default", bid];
+		id sceneIdentity = ff_msg1(ffIdCls, "identityForIdentifier:", sceneIdStr);
+		SEL reqSel = sel_registerName("defaultRequestForApplication:sceneIdentity:displayIdentity:");
+		id req = nil;
+		if (reqCls && sceneIdentity && [reqCls respondsToSelector:reqSel]) {
+			req = ((id (*)(id, SEL, id, id, id))objc_msgSend)(reqCls, reqSel, app, sceneIdentity, display);
+		}
+		hk_freeform_log(@"sb-scene: app=%s reqClass=%d sceneId=%d req=%d display=%d", object_getClassName(app),
+		    reqCls ? 1 : 0, sceneIdentity ? 1 : 0, req ? 1 : 0, display ? 1 : 0);
+		if (!req) {
+			return nil;
+		}
+		Class coordCls = objc_getClass("SBSceneManagerCoordinator");
+		id coord = ff_msg0(coordCls, "sharedInstance");
+		id sceneMgr = ff_msg0(coord, "mainDisplaySceneManager");
+		if (!sceneMgr) {
+			sceneMgr = ff_msg0(coordCls, "mainDisplaySceneManager");
+		}
+		SEL fetchSel = sel_registerName("fetchOrCreateApplicationSceneHandleForRequest:");
+		if (!sceneMgr || ![sceneMgr respondsToSelector:fetchSel]) {
+			hk_freeform_log(@"sb-scene: manager=%s fetch=%d", sceneMgr ? object_getClassName(sceneMgr) : "nil",
+			    sceneMgr && [sceneMgr respondsToSelector:fetchSel] ? 1 : 0);
+			return nil;
+		}
+		id handle = ((id (*)(id, SEL, id))objc_msgSend)(sceneMgr, fetchSel, req);
+		hk_freeform_log(@"sb-scene: handle=%s", handle ? object_getClassName(handle) : "nil");
+		if (!handle) {
+			return nil;
+		}
+		id scene = ff_msg0(handle, "scene");
+		if (!scene) {
+			scene = ff_msg0(handle, "sceneIfExists");
+		}
+		hk_freeform_log(@"sb-scene: scene=%s id=%@", scene ? object_getClassName(scene) : "nil",
+		    scene ? ff_msg0(scene, "identifier") : @"nil");
+		return scene;
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"sb-scene exception for %@: %@", bid, ex.reason);
 		return nil;
 	}
 }
@@ -648,13 +781,18 @@ ff_resolve_display_name(NSString *bid)
 	BOOL headlessOK = [self launchHeadlessProcessForBundleID:_bundleID];
 	if (headlessOK) {
 		id created = [self tryCreateSceneForBundleID:_bundleID logicalSize:logicalSize];
+		BOOL owned = (created != nil);
+		if (!created) {
+			created = [self tryCreateSceneViaSpringBoardForBundleID:_bundleID logicalSize:logicalSize];
+		}
 		if (created) {
 			NSString *err = nil;
-			if ([self bindPresenterForScene:created logicalSize:logicalSize ownedScene:YES errorOut:&err]) {
-				_statusText = @"Live FBScene (headless)";
+			if ([self bindPresenterForScene:created logicalSize:logicalSize ownedScene:owned errorOut:&err]) {
+				_statusText = owned ? @"Live FBScene (headless)" : @"Live FBScene (SB handle)";
 				if (completion) completion(YES, _statusText);
 				return;
 			}
+			hk_freeform_log(@"bind after create failed for %@: %@", _bundleID, err);
 		}
 	}
 
@@ -669,6 +807,9 @@ ff_resolve_display_name(NSString *bid)
 			sc2 = [s tryCreateSceneForBundleID:s->_bundleID logicalSize:logicalSize];
 			owned = (sc2 != nil);
 		}
+		if (!sc2) {
+			sc2 = [s tryCreateSceneViaSpringBoardForBundleID:s->_bundleID logicalSize:logicalSize];
+		}
 		NSString *err = nil;
 		if (sc2 && [s bindPresenterForScene:sc2 logicalSize:logicalSize ownedScene:owned errorOut:&err]) {
 			s->_statusText = owned ? @"Live FBScene (headless-delayed)" : @"Live FBScene (settled)";
@@ -677,6 +818,15 @@ ff_resolve_display_name(NSString *bid)
 		}
 		s->_statusText = err ?: @"No FBScene found (inspect Phase 0 Probe Log)";
 		hk_freeform_log(@"Attach fallback for %@: %@", s->_bundleID, s->_statusText);
+		/* r91: no scene could be created — run the Phase 0 runtime probe once automatically so the next
+		 * device log carries FBSceneManager / SpringBoard method lists and live scene identifiers. */
+		static BOOL probeRan;
+		if (!probeRan) {
+			probeRan = YES;
+			hk_freeform_log(@"running Phase 0 runtime probe automatically after scene failure");
+			(void)hk_freeform_run_runtime_probe();
+			hk_freeform_log(@"probe finished -> %@", HK_FREEFORM_PROBE_LOG);
+		}
 		if (completion) completion(NO, s->_statusText);
 	});
 }

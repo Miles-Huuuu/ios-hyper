@@ -55,9 +55,10 @@
  * SCMI_MAIN_KHZ by their busiest core's load (at SCMI_MAIN_JUMP percent busy straight to the top), less 200 MHz a step of
  * the thermal guard. Boot-arg scmi_main=0: left at the level found, as before; scmi_main=KHZ: another most.
  */
-/* (2026-12-31, r89 perf) Restore 3.03 GHz / 60% jump (matches jiuyan/main; r78 2.50 GHz/75% throttled compositor & app cold start); thermal guard still steps down. */
-#define SCMI_MAIN_KHZ     3033600
-#define SCMI_MAIN_JUMP    60
+/* (2027-01-01, r91) 2.67 GHz / 70% jump: r89's 3.03 GHz / 60% held the six main cores at 3023 MHz through the
+ * 2027-01-01 logs (Aweme 50.7 s CPU / 30 s, 89.9 C parks, 1.67 GHz UEFI floor unchanged); thermal guard still steps down. */
+#define SCMI_MAIN_KHZ     2668800
+#define SCMI_MAIN_JUMP    70
 static uint32_t scmi_limit_top[SCMI_DOMAINS_MAX];       /* each domain's limits' top, as found */
 static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
 /*
@@ -69,9 +70,10 @@ static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
  * (2026-12-30) Through the fast channel, where the firmware does take a level, the ceiling is the highest level asked for,
  * SCMI_PRIME_FC_MAX_KHZ: 3.65 GHz costs half the power of the top's 4.61 GHz. 0: the top.
  */
-/* (2026-12-31, r89 perf) Restore 3.65 GHz FC cap (matches jiuyan/main; half power of 4.61 GHz while preventing heavy launch stalls); scmi_prime_max= overrides. */
+/* (2027-01-01, r91) FC cap 3.13 GHz (same as the limits ceiling): r89's 3.65 GHz was seen at 3657 MHz and 89-92.7 C
+ * parks in the 2027-01-01 logs; scmi_prime_max= still overrides. */
 #define SCMI_PRIME_LIMIT_KHZ    3129600
-#define SCMI_PRIME_FC_MAX_KHZ   3648000
+#define SCMI_PRIME_FC_MAX_KHZ   3129600
 static uint32_t scmi_prime_limit_khz = SCMI_PRIME_LIMIT_KHZ;
 static uint32_t scmi_limit_now[SCMI_DOMAINS_MAX];       /* the range's top as we last set it (0: never set) */
 static uint32_t scmi_limit_floor[SCMI_DOMAINS_MAX];     /* the range's bottom, as found */
@@ -579,7 +581,10 @@ govern_display_off(uint64_t now)
 	if (hakios_backlight_power == NULL) {
 		return false;
 	}
-	if (hakios_backlight_power() != 0) {
+	/* r91: AOD (power 2, dimmed panel) counts as off for the idle floor too: in the 2027-01-01 log the
+	 * screen sat in native AOD (power 2) and never reached power 0, so this idle branch never ran. */
+	uint32_t p = hakios_backlight_power();
+	if (p != 0 && p != 2) {
 		was_on = true;
 		off_since = 0;
 		return false;
@@ -694,6 +699,18 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			idle_looks++;
 		}
 		cap = MAX(least, govern_level_under(d, most_khz - 200000 * MIN(guard, 9)));
+		/* r91: with the display off (0) or dimmed to AOD (2), cap the six main cores too (the idle floor
+		 * used to cover the prime domain only): background audio, AOD refreshes and the rear screen cannot
+		 * hold 2.67 GHz+ in a pocket. The thermal guard still applies on top. */
+		if (!prime && hakios_backlight_power != NULL) {
+			uint32_t p = hakios_backlight_power();
+			if (p == 0 || p == 2) {
+				uint32_t idle_cap = govern_level_under(d, p == 0 ? 1800000 : 2000000);
+				if (idle_cap < cap) {
+					cap = MAX(least, idle_cap);
+				}
+			}
+		}
 		/* r78: temporary main-cluster floor during active finger touch/scroll (strictly clamped to cap & guard==0) */
 		if (!prime && guard == 0 && gov_touch_khz != 0 && gov_touch_ms != 0 && hakios_touch_last_mach != NULL) {
 			uint64_t last_touch = hakios_touch_last_mach();
@@ -732,7 +749,7 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			/* 1.75x headroom scales up smoothly starting ~58% busy (1.25x had a <80% deadzone) */
 			need = (uint32_t)((uint64_t)scmi_khz[d][at] * busiest * 175 / 10000);
 			/* r85 (PR #67): when awake and prime is active (>=20% busy), jump straight to GOV_PRIME_ACTIVE_KHZ. */
-			if (prime && fc && (hakios_backlight_power == NULL || hakios_backlight_power() != 0) &&
+			if (prime && fc && (hakios_backlight_power == NULL || hakios_backlight_power() == 1) &&
 			    busiest >= GOV_WAKE_BUSY && need < GOV_PRIME_ACTIVE_KHZ) {
 				need = GOV_PRIME_ACTIVE_KHZ;
 			}
