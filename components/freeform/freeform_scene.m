@@ -1,0 +1,800 @@
+/* SPDX-License-Identifier: MPL-2.0 */
+/*
+ * freeform_scene.m -- Clean-room FrontBoard FBScene / UIScenePresenter host engine for iOS 27.
+ *
+ * Key design features:
+ *   - Headless app launch via RBSLaunchRequest (avoids hijacking the user's fullscreen app
+ *     when launching a floating app from the bottom-right Fan Dock).
+ *   - Compact floating-window safe area insets (removes 59pt Dynamic Island top gap inside
+ *     the floating window) and explicit setOccluded:NO (avoids iOS 26/27 live-content black
+ *     screen occlusion).
+ *   - FBSceneObserver keep-foreground guard with loop breaker: if SpringBoard tries to
+ *     background or resize our hosted scene while floating, re-asserts foreground + logical
+ *     frame cleanly without spinning CPU.
+ *   - Zero PrivateFrameworks static linkage (NSClassFromString + objc_msgSend only).
+ */
+#import "freeform_scene.h"
+#import "freeform_shared.h"
+
+#import <objc/message.h>
+#import <objc/runtime.h>
+#include <fcntl.h>
+#include <math.h>
+#include <stdarg.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+void
+hk_freeform_log(NSString *fmt, ...)
+{
+	va_list ap;
+	va_start(ap, fmt);
+	NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+	va_end(ap);
+
+	NSDateFormatter *df = [NSDateFormatter new];
+	df.dateFormat = @"HH:mm:ss.SSS";
+	NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
+	NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+
+	mkdir("/var/mobile/tmp", 0755);
+	struct stat st;
+	int flags = O_WRONLY | O_CREAT | O_NOCTTY |
+	    ((stat(HK_FREEFORM_RUNTIME_LOG.UTF8String, &st) == 0 && st.st_size > 65536) ? O_TRUNC : O_APPEND);
+	int fd = open(HK_FREEFORM_RUNTIME_LOG.UTF8String, flags, 0644);
+	if (fd >= 0) {
+		if (data.length > 0) {
+			(void)write(fd, data.bytes, data.length);
+		}
+		close(fd);
+	}
+}
+
+static id
+ff_msg0(id target, const char *selName)
+{
+	if (!target) return nil;
+	SEL s = sel_registerName(selName);
+	return [target respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(target, s) : nil;
+}
+
+static id
+ff_msg1(id target, const char *selName, id a1)
+{
+	if (!target) return nil;
+	SEL s = sel_registerName(selName);
+	return [target respondsToSelector:s] ? ((id (*)(id, SEL, id))objc_msgSend)(target, s, a1) : nil;
+}
+
+static NSString *
+ff_resolve_display_name(NSString *bid)
+{
+	Class ctrlCls = objc_getClass("SBApplicationController");
+	id ctrl = ff_msg0(ctrlCls, "sharedInstance");
+	id app = ff_msg1(ctrl, "applicationWithBundleIdentifier:", bid);
+	NSString *name = ff_msg0(app, "displayName");
+	if ([name isKindOfClass:[NSString class]] && name.length > 0) {
+		return name;
+	}
+	return bid.pathExtension.length > 0 ? bid.pathExtension : bid;
+}
+
+@implementation HKFreeformSceneSession {
+	id _scene;
+	id _presenter;
+	id _keepAliveAssertion;
+	id _launchAssertion;
+	id _kbDeferRule;
+	CGRect _savedOriginalFrame;
+	UIEdgeInsets _savedOriginalSafeArea;
+	BOOL _hadOriginalFrame;
+	BOOL _hadOriginalSafeArea;
+	BOOL _createdOwnScene;
+	BOOL _observerAttached;
+	BOOL _applyingSettings;
+	BOOL _invalidated;
+	CGSize _targetLogicalSize;
+	NSUInteger _reassertBurstCount;
+	CFAbsoluteTime _reassertWindowStart;
+	NSString *_presenterID;
+}
+
+- (instancetype)initWithBundleID:(NSString *)bundleID
+{
+	self = [super init];
+	if (self) {
+		_bundleID = [bundleID copy];
+		_displayName = [ff_resolve_display_name(bundleID) copy];
+		_presenterID = [NSString stringWithFormat:@"com.hakios.freeform.%@.%u",
+		    bundleID, arc4random_uniform(99999)];
+		_statusText = @"Initializing...";
+	}
+	return self;
+}
+
+- (void)dealloc
+{
+	[self invalidate];
+}
+
+/* ---------- Scene Lookup & Headless Launch ---------- */
+
+- (id)findExistingSceneForBundleID:(NSString *)bid
+{
+	Class mgrCls = objc_getClass("FBSceneManager");
+	id mgr = ff_msg0(mgrCls, "sharedInstance");
+	NSSet *scenes = ff_msg0(mgr, "scenes");
+	if (![scenes isKindOfClass:[NSSet class]]) {
+		return nil;
+	}
+	id fallback = nil;
+	for (id sc in scenes) {
+		NSString *ident = ff_msg0(sc, "identifier");
+		id clientProc = ff_msg0(sc, "clientProcess");
+		NSString *procBid = ff_msg0(clientProc, "bundleIdentifier");
+		BOOL bidMatch = ([procBid isKindOfClass:[NSString class]] && [procBid isEqualToString:bid])
+		    || ([ident isKindOfClass:[NSString class]] && [ident containsString:bid]);
+		if (!bidMatch) {
+			continue;
+		}
+		if ([ident isKindOfClass:[NSString class]] &&
+		    ([ident containsString:@"sceneID:"] || [ident hasSuffix:bid] || [ident containsString:@"-default"])) {
+			return sc;
+		}
+		if (fallback == nil) {
+			fallback = sc;
+		}
+	}
+	return fallback;
+}
+
+- (BOOL)isProcessRunningForBundleID:(NSString *)bid
+{
+	Class pmCls = objc_getClass("FBProcessManager");
+	id pm = ff_msg0(pmCls, "sharedInstance");
+	NSArray *procs = ff_msg1(pm, "applicationProcessesForBundleIdentifier:", bid)
+	    ?: ff_msg1(pm, "processesForBundleIdentifier:", bid);
+	return ([procs isKindOfClass:[NSArray class]] && procs.count > 0);
+}
+
+/* Launches target app process headlessly without disturbing the current fullscreen app */
+- (BOOL)launchHeadlessProcessForBundleID:(NSString *)bid
+{
+	if ([self isProcessRunningForBundleID:bid]) {
+		return YES;
+	}
+	@try {
+		Class rbsIdCls = objc_getClass("RBSProcessIdentity");
+		Class ctxCls   = objc_getClass("RBSLaunchContext");
+		Class reqCls   = objc_getClass("RBSLaunchRequest");
+		if (rbsIdCls && ctxCls && reqCls) {
+			id ident = ff_msg1(rbsIdCls, "identityForEmbeddedApplicationIdentifier:", bid);
+			id ctx = ident ? ff_msg1(ctxCls, "contextWithIdentity:", ident) : nil;
+			if (ctx) {
+				ff_msg1(ctx, "setExplanation:", @"HyperIOS-FreeformHeadlessLaunch");
+				id req = [reqCls alloc];
+				SEL initSel = sel_registerName("initWithContext:");
+				if ([req respondsToSelector:initSel]) {
+					req = ((id (*)(id, SEL, id))objc_msgSend)(req, initSel, ctx);
+					SEL execSel = sel_registerName("execute:assertion:error:");
+					if (req && [req respondsToSelector:execSel]) {
+						id outProc = nil;
+						id outAssertion = nil;
+						NSError *err = nil;
+						BOOL ok = ((BOOL (*)(id, SEL, id *, id *, NSError **))objc_msgSend)(
+						    req, execSel, &outProc, &outAssertion, &err);
+						if (ok) {
+							_launchAssertion = outAssertion;
+							hk_freeform_log(@"Headless RBSLaunchRequest succeeded for %@", bid);
+							return YES;
+						}
+						hk_freeform_log(@"Headless RBSLaunchRequest failed for %@: %@",
+						    bid, err.localizedDescription ?: @"unknown");
+					}
+				}
+			}
+		}
+
+		/* Fallback: FBProcessManager createApplicationProcessForBundleID: */
+		Class pmCls = objc_getClass("FBProcessManager");
+		id pm = ff_msg0(pmCls, "sharedInstance");
+		SEL createProcSel = sel_registerName("createApplicationProcessForBundleID:");
+		if (pm && [pm respondsToSelector:createProcSel]) {
+			id proc = ((id (*)(id, SEL, id))objc_msgSend)(pm, createProcSel, bid);
+			if (proc) {
+				hk_freeform_log(@"FBProcessManager created process for %@", bid);
+				return YES;
+			}
+		}
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"launchHeadlessProcess exception for %@: %@", bid, ex.reason);
+	}
+	return NO;
+}
+
+- (void)openAppViaWorkspace:(NSString *)bid
+{
+	Class wsCls = objc_getClass("LSApplicationWorkspace");
+	id ws = ff_msg0(wsCls, "defaultWorkspace");
+	SEL openSel = sel_registerName("openApplicationWithBundleID:");
+	if (ws && [ws respondsToSelector:openSel]) {
+		dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+			((BOOL (*)(id, SEL, id))objc_msgSend)(ws, openSel, bid);
+		});
+	}
+}
+
+- (id)tryCreateSceneForBundleID:(NSString *)bid logicalSize:(CGSize)logicalSize
+{
+	@try {
+		Class mgrCls = objc_getClass("FBSceneManager");
+		Class defCls = objc_getClass("FBSMutableSceneDefinition");
+		Class idCls  = objc_getClass("FBSSceneIdentity");
+		Class cliCls = objc_getClass("FBSSceneClientIdentity");
+		Class specCls = objc_getClass("UIApplicationSceneSpecification");
+		Class paramCls = objc_getClass("FBSSceneParameters");
+		Class rbsIdCls = objc_getClass("RBSProcessIdentity");
+
+		id mgr = ff_msg0(mgrCls, "sharedInstance");
+		SEL createSel = sel_registerName("createSceneWithDefinition:initialParameters:");
+		if (!mgr || ![mgr respondsToSelector:createSel] || !defCls || !idCls || !cliCls || !specCls || !paramCls) {
+			return nil;
+		}
+
+		NSString *sceneIdStr = [NSString stringWithFormat:@"sceneID:%@-freeform", bid];
+		id identity = ff_msg1(idCls, "identityForIdentifier:", sceneIdStr);
+		id clientId = nil;
+		if (rbsIdCls && [rbsIdCls respondsToSelector:sel_registerName("identityForEmbeddedApplicationIdentifier:")]) {
+			id rbsId = ff_msg1(rbsIdCls, "identityForEmbeddedApplicationIdentifier:", bid);
+			if (rbsId && [cliCls respondsToSelector:sel_registerName("identityForProcessIdentity:")]) {
+				clientId = ff_msg1(cliCls, "identityForProcessIdentity:", rbsId);
+			}
+		}
+		if (!clientId && [cliCls respondsToSelector:sel_registerName("identityForBundleID:")]) {
+			clientId = ff_msg1(cliCls, "identityForBundleID:", bid);
+		}
+		id spec = ff_msg0(specCls, "specification");
+		if (!identity || !clientId || !spec) {
+			return nil;
+		}
+
+		id def = ff_msg0(defCls, "definition");
+		if (!def) def = [defCls new];
+		ff_msg1(def, "setIdentity:", identity);
+		ff_msg1(def, "setClientIdentity:", clientId);
+		ff_msg1(def, "setSpecification:", spec);
+
+		id params = ff_msg1(paramCls, "parametersForSpecification:", spec);
+		if (!params) {
+			return nil;
+		}
+		SEL updSel = sel_registerName("updateSettingsWithBlock:");
+		if ([params respondsToSelector:updSel]) {
+			void (^blk)(id) = ^(id s) {
+				[self configureMutableSettings:s logicalSize:logicalSize restoreMode:NO];
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(params, updSel, blk);
+		}
+
+		id scene = ((id (*)(id, SEL, id, id))objc_msgSend)(mgr, createSel, def, params);
+		hk_freeform_log(@"createSceneWithDefinition(%@) -> %@", sceneIdStr, scene ? @"OK" : @"nil");
+		return scene;
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"tryCreateScene exception for %@: %@", bid, ex.reason);
+		return nil;
+	}
+}
+
+/* ---------- Settings Mutation & Safe Area Adaptation ---------- */
+
+- (void)configureMutableSettings:(id)s logicalSize:(CGSize)logicalSize restoreMode:(BOOL)restore
+{
+	if (!s) return;
+	Class dispMgr = objc_getClass("FBDisplayManager");
+	id dispCfg = ff_msg0(dispMgr, "mainConfiguration");
+	if (dispCfg && [s respondsToSelector:sel_registerName("setDisplayConfiguration:")]) {
+		ff_msg1(s, "setDisplayConfiguration:", dispCfg);
+	}
+	SEL frameSel = sel_registerName("setFrame:");
+	if ([s respondsToSelector:frameSel]) {
+		((void (*)(id, SEL, CGRect))objc_msgSend)(s, frameSel, CGRectMake(0, 0, logicalSize.width, logicalSize.height));
+	}
+	SEL fgSel = sel_registerName("setForeground:");
+	if ([s respondsToSelector:fgSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(s, fgSel, YES);
+	}
+	SEL occSel = sel_registerName("setOccluded:");
+	if ([s respondsToSelector:occSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(s, occSel, NO);
+	}
+	SEL orientSel = sel_registerName("setInterfaceOrientation:");
+	if ([s respondsToSelector:orientSel]) {
+		((void (*)(id, SEL, NSInteger))objc_msgSend)(s, orientSel, 1); /* Portrait */
+	}
+	SEL devOrientSel = sel_registerName("setDeviceOrientation:");
+	if ([s respondsToSelector:devOrientSel]) {
+		((void (*)(id, SEL, NSInteger))objc_msgSend)(s, devOrientSel, 1);
+	}
+	SEL deactSel = sel_registerName("setDeactivationReasons:");
+	if ([s respondsToSelector:deactSel]) {
+		((void (*)(id, SEL, NSUInteger))objc_msgSend)(s, deactSel, 0);
+	}
+	SEL lvlSel = sel_registerName("setLevel:");
+	if ([s respondsToSelector:lvlSel]) {
+		((void (*)(id, SEL, CGFloat))objc_msgSend)(s, lvlSel, 1.0);
+	}
+	/* Compact safe-area insets inside floating window (avoids giant 59pt Dynamic Island top gap) */
+	SEL safeSel = sel_registerName("setSafeAreaInsetsPortrait:");
+	if ([s respondsToSelector:safeSel]) {
+		UIEdgeInsets insets = restore && _hadOriginalSafeArea
+		    ? _savedOriginalSafeArea
+		    : UIEdgeInsetsMake(6.0, 0.0, 8.0, 0.0);
+		((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(s, safeSel, insets);
+	}
+	SEL avoidSel = sel_registerName("setStatusBarAvoidanceFrame:");
+	if (!restore && [s respondsToSelector:avoidSel]) {
+		((void (*)(id, SEL, CGRect))objc_msgSend)(s, avoidSel, CGRectZero);
+	}
+}
+
+- (void)applySceneFrame:(CGSize)logicalSize restoreMode:(BOOL)restore
+{
+	if (!_scene) return;
+	_targetLogicalSize = logicalSize;
+	_applyingSettings = YES;
+	@try {
+		SEL updSel = sel_registerName("updateSettingsWithBlock:");
+		SEL perfSel = sel_registerName("performUpdate:");
+		if ([_scene respondsToSelector:updSel]) {
+			void (^blk)(id) = ^(id s) {
+				[self configureMutableSettings:s logicalSize:logicalSize restoreMode:restore];
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(_scene, updSel, blk);
+		} else if ([_scene respondsToSelector:perfSel]) {
+			void (^blk)(id, id) = ^(id s, id ctx) {
+				(void)ctx;
+				[self configureMutableSettings:s logicalSize:logicalSize restoreMode:restore];
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(_scene, perfSel, blk);
+		}
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"applySceneFrame exception: %@", ex.reason);
+	}
+	_applyingSettings = NO;
+}
+
+/* ---------- FBSceneObserver: Keep-Foreground Guard + Crash Recovery ---------- */
+
+- (void)attachSceneObserver:(id)scene
+{
+	if (_observerAttached || !scene) return;
+	SEL addSel = sel_registerName("addObserver:");
+	if ([scene respondsToSelector:addSel]) {
+		@try {
+			((void (*)(id, SEL, id))objc_msgSend)(scene, addSel, self);
+			_observerAttached = YES;
+		} @catch (NSException *ex) {
+			hk_freeform_log(@"addObserver exception: %@", ex.reason);
+		}
+	}
+}
+
+- (void)detachSceneObserver
+{
+	if (!_observerAttached || !_scene) return;
+	SEL remSel = sel_registerName("removeObserver:");
+	if ([_scene respondsToSelector:remSel]) {
+		@try {
+			((void (*)(id, SEL, id))objc_msgSend)(_scene, remSel, self);
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+	_observerAttached = NO;
+}
+
+/* Informal FBSceneObserver callbacks (invoked by FrontBoard on main queue) */
+- (void)scene:(id)scene didUpdateSettings:(id)update
+{
+	(void)update;
+	if (_invalidated || _applyingSettings || scene != _scene) {
+		return;
+	}
+	id settings = ff_msg0(scene, "settings");
+	if (!settings) return;
+
+	BOOL isFg = [settings respondsToSelector:sel_registerName("isForeground")]
+	    ? ((BOOL (*)(id, SEL))objc_msgSend)(settings, sel_registerName("isForeground")) : YES;
+	CGRect curFrame = [settings respondsToSelector:sel_registerName("frame")]
+	    ? ((CGRect (*)(id, SEL))objc_msgSend)(settings, sel_registerName("frame")) : CGRectZero;
+	BOOL sizeDrifted = (_targetLogicalSize.width > 50 &&
+	    (fabs(curFrame.size.width - _targetLogicalSize.width) > 4.0 ||
+	     fabs(curFrame.size.height - _targetLogicalSize.height) > 4.0));
+
+	if (isFg && !sizeDrifted) {
+		return;
+	}
+
+	/* Loop breaker: allow at most 6 re-assertions per 2-second window */
+	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+	if (now - _reassertWindowStart > 2.0) {
+		_reassertWindowStart = now;
+		_reassertBurstCount = 0;
+	}
+	if (++_reassertBurstCount > 6) {
+		hk_freeform_log(@"Keep-foreground guard throttled for %@", _bundleID);
+		return;
+	}
+
+	__weak HKFreeformSceneSession *me = self;
+	dispatch_async(dispatch_get_main_queue(), ^{
+		HKFreeformSceneSession *s = me;
+		if (s && !s->_invalidated && s->_scene) {
+			[s applySceneFrame:s->_targetLogicalSize restoreMode:NO];
+		}
+	});
+}
+
+- (void)sceneDidInvalidate:(id)scene
+{
+	if (_invalidated || scene != _scene) {
+		return;
+	}
+	hk_freeform_log(@"Hosted FBScene invalidated externally for %@", _bundleID);
+	void (^cb)(void) = self.onSceneInvalidated;
+	[self invalidate];
+	if (cb) {
+		dispatch_async(dispatch_get_main_queue(), cb);
+	}
+}
+
+/* ---------- RunningBoard Keep-Alive Assertion ---------- */
+
+- (void)acquireKeepAliveForScene:(id)scene
+{
+	@try {
+		Class targetCls = objc_getClass("RBSTarget");
+		Class attrCls   = objc_getClass("RBSDomainAttribute");
+		Class assertCls = objc_getClass("RBSAssertion");
+		if (!targetCls || !attrCls || !assertCls) return;
+
+		id target = nil;
+		id proc = ff_msg0(scene, "clientProcess");
+		SEL pidSel = sel_registerName("pid");
+		if (proc && [proc respondsToSelector:pidSel]) {
+			pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(proc, pidSel);
+			if (pid > 0 && [targetCls respondsToSelector:sel_registerName("targetWithPid:")]) {
+				target = ((id (*)(id, SEL, pid_t))objc_msgSend)(targetCls, sel_registerName("targetWithPid:"), pid);
+			}
+		}
+		if (!target) {
+			Class rbsIdCls = objc_getClass("RBSProcessIdentity");
+			id rbsId = ff_msg1(rbsIdCls, "identityForEmbeddedApplicationIdentifier:", _bundleID);
+			if (rbsId && [targetCls respondsToSelector:sel_registerName("targetWithProcessIdentity:")]) {
+				target = ff_msg1(targetCls, "targetWithProcessIdentity:", rbsId);
+			}
+		}
+		if (!target) return;
+
+		SEL attrSel = sel_registerName("attributeWithDomain:name:");
+		if (![attrCls respondsToSelector:attrSel]) return;
+
+		NSArray<NSArray<NSString *> *> *candidates = @[
+			@[ @"com.apple.frontboard", @"Workspace-ForegroundActive" ],
+			@[ @"com.apple.common", @"FinishTaskUninterruptable" ],
+		];
+		for (NSArray<NSString *> *pair in candidates) {
+			id attr = ((id (*)(id, SEL, id, id))objc_msgSend)(attrCls, attrSel, pair[0], pair[1]);
+			if (!attr) continue;
+			id assertion = [assertCls alloc];
+			SEL initSel = sel_registerName("initWithExplanation:target:attributes:");
+			if (![assertion respondsToSelector:initSel]) break;
+			assertion = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+			    assertion, initSel, @"HyperIOS-FreeformKeepAlive", target, @[ attr ]);
+			NSError *err = nil;
+			SEL acqSel = sel_registerName("acquireWithError:");
+			BOOL ok = [assertion respondsToSelector:acqSel] &&
+			    ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(assertion, acqSel, &err);
+			if (ok) {
+				_keepAliveAssertion = assertion;
+				hk_freeform_log(@"RBSAssertion acquired (%@/%@) for %@", pair[0], pair[1], _bundleID);
+				return;
+			}
+			hk_freeform_log(@"RBSAssertion %@/%@ failed: %@", pair[0], pair[1], err.localizedDescription ?: @"unknown");
+		}
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"RBSAssertion exception: %@", ex.reason);
+	}
+}
+
+/* ---------- Presentation Binding ---------- */
+
+- (BOOL)bindPresenterForScene:(id)scene logicalSize:(CGSize)logicalSize ownedScene:(BOOL)owned errorOut:(NSString **)errOut
+{
+	@try {
+		id curSettings = ff_msg0(scene, "settings");
+		if (curSettings) {
+			if ([curSettings respondsToSelector:sel_registerName("frame")]) {
+				_savedOriginalFrame = ((CGRect (*)(id, SEL))objc_msgSend)(curSettings, sel_registerName("frame"));
+				_hadOriginalFrame = (_savedOriginalFrame.size.width > 50 && _savedOriginalFrame.size.height > 50);
+			}
+			if ([curSettings respondsToSelector:sel_registerName("safeAreaInsetsPortrait")]) {
+				_savedOriginalSafeArea = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(
+				    curSettings, sel_registerName("safeAreaInsetsPortrait"));
+				_hadOriginalSafeArea = YES;
+			}
+		}
+
+		_scene = scene;
+		_createdOwnScene = owned;
+		[self applySceneFrame:logicalSize restoreMode:NO];
+
+		id pm = ff_msg0(scene, "uiPresentationManager");
+		if (!pm) {
+			if (errOut) *errOut = @"FBScene.uiPresentationManager is nil";
+			return NO;
+		}
+
+		id presenter = nil;
+		SEL prioSel = sel_registerName("createPresenterWithIdentifier:priority:");
+		SEL baseSel = sel_registerName("createPresenterWithIdentifier:");
+		if ([pm respondsToSelector:prioSel]) {
+			presenter = ((id (*)(id, SEL, id, NSInteger))objc_msgSend)(pm, prioSel, _presenterID, 1000);
+		} else if ([pm respondsToSelector:baseSel]) {
+			presenter = ((id (*)(id, SEL, id))objc_msgSend)(pm, baseSel, _presenterID);
+		}
+		if (!presenter) {
+			if (errOut) *errOut = @"createPresenterWithIdentifier returned nil";
+			return NO;
+		}
+
+		SEL modSel = sel_registerName("modifyPresentationContext:");
+		if ([presenter respondsToSelector:modSel]) {
+			void (^ctxBlk)(id) = ^(id ctx) {
+				SEL styleSel = sel_registerName("setAppearanceStyle:");
+				if ([ctx respondsToSelector:styleSel]) {
+					((void (*)(id, SEL, NSUInteger))objc_msgSend)(ctx, styleSel, 2); /* Live */
+				}
+				SEL clipSel = sel_registerName("setClippingDisabled:");
+				if ([ctx respondsToSelector:clipSel]) {
+					((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, clipSel, NO);
+				}
+				SEL bgSel = sel_registerName("setBackgroundColorWhileHosting:");
+				if ([ctx respondsToSelector:bgSel]) {
+					((void (*)(id, SEL, id))objc_msgSend)(ctx, bgSel, UIColor.clearColor);
+				}
+			};
+			((void (*)(id, SEL, id))objc_msgSend)(presenter, modSel, ctxBlk);
+		}
+
+		SEL actSel = sel_registerName("activate");
+		if ([presenter respondsToSelector:actSel]) {
+			((void (*)(id, SEL))objc_msgSend)(presenter, actSel);
+		}
+
+		UIView *pv = ff_msg0(presenter, "presentationView");
+		if (![pv isKindOfClass:[UIView class]]) {
+			if (errOut) *errOut = @"UIScenePresenter.presentationView unavailable";
+			return NO;
+		}
+
+		_presenter = presenter;
+		_presentationView = pv;
+		_isHostingLiveScene = YES;
+		[self attachSceneObserver:scene];
+		[self acquireKeepAliveForScene:scene];
+		hk_freeform_log(@"Bound live FBScene presenter for %@ (owned=%d, %.0fx%.0f)",
+		    _bundleID, owned ? 1 : 0, logicalSize.width, logicalSize.height);
+		return YES;
+	} @catch (NSException *ex) {
+		if (errOut) *errOut = [NSString stringWithFormat:@"Exception: %@", ex.reason];
+		hk_freeform_log(@"bindPresenter exception for %@: %@", _bundleID, ex.reason);
+		return NO;
+	}
+}
+
+- (void)attachWithLogicalSize:(CGSize)logicalSize completion:(void (^)(BOOL live, NSString *status))completion
+{
+	if (_invalidated) {
+		if (completion) completion(NO, @"Session invalidated");
+		return;
+	}
+	hk_freeform_log(@"attachWithLogicalSize: %@ (%.0fx%.0f)", _bundleID, logicalSize.width, logicalSize.height);
+
+	/* Strategy 1: Attach to already-existing FBScene */
+	id sc = [self findExistingSceneForBundleID:_bundleID];
+	if (sc) {
+		NSString *err = nil;
+		if ([self bindPresenterForScene:sc logicalSize:logicalSize ownedScene:NO errorOut:&err]) {
+			_statusText = @"Live FBScene (existing)";
+			if (completion) completion(YES, _statusText);
+			return;
+		}
+		hk_freeform_log(@"Existing scene bind failed for %@: %@", _bundleID, err);
+	}
+
+	/* Strategy 2: Headless process launch + dedicated FBScene creation (no fullscreen hijack!) */
+	BOOL headlessOK = [self launchHeadlessProcessForBundleID:_bundleID];
+	if (headlessOK) {
+		id created = [self tryCreateSceneForBundleID:_bundleID logicalSize:logicalSize];
+		if (created) {
+			NSString *err = nil;
+			if ([self bindPresenterForScene:created logicalSize:logicalSize ownedScene:YES errorOut:&err]) {
+				_statusText = @"Live FBScene (headless)";
+				if (completion) completion(YES, _statusText);
+				return;
+			}
+		}
+	}
+
+	/* Strategy 3: Retry locating/creating scene after brief process startup settle (0.40s) */
+	__weak HKFreeformSceneSession *me = self;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.40 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		HKFreeformSceneSession *s = me;
+		if (!s || s->_invalidated) return;
+		id sc2 = [s findExistingSceneForBundleID:s->_bundleID];
+		BOOL owned = NO;
+		if (!sc2) {
+			sc2 = [s tryCreateSceneForBundleID:s->_bundleID logicalSize:logicalSize];
+			owned = (sc2 != nil);
+		}
+		NSString *err = nil;
+		if (sc2 && [s bindPresenterForScene:sc2 logicalSize:logicalSize ownedScene:owned errorOut:&err]) {
+			s->_statusText = owned ? @"Live FBScene (headless-delayed)" : @"Live FBScene (settled)";
+			if (completion) completion(YES, s->_statusText);
+			return;
+		}
+		s->_statusText = err ?: @"No FBScene found (inspect Phase 0 Probe Log)";
+		hk_freeform_log(@"Attach fallback for %@: %@", s->_bundleID, s->_statusText);
+		if (completion) completion(NO, s->_statusText);
+	});
+}
+
+- (void)updateLogicalSize:(CGSize)logicalSize
+{
+	if (!_invalidated && _scene) {
+		[self applySceneFrame:logicalSize restoreMode:NO];
+	}
+}
+
+/* ---------- Keyboard Focus Routing ---------- */
+
+- (void)acquireKeyboardFocus
+{
+	if (_invalidated || !_scene) return;
+	[self releaseKeyboardFocus];
+
+	@try {
+		Class mgrCls  = objc_getClass("BKSHIDEventDeliveryManager");
+		Class predCls = objc_getClass("BKSHIDEventDeferringPredicate");
+		Class tgtCls  = objc_getClass("BKSHIDEventDeferringTarget");
+		Class envCls  = objc_getClass("BKSHIDEventDeferringEnvironment");
+		Class tokCls  = objc_getClass("BKSHIDEventDeferringToken");
+		if (!mgrCls || !predCls || !tgtCls || !envCls) return;
+
+		id mgr = ff_msg0(mgrCls, "sharedInstance");
+		SEL deferSel = sel_registerName("deferEventsMatchingPredicate:toTarget:withReason:");
+		if (!mgr || ![mgr respondsToSelector:deferSel]) return;
+
+		id proc = ff_msg0(_scene, "clientProcess");
+		SEL pidSel = sel_registerName("pid");
+		if (!proc || ![proc respondsToSelector:pidSel]) return;
+		pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(proc, pidSel);
+		if (pid <= 0) return;
+
+		id env = ff_msg0(envCls, "keyboardFocusEnvironment");
+		if (!env) return;
+
+		id pred = [predCls new];
+		ff_msg1(pred, "setEnvironment:", env);
+
+		id target = [tgtCls new];
+		SEL setPidSel = sel_registerName("setPid:");
+		if ([target respondsToSelector:setPidSel]) {
+			((void (*)(id, SEL, pid_t))objc_msgSend)(target, setPidSel, pid);
+		}
+		id sceneToken = ff_msg0(_scene, "identityToken");
+		NSString *tokenStr = ff_msg0(sceneToken, "stringRepresentation");
+		if (tokCls && tokenStr.length > 0 && [tokCls respondsToSelector:sel_registerName("tokenForString:")]) {
+			id bksTok = ff_msg1(tokCls, "tokenForString:", tokenStr);
+			if (bksTok) {
+				ff_msg1(target, "setToken:", bksTok);
+			}
+		}
+
+		_kbDeferRule = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
+		    mgr, deferSel, pred, target, @"HyperIOS-FreeformKeyboardFocus");
+		hk_freeform_log(@"Keyboard defer acquired for %@ (pid=%d): %@", _bundleID, (int)pid, _kbDeferRule ? @"OK" : @"nil");
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"acquireKeyboardFocus exception: %@", ex.reason);
+	}
+}
+
+- (void)releaseKeyboardFocus
+{
+	if (_kbDeferRule) {
+		@try {
+			SEL invSel = sel_registerName("invalidate");
+			if ([_kbDeferRule respondsToSelector:invSel]) {
+				((void (*)(id, SEL))objc_msgSend)(_kbDeferRule, invSel);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+		_kbDeferRule = nil;
+	}
+}
+
+/* ---------- Fullscreen Handoff & Teardown ---------- */
+
+- (void)promoteToFullscreen
+{
+	NSString *bid = [_bundleID copy];
+	CGRect restore = _hadOriginalFrame ? _savedOriginalFrame : UIScreen.mainScreen.bounds;
+	[self detachSceneObserver];
+	if (_scene && !_createdOwnScene) {
+		[self applySceneFrame:restore.size restoreMode:YES];
+	}
+	[self invalidate];
+	[self openAppViaWorkspace:bid];
+	hk_freeform_log(@"Promoted %@ back to fullscreen (%.0fx%.0f)", bid, restore.size.width, restore.size.height);
+}
+
+- (void)invalidate
+{
+	if (_invalidated) return;
+	_invalidated = YES;
+
+	[self detachSceneObserver];
+	[self releaseKeyboardFocus];
+
+	if (_presenter) {
+		@try {
+			SEL deactSel = sel_registerName("deactivate");
+			if ([_presenter respondsToSelector:deactSel]) {
+				((void (*)(id, SEL))objc_msgSend)(_presenter, deactSel);
+			}
+			SEL invSel = sel_registerName("invalidate");
+			if ([_presenter respondsToSelector:invSel]) {
+				((void (*)(id, SEL))objc_msgSend)(_presenter, invSel);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+		_presenter = nil;
+	}
+
+	if (_createdOwnScene && _scene) {
+		@try {
+			Class mgrCls = objc_getClass("FBSceneManager");
+			id mgr = ff_msg0(mgrCls, "sharedInstance");
+			NSString *ident = ff_msg0(_scene, "identifier");
+			SEL destroySel = sel_registerName("destroyScene:withTransitionContext:");
+			if (mgr && ident && [mgr respondsToSelector:destroySel]) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(mgr, destroySel, ident, nil);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+
+	for (id assertion in @[ _keepAliveAssertion ?: NSNull.null, _launchAssertion ?: NSNull.null ]) {
+		if (assertion == NSNull.null) continue;
+		@try {
+			SEL invSel = sel_registerName("invalidate");
+			if ([assertion respondsToSelector:invSel]) {
+				((void (*)(id, SEL))objc_msgSend)(assertion, invSel);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+	}
+	_keepAliveAssertion = nil;
+	_launchAssertion = nil;
+
+	[_presentationView removeFromSuperview];
+	_presentationView = nil;
+	_scene = nil;
+	_isHostingLiveScene = NO;
+}
+@end

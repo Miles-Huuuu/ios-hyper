@@ -55,9 +55,9 @@
  * SCMI_MAIN_KHZ by their busiest core's load (at SCMI_MAIN_JUMP percent busy straight to the top), less 200 MHz a step of
  * the thermal guard. Boot-arg scmi_main=0: left at the level found, as before; scmi_main=KHZ: another most.
  */
-/* (2026-12-31, r78 smooth+cool) 2.50 GHz cap (123k power) with 75% jump & 1.75x headroom (eliminates <80% deadzone). */
-#define SCMI_MAIN_KHZ     2496000
-#define SCMI_MAIN_JUMP    75
+/* (2026-12-31, r89 perf) Restore 3.03 GHz / 60% jump (matches jiuyan/main; r78 2.50 GHz/75% throttled compositor & app cold start); thermal guard still steps down. */
+#define SCMI_MAIN_KHZ     3033600
+#define SCMI_MAIN_JUMP    60
 static uint32_t scmi_limit_top[SCMI_DOMAINS_MAX];       /* each domain's limits' top, as found */
 static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
 /*
@@ -69,9 +69,9 @@ static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
  * (2026-12-30) Through the fast channel, where the firmware does take a level, the ceiling is the highest level asked for,
  * SCMI_PRIME_FC_MAX_KHZ: 3.65 GHz costs half the power of the top's 4.61 GHz. 0: the top.
  */
-/* (2026-12-31, r76 thermal) 2.88 GHz FC cap (229k power vs 3.65G's 371k = -38% heat) keeps prime cores from 90.7C parking; scmi_prime_max= overrides. */
+/* (2026-12-31, r89 perf) Restore 3.65 GHz FC cap (matches jiuyan/main; half power of 4.61 GHz while preventing heavy launch stalls); scmi_prime_max= overrides. */
 #define SCMI_PRIME_LIMIT_KHZ    3129600
-#define SCMI_PRIME_FC_MAX_KHZ   2880000
+#define SCMI_PRIME_FC_MAX_KHZ   3648000
 static uint32_t scmi_prime_limit_khz = SCMI_PRIME_LIMIT_KHZ;
 static uint32_t scmi_limit_now[SCMI_DOMAINS_MAX];       /* the range's top as we last set it (0: never set) */
 static uint32_t scmi_limit_floor[SCMI_DOMAINS_MAX];     /* the range's bottom, as found */

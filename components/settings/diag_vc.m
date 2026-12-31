@@ -20,7 +20,10 @@ extern char **environ;
 @implementation HKDiagController {
 	BOOL _zh;
 	BOOL _loadedOnce;
-	UISegmentedControl *_secSeg;
+	UIScrollView *_catScroll;
+	NSArray<UIButton *> *_catBtns;
+	NSArray<NSString *> *_catKeys;
+	NSInteger _selectedCat;
 	UILabel *_hintLabel;
 	UITextView *_textView;
 	UIButton *_refreshBtn;
@@ -64,16 +67,54 @@ extern char **environ;
 		[root.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-12],
 	]];
 
-	_secSeg = [[UISegmentedControl alloc] initWithItems:@[
+	_catKeys = @[ @"full", @"all", @"wifi", @"bt", @"perf", @"freeform", @"carplay", @"fp", @"ir", @"net" ];
+	NSArray<NSString *> *catTitles = @[
 		[self t:@"完整日志" en:@"Full"],
 		[self t:@"摘要" en:@"Summary"],
+		[self t:@"Wi-Fi" en:@"Wi-Fi"],
+		[self t:@"蓝牙耳机" en:@"BT/Audio"],
+		[self t:@"性能卡顿" en:@"Perf/GPU"],
+		[self t:@"小窗交互" en:@"Freeform"],
+		[self t:@"CarPlay/隔空" en:@"CarPlay"],
 		[self t:@"指纹" en:@"FP"],
 		[self t:@"红外" en:@"IR"],
-		[self t:@"2FA/网络" en:@"2FA/Net"],
+		[self t:@"2FA/商店" en:@"2FA/Store"],
+	];
+	_selectedCat = 0;
+
+	_catScroll = [UIScrollView new];
+	_catScroll.showsHorizontalScrollIndicator = NO;
+	_catScroll.alwaysBounceHorizontal = YES;
+	[_catScroll.heightAnchor constraintEqualToConstant:36].active = YES;
+
+	UIStackView *catStack = [UIStackView new];
+	catStack.axis = UILayoutConstraintAxisHorizontal;
+	catStack.spacing = 8;
+	catStack.translatesAutoresizingMaskIntoConstraints = NO;
+	[_catScroll addSubview:catStack];
+	[NSLayoutConstraint activateConstraints:@[
+		[catStack.topAnchor constraintEqualToAnchor:_catScroll.contentLayoutGuide.topAnchor],
+		[catStack.bottomAnchor constraintEqualToAnchor:_catScroll.contentLayoutGuide.bottomAnchor],
+		[catStack.leadingAnchor constraintEqualToAnchor:_catScroll.contentLayoutGuide.leadingAnchor],
+		[catStack.trailingAnchor constraintEqualToAnchor:_catScroll.contentLayoutGuide.trailingAnchor],
+		[catStack.heightAnchor constraintEqualToAnchor:_catScroll.frameLayoutGuide.heightAnchor],
 	]];
-	_secSeg.selectedSegmentIndex = 0;
-	[_secSeg addTarget:self action:@selector(onRefresh) forControlEvents:UIControlEventValueChanged];
-	[root addArrangedSubview:_secSeg];
+
+	NSMutableArray<UIButton *> *btns = [NSMutableArray arrayWithCapacity:catTitles.count];
+	for (NSUInteger i = 0; i < catTitles.count; i++) {
+		UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+		b.tag = (NSInteger)i;
+		[b setTitle:catTitles[i] forState:UIControlStateNormal];
+		b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+		b.layer.cornerRadius = 15;
+		b.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
+		[b addTarget:self action:@selector(onSelectCategory:) forControlEvents:UIControlEventTouchUpInside];
+		[catStack addArrangedSubview:b];
+		[btns addObject:b];
+	}
+	_catBtns = btns;
+	[self updateCategoryPills];
+	[root addArrangedSubview:_catScroll];
 
 	UIStackView *btnRow = [UIStackView new];
 	btnRow.axis = UILayoutConstraintAxisHorizontal;
@@ -134,16 +175,37 @@ extern char **environ;
 	return b;
 }
 
+- (void)updateCategoryPills
+{
+	for (NSUInteger i = 0; i < _catBtns.count; i++) {
+		UIButton *b = _catBtns[i];
+		BOOL sel = ((NSInteger)i == _selectedCat);
+		b.backgroundColor = sel ? UIColor.systemBlueColor : UIColor.secondarySystemGroupedBackgroundColor;
+		[b setTitleColor:(sel ? UIColor.whiteColor : UIColor.labelColor) forState:UIControlStateNormal];
+	}
+}
+
+- (void)setCategoryButtonsEnabled:(BOOL)enabled
+{
+	for (UIButton *b in _catBtns) {
+		b.enabled = enabled;
+	}
+}
+
+- (void)onSelectCategory:(UIButton *)sender
+{
+	_selectedCat = sender.tag;
+	[self updateCategoryPills];
+	[_catScroll scrollRectToVisible:CGRectInset(sender.frame, -16, 0) animated:YES];
+	[self onRefresh];
+}
+
 - (NSString *)sectionArg
 {
-	switch (_secSeg.selectedSegmentIndex) {
-	case 0: return @"full";
-	case 1: return @"all";
-	case 2: return @"fp";
-	case 3: return @"ir";
-	case 4: return @"net";
-	default: return @"full";
+	if (_selectedCat >= 0 && (NSUInteger)_selectedCat < _catKeys.count) {
+		return _catKeys[(NSUInteger)_selectedCat];
 	}
+	return @"full";
 }
 
 - (void)onRefresh
@@ -179,8 +241,8 @@ extern char **environ;
 					  en:[NSString stringWithFormat:@"Full log is %.1f KB (%s; showing last 64 KB). Tap Copy or Share for the complete .txt.", fsz / 1024.0, fullURL.lastPathComponent.UTF8String ?: ""]]];
 				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
 			} else {
-				s->_hintLabel.text = [s t:@"当前为精简摘要并已同步至 boot_b 离线日志（含 App Store/指纹/Iris4 诊断）；点「分享导出」生成带时间戳的 .txt。"
-				                       en:@"Showing summary (mirrored to boot_b, incl. App Store/FP/Iris4). Tap Share to export a timestamped .txt."];
+				s->_hintLabel.text = [s t:@"横向滑动上方标签可按模块精准导出（Wi-Fi/蓝牙/性能/小窗/CarPlay/指纹/红外/2FA），点击「分享导出」生成对应分类 .txt。"
+				                       en:@"Swipe category pills above to export focused module logs (Wi-Fi/BT/Perf/Freeform/CarPlay/FP/IR/2FA). Tap Share for a timestamped .txt."];
 				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
 			}
 		});
@@ -191,7 +253,7 @@ extern char **environ;
 {
 	_refreshBtn.enabled = NO;
 	_reprobeFpBtn.enabled = NO;
-	_secSeg.enabled = NO;
+	[self setCategoryButtonsEnabled:NO];
 	_hintLabel.text = [self t:@"正在重测指纹（约 3~5 秒）…" en:@"Reprobing fingerprint (~3–5 s)..."];
 	_hintLabel.textColor = UIColor.secondaryLabelColor;
 	_textView.text = [self t:@"正在重测指纹（约 3~5 秒）…" en:@"Reprobing fingerprint (~3–5 s)..."];
@@ -214,7 +276,7 @@ extern char **environ;
 			if (!s) return;
 			s->_refreshBtn.enabled = YES;
 			s->_reprobeFpBtn.enabled = YES;
-			s->_secSeg.enabled = YES;
+			[s setCategoryButtonsEnabled:YES];
 			s->_lastWasFull = NO;
 			s->_lastExportFileURL = exportURL;
 			s->_lastOutput = out ?: @"";

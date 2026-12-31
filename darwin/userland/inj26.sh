@@ -82,7 +82,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-sileotrace.dylib -o "$O/lib
 # Installer 1.0; its daemon /hakios/bin/installerd is built by root26-darwin.sh)
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-installer.dylib -framework Foundation -framework UIKit -framework QuartzCore -lz -lobjc -o "$O/libhakios-installer.dylib" "$RN/../components/installer/sb_installer.m"
 # tweaks' settings panes in Settings: a "Tweaks" row under iOS 27's SwiftUI root list (components/settings/tweak_prefs.m, 11-24)
-$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -I"$RN/../include" -I"$RN/../components/ir" -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/settings/ir_remote_vc.m" "$RN/../components/settings/diag_vc.m" "$RN/../components/settings/recordings_vc.m" "$RN/../components/power/battery_health.m"
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-tweakprefs.dylib -I"$RN/../include" -I"$RN/../components/ir" -I"$RN/../components/freeform" -framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc -o "$O/libhakios-tweakprefs.dylib" "$RN/../components/settings/tweak_prefs.m" "$RN/../components/settings/ir_remote_vc.m" "$RN/../components/settings/diag_vc.m" "$RN/../components/settings/recordings_vc.m" "$RN/../components/settings/freeform_vc.m" "$RN/../components/power/battery_health.m"
 # iOS 27's Apple Intelligence look around today's Siri, on unless siri_look=0 (components/siri/siri_look.m, siri_look_settings.m). The
 # second one names two functions that only Settings has, so they are looked up when it loads
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirilook.dylib -framework Foundation -lobjc -o "$O/libhakios-sirilook.dylib" "$RN/../components/siri/siri_look.m"
@@ -259,6 +259,15 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-sirittsd.dylib \
 $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib -I"$RN/../include" -I"$RN/../components/edgeback" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
 	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m" "$RN/../components/edgeback/edge_tools.m"
+# Flyme-style Floating Window & bottom-corner Fan Dock (components/freeform; Settings > Xiaomi > 小窗, off unless turned on)
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-freeform.dylib -I"$RN/../components/freeform" \
+	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
+	-o "$O/libhakios-freeform.dylib" \
+	"$RN/../components/freeform/freeform_probe.m" \
+	"$RN/../components/freeform/freeform_corner.m" \
+	"$RN/../components/freeform/freeform_scene.m" \
+	"$RN/../components/freeform/freeform_window.m" \
+	"$RN/../components/freeform/freeform_main.m"
 # Swift's timers at the phone's own clock (24 MHz is a constant in them: components/clock/swift_clock.c)
 $DYN -Wall -Wextra -dynamiclib -install_name /hakios/lib/libhakios-clock.dylib -o "$O/libhakios-clock.dylib" \
 	"$RN/../components/clock/swift_clock.c"

@@ -240,6 +240,339 @@ print_matching_lines(FILE *out, const char *buf, const char *const *pats, size_t
 	free(lens);
 }
 
+static char *
+capture_boot_log_buf(size_t *out_len)
+{
+	if (out_len) {
+		*out_len = 0;
+	}
+	size_t sz = 0;
+	if (sysctlbyname("kern.hakios.boot_log", NULL, &sz, NULL, 0) != 0 || sz == 0) {
+		return NULL;
+	}
+	size_t cap = sz + 65536u;
+	if (cap > 2u * 1024u * 1024u) {
+		cap = 2u * 1024u * 1024u;
+	}
+	char *buf = malloc(cap);
+	if (!buf) {
+		return NULL;
+	}
+	size_t got = cap - 1u;
+	if (sysctlbyname("kern.hakios.boot_log", buf, &got, NULL, 0) != 0) {
+		free(buf);
+		return NULL;
+	}
+	/* Replace embedded NULs with spaces so string scanning never truncates early. */
+	while (got > 0 && buf[got - 1u] == '\0') {
+		got--;
+	}
+	for (size_t i = 0; i < got; i++) {
+		if (buf[i] == '\0') {
+			buf[i] = ' ';
+		}
+	}
+	buf[got] = '\0';
+	if (out_len) {
+		*out_len = got;
+	}
+	return buf;
+}
+
+static void
+print_filtered_lines(FILE *out, const char *buf, const char *src_name,
+                     const char *const *pats, size_t npats,
+                     const char *const *excls, size_t nexcls,
+                     size_t max_lines)
+{
+	if (!buf || !*buf) {
+		fprintf(out, "  (%s unavailable or empty)\n", src_name ? src_name : "log");
+		return;
+	}
+	size_t cap = 128;
+	size_t cnt = 0;
+	const char **starts = malloc(cap * sizeof(char *));
+	size_t *lens = malloc(cap * sizeof(size_t));
+	if (!starts || !lens) {
+		free(starts);
+		free(lens);
+		return;
+	}
+	const char *p = buf;
+	while (*p) {
+		const char *nl = strchr(p, '\n');
+		size_t ll = nl ? (size_t)(nl - p) : strlen(p);
+		if (ll > 0) {
+			char tmp[1024];
+			size_t cl = ll < sizeof(tmp) - 1 ? ll : sizeof(tmp) - 1;
+			memcpy(tmp, p, cl);
+			tmp[cl] = '\0';
+			if (match_any_ci(tmp, pats, npats) &&
+			    (nexcls == 0 || !match_any_ci(tmp, excls, nexcls))) {
+				if (cnt == cap) {
+					cap *= 2;
+					const char **ns = realloc(starts, cap * sizeof(char *));
+					size_t *nlens = realloc(lens, cap * sizeof(size_t));
+					if (!ns || !nlens) {
+						free(ns ? ns : starts);
+						free(nlens ? nlens : lens);
+						return;
+					}
+					starts = ns;
+					lens = nlens;
+				}
+				starts[cnt] = p;
+				lens[cnt] = ll;
+				cnt++;
+			}
+		}
+		if (!nl) {
+			break;
+		}
+		p = nl + 1;
+	}
+	if (cnt == 0) {
+		fprintf(out, "  (no matching lines in %s)\n", src_name ? src_name : "log");
+	} else {
+		size_t start = cnt > max_lines ? cnt - max_lines : 0;
+		if (start > 0) {
+			fprintf(out, "  ... (%zu earlier lines omitted, showing last %zu of %zu from %s)\n",
+			        start, cnt - start, cnt, src_name ? src_name : "log");
+		} else {
+			fprintf(out, "  (%zu matching lines from %s)\n", cnt, src_name ? src_name : "log");
+		}
+		for (size_t i = start; i < cnt; i++) {
+			fprintf(out, "  %.*s\n", (int)lens[i], starts[i]);
+		}
+	}
+	free(starts);
+	free(lens);
+}
+
+static void
+check_iface_info(FILE *out, const char *ifname)
+{
+	struct ifaddrs *ifa = NULL;
+	if (getifaddrs(&ifa) != 0 || !ifa) {
+		fprintf(out, "  %s: getifaddrs failed\n", ifname);
+		return;
+	}
+	bool seen = false;
+	for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+		if (!p->ifa_name || strcmp(p->ifa_name, ifname) != 0) {
+			continue;
+		}
+		if (!seen) {
+			fprintf(out, "  %s: flags=%#x (%s%s)\n",
+			        ifname, p->ifa_flags,
+			        (p->ifa_flags & IFF_UP) ? "UP" : "DOWN",
+			        (p->ifa_flags & IFF_RUNNING) ? ",RUNNING" : "");
+			seen = true;
+		}
+		if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET) {
+			char ip[INET_ADDRSTRLEN];
+			struct sockaddr_in *s4 = (struct sockaddr_in *)p->ifa_addr;
+			if (inet_ntop(AF_INET, &s4->sin_addr, ip, sizeof(ip))) {
+				fprintf(out, "    inet %s\n", ip);
+			}
+		} else if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET6) {
+			char ip[INET6_ADDRSTRLEN];
+			struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)p->ifa_addr;
+			if (inet_ntop(AF_INET6, &s6->sin6_addr, ip, sizeof(ip))) {
+				fprintf(out, "    inet6 %s\n", ip);
+			}
+		}
+	}
+	if (!seen) {
+		fprintf(out, "  %s: interface not present\n", ifname);
+	}
+	freeifaddrs(ifa);
+}
+
+static void
+check_processes_list(FILE *out, const char *const *targets, size_t ntargets)
+{
+	int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+	size_t sz = 0;
+	if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) {
+		fprintf(out, "  processes: sysctl KERN_PROC_ALL failed\n");
+		return;
+	}
+	sz += sz / 8 + 4096;
+	struct kinfo_proc *procs = malloc(sz);
+	if (!procs) {
+		return;
+	}
+	if (sysctl(mib, 4, procs, &sz, NULL, 0) != 0) {
+		free(procs);
+		fprintf(out, "  processes: sysctl read failed\n");
+		return;
+	}
+	size_t count = sz / sizeof(struct kinfo_proc);
+	fprintf(out, "  daemons:\n");
+	int found = 0;
+	for (size_t i = 0; i < count; i++) {
+		const char *comm = procs[i].kp_proc.p_comm;
+		for (size_t t = 0; t < ntargets; t++) {
+			if (strncmp(comm, targets[t], MAXCOMLEN) == 0) {
+				fprintf(out, "    pid=%-6d %s\n", (int)procs[i].kp_proc.p_pid, comm);
+				found++;
+				break;
+			}
+		}
+	}
+	if (!found) {
+		fprintf(out, "    (none of target daemons running)\n");
+	}
+	free(procs);
+}
+
+static void check_awdl_iface(FILE *out);
+static void dump_full_telemetry_header(FILE *out);
+
+static void
+dump_wifi_section(FILE *out, const char *logbuf, const char *src_name)
+{
+	static const char *const wifi_procs[] = { "wifid", "wifip2pd", "configd", "locationd" };
+	static const char *const wifi_pats[] = {
+		"nw: pk:", "apple80211:", "wifi:", "wifid", "WiFiDeviceClient",
+		"HakiosWLAN", "pcie: the radio", "en0 link"
+	};
+	static const char *const wifi_excls[] = {
+		"WMI scan channel", "WMI channel ", "WMI real scan", "WMI 5GHz first",
+		"RX returned", "RX to iOS", "RX group-key", "speed [", "speed2:",
+		"RX drops", "RX last drop", "awdl_rx", "awdl_miss"
+	};
+	char sbuf[2048];
+	size_t sz;
+	int iv = -1;
+	unsigned uv = 0;
+
+	fprintf(out, "[Wi-Fi / Link-Loss / Auto-Join]\n");
+	check_iface_info(out, "en0");
+	check_processes_list(out, wifi_procs, sizeof(wifi_procs) / sizeof(wifi_procs[0]));
+
+	memset(sbuf, 0, sizeof(sbuf));
+	sz = sizeof(sbuf) - 1u;
+	if (sysctlbyname("hw.hakios_wifi_country", sbuf, &sz, NULL, 0) == 0) {
+		fprintf(out, "  wifi_country: %s", sbuf);
+	}
+	sz = sizeof(iv);
+	if (sysctlbyname("hw.hakios_wifi_maxbw", &iv, &sz, NULL, 0) == 0) {
+		fprintf(out, " | maxbw=%d", iv);
+	}
+	sz = sizeof(iv);
+	if (sysctlbyname("hw.hakios_wifi_power_save", &iv, &sz, NULL, 0) == 0) {
+		fprintf(out, " | ps=%d", iv);
+	}
+	sz = sizeof(uv);
+	if (sysctlbyname("hw.hakios_wifi_keepalive_s", &uv, &sz, NULL, 0) == 0) {
+		fprintf(out, " | keepalive=%us", uv);
+	}
+	fprintf(out, "\n");
+
+	memset(sbuf, 0, sizeof(sbuf));
+	sz = sizeof(sbuf) - 1u;
+	if (sysctlbyname("kern.hakios.wifi_diag", sbuf, &sz, NULL, 0) == 0 && sbuf[0]) {
+		fprintf(out, "-- kern.hakios.wifi_diag --\n%s", sbuf);
+		if (sbuf[strlen(sbuf) - 1u] != '\n') {
+			fputc('\n', out);
+		}
+	}
+	fprintf(out, "-- Wi-Fi event timeline (filtered, scan-channel noise stripped) --\n");
+	print_filtered_lines(out, logbuf, src_name,
+	    wifi_pats, sizeof(wifi_pats) / sizeof(wifi_pats[0]),
+	    wifi_excls, sizeof(wifi_excls) / sizeof(wifi_excls[0]), 400);
+	fprintf(out, "\n");
+}
+
+static void
+dump_bt_section(FILE *out, const char *logbuf, const char *src_name)
+{
+	static const char *const bt_procs[] = {
+		"bluetoothd", "BTAvrcp", "audiomxd", "audioaccessoryd",
+		"sharingd", "accessoryd", "mediaserverd", "coreaudiod"
+	};
+	static const char *const bt_pats[] = {
+		"bt:", "bluetooth", "airpods", "audioaccessory", "avrcp",
+		"a2dp", "hfp", "sco", "audiomxd", "sharingd", "accessoryd",
+		"has no keys", "hid_devices", "libhakios-bt", "libhakios-airpods"
+	};
+
+	fprintf(out, "[Bluetooth / AirPods / Audio]\n");
+	check_processes_list(out, bt_procs, sizeof(bt_procs) / sizeof(bt_procs[0]));
+	fprintf(out, "-- Bluetooth & AirPods log lines --\n");
+	print_filtered_lines(out, logbuf, src_name,
+	    bt_pats, sizeof(bt_pats) / sizeof(bt_pats[0]), NULL, 0, 300);
+	fprintf(out, "\n");
+}
+
+static void
+dump_perf_section(FILE *out, const char *logbuf, const char *src_name)
+{
+	static const char *const perf_pats[] = {
+		"HakiosMetal", "dgpu:", "MiniIOMobileFramebuffer", "cputop:",
+		"thermal:", "tl: h", "scmi", "SMMU", "nmv2", "dd: showing",
+		"Aweme", "render pipeline", "preemption", "guard", "ramfs", "ufs"
+	};
+	static const char *const perf_excls[] = {
+		"the last swap", "of those us", "hakios-iconagent"
+	};
+
+	fprintf(out, "[Performance / GPU / Thermal / Framebuffer]\n");
+	dump_full_telemetry_header(out);
+	fprintf(out, "-- Performance & stutter log lines --\n");
+	print_filtered_lines(out, logbuf, src_name,
+	    perf_pats, sizeof(perf_pats) / sizeof(perf_pats[0]),
+	    perf_excls, sizeof(perf_excls) / sizeof(perf_excls[0]), 350);
+	fprintf(out, "\n");
+}
+
+static void
+dump_freeform_section(FILE *out, const char *logbuf, const char *src_name)
+{
+	static const char *const ff_procs[] = { "SpringBoard", "backboardd", "Preferences" };
+	static const char *const ff_pats[] = {
+		"freeform", "edgeback", "rear-cc", "front app", "SpringBoard",
+		"backboardd", "syna-touch", "goodix", "buttons:"
+	};
+	static const char *const ff_excls[] = {
+		"hakios-iconagent", "MiniIOMobileFramebuffer"
+	};
+
+	fprintf(out, "[Floating Window / Touch / UI Interaction]\n");
+	fprintf(out, "  libhakios-freeform.dylib: %s\n",
+	    access("/hakios/lib/libhakios-freeform.dylib", R_OK) == 0 ? "present" : "MISSING");
+	fprintf(out, "  libhakios-edgeback.dylib: %s\n",
+	    access("/hakios/lib/libhakios-edgeback.dylib", R_OK) == 0 ? "present" : "MISSING");
+	check_processes_list(out, ff_procs, sizeof(ff_procs) / sizeof(ff_procs[0]));
+	fprintf(out, "-- Freeform / SpringBoard / Touch log lines --\n");
+	print_filtered_lines(out, logbuf, src_name,
+	    ff_pats, sizeof(ff_pats) / sizeof(ff_pats[0]),
+	    ff_excls, sizeof(ff_excls) / sizeof(ff_excls[0]), 300);
+	fprintf(out, "\n");
+}
+
+static void
+dump_carplay_section(FILE *out, const char *logbuf, const char *src_name)
+{
+	static const char *const cp_procs[] = {
+		"wifip2pd", "airplayd", "carkitd", "caraccessoryd", "accessoryd"
+	};
+	static const char *const cp_pats[] = {
+		"airplayd", "carkit", "carplay", "awdl", "wifip2p",
+		"accessoryd", "ExternalAccessory", "caraccessory", "mdns"
+	};
+
+	fprintf(out, "[CarPlay / AirDrop / AWDL]\n");
+	check_awdl_iface(out);
+	check_processes_list(out, cp_procs, sizeof(cp_procs) / sizeof(cp_procs[0]));
+	fprintf(out, "-- CarPlay & AWDL log lines --\n");
+	print_filtered_lines(out, logbuf, src_name,
+	    cp_pats, sizeof(cp_pats) / sizeof(cp_pats[0]), NULL, 0, 300);
+	fprintf(out, "\n");
+}
+
 static void
 check_anisetted_health(FILE *out, char *summary, size_t sum_cap)
 {
@@ -892,9 +1225,15 @@ main(int argc, char **argv)
 		return 0;
 	}
 
-	bool want_fp  = (strcmp(section, "all") == 0 || strcmp(section, "fp") == 0);
-	bool want_ir  = (strcmp(section, "all") == 0 || strcmp(section, "ir") == 0);
-	bool want_net = (strcmp(section, "all") == 0 || strcmp(section, "net") == 0);
+	bool want_all      = (strcmp(section, "all") == 0);
+	bool want_fp       = (want_all || strcmp(section, "fp") == 0);
+	bool want_ir       = (want_all || strcmp(section, "ir") == 0);
+	bool want_net      = (want_all || strcmp(section, "net") == 0);
+	bool want_wifi     = (strcmp(section, "wifi") == 0);
+	bool want_bt       = (strcmp(section, "bt") == 0);
+	bool want_perf     = (strcmp(section, "perf") == 0);
+	bool want_freeform = (strcmp(section, "freeform") == 0);
+	bool want_carplay  = (strcmp(section, "carplay") == 0);
 
 	time_t now = time(NULL);
 	struct tm tm_now;
@@ -912,10 +1251,36 @@ main(int argc, char **argv)
 	printf("bootargs: %s\n\n", bootargs);
 
 	size_t dlen = 0;
-	char *dmesg = capture_dmesg(&dlen);
+	char *dmesg = (want_fp || want_ir || want_net) ? capture_dmesg(&dlen) : NULL;
+	size_t bl_len = 0;
+	char *bootlog = (want_wifi || want_bt || want_perf || want_freeform || want_carplay)
+	    ? capture_boot_log_buf(&bl_len) : NULL;
+	const char *log_src = bootlog ? bootlog : dmesg;
+	const char *log_src_name = bootlog ? "kern.hakios.boot_log" : "dmesg";
+	if ((want_wifi || want_bt || want_perf || want_freeform || want_carplay) && !bootlog && !dmesg) {
+		dmesg = capture_dmesg(&dlen);
+		log_src = dmesg;
+		log_src_name = "dmesg";
+	}
 	char last_gfus[512] = {0};
 	char ir_sum[256] = {0};
 	char health_sum[192] = {0};
+
+	if (want_wifi) {
+		dump_wifi_section(stdout, log_src, log_src_name);
+	}
+	if (want_bt) {
+		dump_bt_section(stdout, log_src, log_src_name);
+	}
+	if (want_perf) {
+		dump_perf_section(stdout, log_src, log_src_name);
+	}
+	if (want_freeform) {
+		dump_freeform_section(stdout, log_src, log_src_name);
+	}
+	if (want_carplay) {
+		dump_carplay_section(stdout, log_src, log_src_name);
+	}
 
 	if (want_fp) {
 		static const char *const fp_summary_pat[] = { "gfus_summary" };
@@ -978,6 +1343,7 @@ main(int argc, char **argv)
 		}
 	}
 
+	free(bootlog);
 	free(dmesg);
 	return 0;
 }

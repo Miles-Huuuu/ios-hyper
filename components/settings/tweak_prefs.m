@@ -47,6 +47,7 @@
 #import "ir_remote_vc.h"
 #import "diag_vc.h"
 #import "recordings_vc.h"
+#import "freeform_vc.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -1631,7 +1632,7 @@ push_ours(UIViewController *from, UIViewController *page)
 
 // ---------- Xiaomi ----------
 
-typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartFrontAod, HKPartAccess, HKPartIR, HKPartJIT, HKPartDiag };
+typedef NS_ENUM(NSInteger, HKPart) { HKPartHyperOS, HKPartRear, HKPartCamera, HKPartFrontAod, HKPartAccess, HKPartFreeform, HKPartIR, HKPartJIT, HKPartDiag };
 
 static UIImage *
 xiaomi_tool_icon(UIColor *bg, NSString *symbolName)
@@ -1806,6 +1807,7 @@ jit_set(NSString *name, BOOL on)
 		if (rear_sysctl_get("hw.nx789j_edgeback_enable", -1) >= 0) {
 			[pages addObject:@(HKPartAccess)];
 		}
+		[pages addObject:@(HKPartFreeform)];
 		if (sysctlbyname("kern.hakios.jit_apps", NULL, &(size_t){ 0 }, NULL, 0) == 0) {
 			[pages addObject:@(HKPartJIT)];
 		}
@@ -1867,6 +1869,11 @@ jit_set(NSString *name, BOOL on)
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		break;
 	}
+	case HKPartFreeform:
+		cell.textLabel.text = _zh ? @"小窗" : @"Floating Window";
+		cell.imageView.image = xiaomi_tool_icon([UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:1], @"macwindow.on.rectangle");
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+		break;
 	case HKPartIR:
 		cell.textLabel.text = _zh ? @"红外遥控" : @"IR Remote";
 		cell.imageView.image = xiaomi_tool_icon([UIColor colorWithRed:0.96 green:0.46 blue:0.16 alpha:1], @"dot.radiowaves.left.and.right");
@@ -1904,6 +1911,9 @@ jit_set(NSString *name, BOOL on)
 		break;
 	case HKPartAccess:
 		push_ours(self, [[HKRearController alloc] initWithPage:HKAccess]);
+		break;
+	case HKPartFreeform:
+		push_ours(self, [[HKFreeformPrefsController alloc] initWithChinese:_zh]);
 		break;
 	case HKPartIR:
 		push_ours(self, [[HKIRRemoteController alloc] initWithChinese:_zh]);

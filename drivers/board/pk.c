@@ -1061,8 +1061,8 @@ pk_awdl_tx(const uint8_t *frame, size_t length, int token, uint64_t for_us)
 		q->token = token;
 		q->until = wifi_now(NULL) + for_us;
 		pk_awdl_count++;
-		if (length > 64) {
-			__atomic_store_n(&pk_awdl_data_until_us, wifi_now(NULL) + 10000000ULL, __ATOMIC_RELAXED);
+		if (token >= 0 && length >= 768) {
+			__atomic_store_n(&pk_awdl_data_until_us, wifi_now(NULL) + 5000000ULL, __ATOMIC_RELAXED);
 		}
 		r = 0;
 	} else {
@@ -1575,8 +1575,8 @@ wifi_awdl(void)
 			last_stamp = stamp;
 		}
 		pk_awdl_heard++;
-		if (wifi_rx.awdl_raw[k].bytes > 64u) {
-			__atomic_store_n(&pk_awdl_data_until_us, t + 10000000ULL, __ATOMIC_RELAXED);
+		if (wifi_rx.awdl_raw[k].bytes >= 768u) {
+			__atomic_store_n(&pk_awdl_data_until_us, t + 5000000ULL, __ATOMIC_RELAXED);
 		}
 		board_awdl_rx(d, awdl_air_length(d, wifi_rx.awdl_raw[k].bytes), high + stamp, stamp != 0, 0, 0);
 	}
@@ -2630,6 +2630,8 @@ wifi_connection_recover(int error)
 	    wifi_wlfw.error || wifi_host.poisoned || wifi_dma_health()) {
 		return error;
 	}
+	int report_error = (error == PeachMhiDeviceError && wifi_station.on_air_status == 0 && wifi_rsn.tx_action != 0)
+	    ? PeachMhiTimeout : error;
 	pk_note("connection failed %d, on-air status %u, station/RSN/action %u/%u/%u", error, wifi_station.on_air_status,
 	    wifi_station.phase, wifi_rsn.phase, wifi_rsn.tx_action);
 	peach_rsn_clear(&wifi_rsn);
@@ -2639,7 +2641,7 @@ wifi_connection_recover(int error)
 		return error;
 	}
 	wifi_net_state = PeachNetReady;
-	peach_net_status(&wifi_wmi, wifi_net_state, error);
+	peach_net_status(&wifi_wmi, wifi_net_state, report_error);
 	wifi_step = "waiting for a network to be chosen";
 	pk_note("the failed connection is retired; a new join may be asked");
 	return 0;
@@ -3193,8 +3195,9 @@ hakios_pk_start(void)
 			static uint64_t collapse_since_us, tx_dead_since_us, dead_rx_since_us, stall_since_us;
 			static uint64_t last_note_us;
 			static uint64_t last_rx_for_loss, prev_tx_acked, prev_tx_dropped;
-			static unsigned last_peer_stats_seen, weak_rssi_beats, collapse_beats, dead_rx_beats;
-			static unsigned peer_stall_beats, no_stats_beats, lqm_skip_beats;
+			static uint64_t tx_dead_drops, tx_dead_acks;
+			static unsigned last_peer_stats_seen, weak_rssi_beats, weak_above_beats, collapse_beats, dead_rx_beats;
+			static unsigned peer_stall_beats, no_stats_beats, lqm_skip_beats, tx_dead_quiet_beats;
 			static int last_lqm_rssi, last_note_rssi;
 			static bool fast_poll, last_note_fast;
 
@@ -3223,7 +3226,10 @@ hakios_pk_start(void)
 					    wifi_tx.acked - prev_tx_acked : 0;
 					uint64_t drop_delta = wifi_tx.dropped >= prev_tx_dropped ?
 					    wifi_tx.dropped - prev_tx_dropped : 0;
-					bool tx_dead = (ack_delta == 0 && drop_delta >= 2);
+					bool tx_dead = (ack_delta == 0 && drop_delta >= 2) ||
+					    (drop_delta >= 4 && drop_delta >= ack_delta * 4);
+					bool tx_healthy = (ack_delta >= 2 && drop_delta == 0) ||
+					    (ack_delta >= 4 && ack_delta >= drop_delta * 2);
 					const char *loss_reason = NULL;
 
 					last_stats_poll_us = now_us;
@@ -3232,9 +3238,11 @@ hakios_pk_start(void)
 						int rssi = (int)wifi_wmi.peer_rssi;
 						bool rate_collapsed = (rssi <= collapse_dbm && rssi >= -120 &&
 						    wifi_wmi.peer_tx_kbps > 0 && wifi_wmi.peer_tx_kbps <= collapse_kbps &&
-						    wifi_wmi.peer_rx_kbps <= collapse_kbps);
+						    wifi_wmi.peer_rx_kbps <= 6500);
 						bool low_rate = (rssi <= -72 && rssi >= -120 &&
 						    wifi_wmi.peer_tx_kbps > 0 && wifi_wmi.peer_tx_kbps <= 6500);
+						bool tx_severe = tx_dead ||
+						    (drop_delta > 0 && ack_delta == 0 && rssi <= -75 && rssi >= -120);
 						no_stats_beats = 0;
 						if (wifi_wmi.peer_stats != last_peer_stats_seen) {
 							last_peer_stats_seen = wifi_wmi.peer_stats;
@@ -3242,14 +3250,18 @@ hakios_pk_start(void)
 							dead_rx_since_us = 0;
 							peer_stall_beats = 0;
 							stall_since_us = 0;
-							fast_poll = (rssi >= -120 && rssi <= -75) || tx_dead || low_rate;
 							if (rssi <= loss_dbm && rssi >= -120) {
 								weak_rssi_beats++;
+								weak_above_beats = 0;
 								if (weak_since_us == 0) {
 									weak_since_us = now_us;
 								}
+							} else if (weak_since_us != 0 && rssi <= loss_dbm + 2 && rssi >= -120 &&
+							    ++weak_above_beats < 2) {
+								/* 2 dB / 1-beat hysteresis absorbs boundary jitter */
 							} else {
 								weak_rssi_beats = 0;
+								weak_above_beats = 0;
 								weak_since_us = 0;
 							}
 							if (rssi <= deep_dbm && rssi >= -120) {
@@ -3268,13 +3280,31 @@ hakios_pk_start(void)
 								collapse_beats = 0;
 								collapse_since_us = 0;
 							}
-							if (tx_dead || (drop_delta > 0 && ack_delta == 0 && rssi <= -75 && rssi >= -120)) {
+							if (tx_severe) {
 								if (tx_dead_since_us == 0) {
 									tx_dead_since_us = now_us;
+									tx_dead_drops = 0;
+									tx_dead_acks = 0;
 								}
-							} else {
-								tx_dead_since_us = 0;
+								tx_dead_drops += drop_delta;
+								tx_dead_acks += ack_delta;
+								tx_dead_quiet_beats = 0;
+							} else if (tx_dead_since_us != 0) {
+								tx_dead_drops += drop_delta;
+								tx_dead_acks += ack_delta;
+								if (drop_delta > 0) {
+									tx_dead_quiet_beats = 0;
+								}
+								if (tx_healthy ||
+								    (drop_delta == 0 && ack_delta == 0 && ++tx_dead_quiet_beats >= 3) ||
+								    (tx_dead_acks > 0 && tx_dead_drops < tx_dead_acks * 4)) {
+									tx_dead_since_us = 0;
+									tx_dead_drops = 0;
+									tx_dead_acks = 0;
+									tx_dead_quiet_beats = 0;
+								}
 							}
+							fast_poll = (rssi >= -120 && rssi <= -75) || tx_dead_since_us != 0 || low_rate;
 							pk_sync_current(now_us);
 							if (rssi >= -120 && rssi <= -10) {
 								int diff = rssi - last_lqm_rssi;
@@ -3304,9 +3334,28 @@ hakios_pk_start(void)
 									deep_since_us = now_us;
 								}
 							}
-							if (tx_dead || (drop_delta > 0 && ack_delta == 0 && rssi <= -75 && rssi >= -120)) {
+							if (tx_severe) {
 								if (tx_dead_since_us == 0) {
 									tx_dead_since_us = now_us;
+									tx_dead_drops = 0;
+									tx_dead_acks = 0;
+								}
+								tx_dead_drops += drop_delta;
+								tx_dead_acks += ack_delta;
+								tx_dead_quiet_beats = 0;
+							} else if (tx_dead_since_us != 0) {
+								tx_dead_drops += drop_delta;
+								tx_dead_acks += ack_delta;
+								if (drop_delta > 0) {
+									tx_dead_quiet_beats = 0;
+								}
+								if (tx_healthy ||
+								    (drop_delta == 0 && ack_delta == 0 && ++tx_dead_quiet_beats >= 3) ||
+								    (tx_dead_acks > 0 && tx_dead_drops < tx_dead_acks * 4)) {
+									tx_dead_since_us = 0;
+									tx_dead_drops = 0;
+									tx_dead_acks = 0;
+									tx_dead_quiet_beats = 0;
 								}
 							}
 						} else {
@@ -3337,6 +3386,9 @@ hakios_pk_start(void)
 						 * while keeping normal STA self-healing intact when AWDL is idle. */
 						if (pk_awdl_data_busy(now_us)) {
 							tx_dead_since_us = 0;
+							tx_dead_drops = 0;
+							tx_dead_acks = 0;
+							tx_dead_quiet_beats = 0;
 							dead_rx_since_us = 0;
 							stall_since_us = 0;
 							dead_rx_beats = 0;
@@ -3350,9 +3402,10 @@ hakios_pk_start(void)
 							    (now_us - collapse_since_us) >= collapse_ms * 1000ULL) {
 								loss_reason = "rate_collapse";
 							} else if (tx_dead_since_us != 0 && now_us >= tx_dead_since_us &&
-							    (now_us - tx_dead_since_us) >= tx_dead_ms * 1000ULL) {
+							    (now_us - tx_dead_since_us) >= tx_dead_ms * 1000ULL &&
+							    tx_dead_drops >= 6 && tx_dead_drops >= tx_dead_acks * 4) {
 								loss_reason = "tx_dead";
-							} else if (weak_since_us != 0 && now_us >= weak_since_us &&
+							} else if (weak_since_us != 0 && rssi <= loss_dbm && now_us >= weak_since_us &&
 							    (now_us - weak_since_us) >= loss_ms * 1000ULL) {
 								loss_reason = "weak_rssi";
 							} else if (dead_rx_since_us != 0 && now_us >= dead_rx_since_us &&
@@ -3390,8 +3443,10 @@ hakios_pk_start(void)
 						printf("nw: pk: link lost (%s: rssi %d dBm, weak %u, col %u, dead_rx %u, stall %u, no_stats %u, answer %u, restart %d): dropping en0 cleanly\n",
 						    loss_reason, (int)wifi_wmi.peer_rssi, weak_rssi_beats, collapse_beats, dead_rx_beats,
 						    peer_stall_beats, no_stats_beats, wifi_wmi.peer_stats, need_silent_restart);
-						weak_rssi_beats = collapse_beats = dead_rx_beats = peer_stall_beats = no_stats_beats = 0;
+						weak_rssi_beats = weak_above_beats = collapse_beats = dead_rx_beats = peer_stall_beats = no_stats_beats = 0;
 						weak_since_us = deep_since_us = collapse_since_us = tx_dead_since_us = dead_rx_since_us = stall_since_us = 0;
+						tx_dead_drops = tx_dead_acks = 0;
+						tx_dead_quiet_beats = 0;
 						last_peer_stats_seen = 0;
 						last_note_us = 0;
 						fast_poll = false;
@@ -3435,8 +3490,12 @@ hakios_pk_start(void)
 				deep_since_us = 0;
 				collapse_since_us = 0;
 				tx_dead_since_us = 0;
+				tx_dead_drops = 0;
+				tx_dead_acks = 0;
+				tx_dead_quiet_beats = 0;
 				last_peer_stats_seen = 0;
 				weak_rssi_beats = 0;
+				weak_above_beats = 0;
 				collapse_beats = 0;
 				dead_rx_beats = 0;
 				peer_stall_beats = 0;
@@ -3597,12 +3656,8 @@ static bool
 pk_awdl_data_busy(uint64_t now)
 {
 	uint64_t until = __atomic_load_n(&pk_awdl_data_until_us, __ATOMIC_RELAXED);
-	unsigned queued;
 
-	lck_mtx_lock(&pk_awdl_lock);
-	queued = pk_awdl_count;
-	lck_mtx_unlock(&pk_awdl_lock);
-	return queued > 0 || (until != 0 && now < until);
+	return until != 0 && now < until;
 }
 static PeachWmiScanChannel pk_channels[PEACH_WMI_SCAN_CHANNELS];
 static unsigned pk_channel_count;
@@ -3786,6 +3841,9 @@ peach_net_status(const PeachWmi *w, unsigned state, int error)
 		pk_join_pending = 0;
 		pk_join_result = state == PeachNetOnline && !error ? 0 : error == PeachMhiTimeout ? ETIMEDOUT :
 		    error > 0 ? error : EIO;
+		if (pk_join_result == ETIMEDOUT) {
+			pk_bss_at_us = 0;
+		}
 		pk_join_gen++;
 	}
 	if (leave_done) {
