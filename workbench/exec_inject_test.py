@@ -16,6 +16,7 @@ HEAD = r"""
 #define EXECUTABLE_KEY "executable_path="
 #define MAXPATHLEN 1024
 #define os_atomic_load(p, m) (*(p))
+#define SYSCTL_UINT(a, b, c, d, e, f, g)
 #define PE_parse_boot_argn(n, v, s) (0)
 struct cn { const char *cn_nameptr, *cn_pnbuf; size_t cn_namelen, cn_pnlen; };
 struct nd { struct cn ni_cnd; };
@@ -26,7 +27,7 @@ static size_t copy(char *d, const char *s, size_t n) { size_t l = strlen(s); if 
 """
 MAIN = r"""
 static int failed;
-static void check(uint32_t gesture, const char *path, const char *want)
+static void check(uint32_t gesture, uint32_t app_mode, const char *path, const char *want)
 {
 	char env[1024] = "", strings[1100];
 	struct nd nd;
@@ -36,9 +37,10 @@ static void check(uint32_t gesture, const char *path, const char *want)
 	snprintf(strings, sizeof(strings), EXECUTABLE_KEY "%s", path);
 	nd.ni_cnd = (struct cn){ name, path, strlen(name), strlen(path) + 1 };
 	exec_inject_edgeback = gesture;
+	exec_inject_app_mode = app_mode;
 	got = exec_inject_env(&im, env, sizeof(env)) ? env + strlen("DYLD_INSERT_LIBRARIES=") : "nothing";
 	if (strcmp(got, want) != 0) {
-		printf("FAILED: gesture %u, %s gets %s, not %s\n", gesture, path, got, want);
+		printf("FAILED: gesture %u mode %u, %s gets %s, not %s\n", gesture, app_mode, path, got, want);
 		failed++;
 	}
 }
@@ -48,16 +50,21 @@ int main(void)
 	const char *maps = "/Applications/Maps.app/Maps";
 
 	strcpy(exec_inject_conf, "/l/bar Maps; /l/back +edgeback Maps /containers/Bundle/Application/ !Game; /l/game Game; /l/odd +later Maps");
-	check(0, shop, "nothing");
-	check(1, shop, "/l/back");
-	check(0, maps, "/l/bar:/l/odd");
-	check(1, maps, "/l/bar:/l/back:/l/odd");
-	check(1, "/private/var/containers/Bundle/Application/3/Game.app/Game", "/l/game");
-	check(1, "/usr/libexec/other", "nothing");
+	/* mode 2 (default): skip third-party App Store/IPA bundles, keep system apps */
+	check(0, 2, shop, "nothing");
+	check(1, 2, shop, "nothing");
+	check(0, 2, maps, "/l/bar:/l/odd");
+	check(1, 2, maps, "/l/bar:/l/back:/l/odd");
+	/* mode 1: inject third-party unless excluded by !NAME */
+	check(1, 1, shop, "/l/back");
+	check(1, 1, "/private/var/containers/Bundle/Application/3/Game.app/Game", "/l/game");
+	/* mode 0: disable all +edgeback companion injection */
+	check(1, 0, maps, "/l/bar:/l/odd");
+	check(1, 2, "/usr/libexec/other", "nothing");
 	/* the word may stand last as well */
 	strcpy(exec_inject_conf, "/l/back Maps +edgeback");
-	check(0, maps, "nothing");
-	check(1, maps, "/l/back");
+	check(0, 2, maps, "nothing");
+	check(1, 2, maps, "/l/back");
 	printf(failed ? "exec_inject_test: %d failed\n" : "exec_inject_test: ok\n", failed);
 	return failed != 0;
 }

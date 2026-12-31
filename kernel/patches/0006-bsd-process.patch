@@ -750,7 +750,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	return error;
  }
  
-@@ -6724,16 +7036,226 @@ bad:
+@@ -6724,16 +7036,236 @@ bad:
   * Note:	The argument and environment vectors are user space pointers
   *		to arrays of user space pointers.
   */
@@ -783,6 +783,9 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +    "LIBRARY NAME|/PATHPART|!NAME... [; LIBRARY ...]: programs started with the library inserted");
 +
 +uint32_t exec_inject_edgeback;          /* the Back gesture is on: see +edgeback above */
++uint32_t exec_inject_app_mode = 2;      /* 0=off, 1=all except !NAME, 2=skip /containers/Bundle/Application/ (keep PrebuiltLoaderSet) */
++SYSCTL_UINT(_kern, OID_AUTO, edgeback_app_inject, CTLFLAG_RW | CTLFLAG_LOCKED, &exec_inject_app_mode, 2,
++    "0=disable +edgeback app inject, 1=all except !NAME, 2=skip third-party App Store/IPA bundles (default)");
 +
 +/* Has the path (at most max bytes, or NULL) the piece part[0..partlen) in it? */
 +static bool
@@ -856,10 +859,17 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 +				}
 +			} else if (word[0] == '+') {
 +				static const char edgeback[] = "+edgeback";
++				static const char third_party[] = "/containers/Bundle/Application/";
 +
-+				if (wordlen == sizeof(edgeback) - 1 && strncmp(word, edgeback, wordlen) == 0 &&
-+				    os_atomic_load(&exec_inject_edgeback, relaxed) == 0) {
-+					excluded = true;        /* nobody gets this library now */
++				if (wordlen == sizeof(edgeback) - 1 && strncmp(word, edgeback, wordlen) == 0) {
++					uint32_t mode = os_atomic_load(&exec_inject_app_mode, relaxed);
++					if (os_atomic_load(&exec_inject_edgeback, relaxed) == 0 || mode == 0) {
++						excluded = true;        /* nobody gets this library now */
++					} else if (mode == 2 &&
++					    (exec_inject_path_has(asked, MAXPATHLEN, third_party, sizeof(third_party) - 1) ||
++					    exec_inject_path_has(found, foundmax, third_party, sizeof(third_party) - 1))) {
++						excluded = true;        /* keep third-party PrebuiltLoaderSet intact; kernel swipe synth still works */
++					}
 +				}
 +			} else if (word[0] == '/') {
 +				if (!matched && (exec_inject_path_has(asked, MAXPATHLEN, word, wordlen) ||
@@ -977,7 +987,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/*
  	 * Adjust space reserved for the path name by however much padding it
  	 * needs. Doing this here since we didn't know if this would be a 32-
-@@ -6897,6 +7419,114 @@ exec_extract_strings(struct image_params *imgp)
+@@ -6897,6 +7429,114 @@ exec_extract_strings(struct image_params *imgp)
  		imgp->ip_envc++;
  	}
  
@@ -1092,7 +1102,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	/* Save space for envv[] NULL terminator */
  	if (imgp->ip_argspace < new_ptr_size) {
  		error = E2BIG;
-@@ -7789,11 +8419,33 @@ handle_mac_transition:
+@@ -7789,11 +8429,33 @@ handle_mac_transition:
  	 * Also, ensure we always see a modified identity version (rdar://129775819).
  	 */
  	int previous_pid_version = proc_get_ro(p)->p_idversion;
@@ -1131,7 +1141,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
  	task_set_uniqueid(proc_task(p));
  
  	/*
-@@ -8767,6 +9419,11 @@ process_signature(proc_t p, struct image_params *imgp)
+@@ -8767,6 +9429,11 @@ process_signature(proc_t p, struct image_params *imgp)
  	}
  
  done:
@@ -1222,7 +1232,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	/* TODO: estimate wired memory recovered from zone_gc */
  	memorystatus_log("memorystatus: trimming kernel zone allocator\n");
  	zone_gc_trim();
-@@ -4814,6 +4814,20 @@ memstat_do_priority_kill(jetsam_state_t state,
+@@ -4814,6 +4824,20 @@ memstat_do_priority_kill(jetsam_state_t state,
  			state->bg_approached = true;
  			memorystatus_broadcast_jetsam_pressure(kVMPressureBackgroundJetsam);
  		}
@@ -1243,7 +1253,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	}
  	os_reason_free(jetsam_reason);
  
-@@ -5448,22 +5462,13 @@ memorystatus_kill_specific_process(pid_t victim_pid, uint32_t cause, os_reason_t
+@@ -5448,22 +5472,13 @@ memorystatus_kill_specific_process(pid_t victim_pid, uint32_t cause, os_reason_t
  void
  proc_memstat_skip(proc_t p, boolean_t set)
  {
@@ -1271,7 +1281,7 @@ diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
  	return;
  }
  
-@@ -9452,6 +9452,11 @@ memorystatus_control(struct proc *p, struct memorystatus_control_args *args, int
+@@ -9452,6 +9467,11 @@ memorystatus_control(struct proc *p, struct memorystatus_control_args *args, int
  	case MEMORYSTATUS_CMD_FREEZER_CONTROL:
  		error = memorystatus_freezer_control(args->flags, args->buffer, args->buffersize, ret);
  		break;

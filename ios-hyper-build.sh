@@ -211,7 +211,7 @@ step_boot() {
 	# (the Xiaomi 17 Pro: 7, what pandora-ios runs it with; a hang there restarts the phone by itself)
 	case "${CORES:-$([ "$BOARD" = pandora ] && echo 7 || echo 8)}" in
 	7) ;;
-	8) cores="cpus=8" storage=" ufs_native=1 c8=12 ufs_ah8=5000" ;;
+	8) cores="cpus=8" storage=" ufs_native=1 c8=12 ufs_ah8=15000 ufs_nw_verify=2" ;;
 	*) die "CORES=${CORES}: 7 or 8" ;;
 	esac
 	local power_arg=""
