@@ -218,6 +218,10 @@ static volatile int32_t auto_offset;            /* the user's move of the curve 
 static volatile uint32_t ambient_mlx = 300000;  /* the light around, thousandths of a lux (an office until told) */
 static const char *ambient_source = "virtual";
 static volatile uint32_t shown_level;           /* on the panel now, 0 to 1000 */
+static volatile uint32_t last_awake_level = 300;/* non-zero fallback so dark-screen torch never locks panel black */
+static volatile bool torch_cap_active;
+static volatile uint32_t torch_cap_level = BL_LEVEL_MAX;
+static volatile uint32_t torch_ios_log_left;
 static uint64_t auto_off_at;                    /* (12-03) when automatic went off (mach time; 0: long ago) */
 static volatile uint32_t shown_raw;
 static volatile uint32_t soft_dim = 256;        /* backend soft: what the display driver keeps of a pixel */
@@ -1743,19 +1747,29 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			reference_mlx = lux;
 			target = want;
 		}
+		if (__atomic_load_n(&torch_cap_active, __ATOMIC_ACQUIRE)) {
+			uint32_t tcap = __atomic_load_n(&torch_cap_level, __ATOMIC_ACQUIRE);
+			if (target > tcap) {
+				target = tcap;
+			}
+		}
 		{
 			uint32_t aod_min = aod_level < 10 ? 10 : (aod_level > BL_DIMMED_MAX ? BL_DIMMED_MAX : aod_level);
 			goal = on == 2 ? (target > BL_DIMMED_MAX ? BL_DIMMED_MAX : (target < aod_min ? aod_min : target)) : target;
 		}
 		goal = goal > cap ? cap : goal;
 		if (now != goal << 10) {
-			/* by hand: there in a fifth of a second; automatic: bl_step()'s pace */
-			now = by_hand ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
+			bool smooth = !by_hand || __atomic_load_n(&torch_cap_active, __ATOMIC_ACQUIRE);
+			/* by hand: there in a fifth of a second; automatic / torch-capped: bl_step()'s pace */
+			now = !smooth ? (now < goal << 10 ? now + ((goal << 10) - now + 3) / 4 :
 			    now - (now - (goal << 10) + 3) / 4) : bl_step(now, goal << 10);
 			behind = true;
 		}
 		if (behind) {
 			behind = !apply((now + 512) >> 10);
+			if (!behind && on == 1 && shown_level >= 100u) {
+				__atomic_store_n(&last_awake_level, shown_level, __ATOMIC_RELEASE);
+			}
 		}
 		/* asleep until poked only with nothing more to do: a send that failed is tried again at the next tick */
 		if (now == goal << 10 && by_hand && (!behind || broken)) {
@@ -1818,10 +1832,44 @@ hakios_backlight_set_cap(uint32_t level)
 	}
 }
 
+/* called from torch.c right before turning flash LED on (true) and after cooldown expires (false) */
+void
+hakios_backlight_torch_set(bool active)
+{
+	bool was = __atomic_load_n(&torch_cap_active, __ATOMIC_ACQUIRE);
+
+	if (active) {
+		if (!was) {
+			uint32_t base = (power == 1 && shown_level >= 100u) ? shown_level :
+			    __atomic_load_n(&last_awake_level, __ATOMIC_ACQUIRE);
+			if (base < 100u) {
+				base = user_level >= 100u ? user_level : 100u;
+			}
+			uint32_t tcap = base + base / 5u; /* <= +20% above pre-torch brightness */
+			if (tcap > BL_LEVEL_MAX) {
+				tcap = BL_LEVEL_MAX;
+			}
+			__atomic_store_n(&torch_cap_level, tcap, __ATOMIC_RELEASE);
+			__atomic_store_n(&torch_ios_log_left, 10u, __ATOMIC_RELEASE);
+			__atomic_store_n(&torch_cap_active, true, __ATOMIC_RELEASE);
+			say("backlight: torch cap ON base=%u cap=%u (+20%% max)\n", base, tcap);
+			bl_poke();
+		}
+	} else if (was) {
+		__atomic_store_n(&torch_cap_active, false, __ATOMIC_RELEASE);
+		__atomic_store_n(&torch_cap_level, BL_LEVEL_MAX, __ATOMIC_RELEASE);
+		say("backlight: torch cap OFF\n");
+		bl_poke();
+	}
+}
+
 /* a light sensor's reading */
 void
 hakios_als_report(uint32_t millilux, const char *source)
 {
+	if (__atomic_load_n(&torch_cap_active, __ATOMIC_ACQUIRE)) {
+		return;
+	}
 	ambient_mlx = millilux;
 	ambient_source = source;
 	if (automatic) {
@@ -1858,6 +1906,17 @@ hakios_backlight_from_ios(uint32_t level65536)
 			return;
 		}
 		auto_off_at = 0;
+	}
+	if (__atomic_load_n(&torch_cap_active, __ATOMIC_ACQUIRE)) {
+		uint32_t tcap = __atomic_load_n(&torch_cap_level, __ATOMIC_ACQUIRE);
+		if (__atomic_load_n(&torch_ios_log_left, __ATOMIC_RELAXED) > 0) {
+			__atomic_sub_fetch(&torch_ios_log_left, 1u, __ATOMIC_RELAXED);
+			say("backlight: from iOS during torch: %u -> level %u (cap %u auto=%u)\n",
+			    level65536, v, tcap, automatic);
+		}
+		if (v > tcap) {
+			v = tcap;
+		}
 	}
 	automatic = 0;
 	auto_offset = 0;

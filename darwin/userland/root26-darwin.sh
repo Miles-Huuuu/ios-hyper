@@ -63,6 +63,12 @@ pac_strip "$OBJ/torch_test"
 $DYN -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc -o "$OBJ/record_test" "$RN/../components/audio/record_test.c"
 pac_strip "$OBJ/record_test"
 "$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/record_test"
+# on-demand background voice recorder for Settings > Xiaomi > Accessibility (long-press Volume Up)
+$DYN -fobjc-arc -framework CoreFoundation -framework Foundation -framework AVFAudio -lobjc \
+  -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$RN/../components/audio/hakios_rec_Info.plist" \
+  -o "$OBJ/hakios-rec" "$RN/../components/audio/hakios_rec.m"
+pac_strip "$OBJ/hakios-rec"
+"$LDID" -S"$RN/../components/audio/record_test.entitlements" "$OBJ/hakios-rec"
 # (popsicle) the Dynamic Island as on 16.5: subtype 2796 in MobileGestalt's cache (darwin/userland/mg_extra.c island-boot)
 $DYN -framework CoreFoundation -lMobileGestalt -o "$OBJ/mg_extra" "$RN/userland/mg_extra.c"
 pac_strip "$OBJ/mg_extra"
@@ -146,6 +152,8 @@ done
 cp "$OBJ/rwtouch" "$T/bin/rwtouch"
 cp "$OBJ/torch_test" "$T/bin/torch_test"
 cp "$OBJ/record_test" "$T/bin/record_test"
+cp "$OBJ/hakios-rec" "$T/bin/hakios-rec"
+chmod 755 "$T/bin/hakios-rec"
 cp "$OBJ/mg_extra" "$T/bin/mg_extra"
 cp "$OBJ/jbsetup" "$T/bin/jbsetup"
 cp "$OBJ/installerd" "$T/bin/installerd"

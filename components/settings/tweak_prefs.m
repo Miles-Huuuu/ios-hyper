@@ -46,6 +46,7 @@
  */
 #import "ir_remote_vc.h"
 #import "diag_vc.h"
+#import "recordings_vc.h"
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -1438,6 +1439,16 @@ push_ours(UIViewController *from, UIViewController *page)
 
 - (NSArray<HKGroup *> *)accessGroups
 {
+	HKRow *recRow = [HKRow new];
+	recRow.title = _zh ? @"录音文件" : @"Recordings";
+	recRow.arrow = YES;
+	__weak typeof(self) weakSelf = self;
+	recRow.tap = ^{
+		__strong typeof(weakSelf) s = weakSelf;
+		if (s) {
+			push_ours(s, [[HKRecordingsController alloc] initWithChinese:s->_zh]);
+		}
+	};
 	return @[ [self group:@[
 		[self row:_zh ? @"返回手势" : @"Back gesture" on:edge_back_on() changed:^(BOOL on) { edge_back_set(on); }],
 		[self row:_zh ? @"悬浮球" : @"Quick ball" on:edge_tool_on(@"quickBall") changed:^(BOOL on) { edge_tool_set(@"quickBall", on); }],
@@ -1446,6 +1457,12 @@ push_ours(UIViewController *from, UIViewController *page)
 		[self row:_zh ? @"锁屏时双击熄灭屏幕" : @"Double tap to turn off screen when device is locked" on:edge_tool_on(@"doubleTapSleep") changed:^(BOOL on) { edge_tool_set(@"doubleTapSleep", on); }],
 		[self row:_zh ? @"音量减 + 电源键截屏" : @"Volume Down + Power screenshot" on:edge_tool_on(@"volDownPowerShot") changed:^(BOOL on) { edge_tool_set(@"volDownPowerShot", on); }],
 	] header:nil footer:nil], [self group:@[
+		[self row:_zh ? @"长按音量下键开关手电筒" : @"Hold Volume Down for flashlight" on:edge_tool_on(@"volDownLongTorch") changed:^(BOOL on) { edge_tool_set(@"volDownLongTorch", on); }],
+		[self row:_zh ? @"长按音量上键开关录音" : @"Hold Volume Up to record audio" on:edge_tool_on(@"volUpLongRecord") changed:^(BOOL on) { edge_tool_set(@"volUpLongRecord", on); }],
+		recRow,
+	] header:_zh ? @"按键快捷方式" : @"Button Shortcuts"
+	   footer:_zh ? @"仅在音量条未显示时触发；先短按音量后再长按不会误触发。录音保存在“文件 > 我的 iPhone > 录音”。"
+	              : @"Triggers only when the volume bar is not shown; tapping volume first prevents accidental triggers. Saved under Files > On My iPhone > 录音."], [self group:@[
 		[self row:_zh ? @"自定义灵动岛动画" : @"Custom Dynamic Island animation" on:edge_tool_on(@"islandAnimation") changed:^(BOOL on) { edge_tool_set(@"islandAnimation", on); }],
 		[self row:_zh ? @"解锁成功锁头变绿" : @"Green padlock on unlock" on:edge_tool_on(@"islandGreenLock") changed:^(BOOL on) { edge_tool_set(@"islandGreenLock", on); }],
 	] header:nil footer:nil] ];

@@ -84,6 +84,7 @@ type_name(int32_t type)
 		{ 79, "STA_STATS" }, { 80, "ROAM_THRESH" }, { 85, "IE" }, { 86, "SCAN_REQ_MULTIPLE" }, { 87, "BTCOEX_MODE" },
 		{ 90, "SCANCACHE_CLEAR" }, { 94, "VIRTUAL_IF_CREATE" }, { 95, "VIRTUAL_IF_DELETE" }, { 103, "CURRENT_NETWORK" },
 		{ 106, "RSSI_BOUNDS" }, { 107, "ROAM" }, { 207, "CHANNELS_INFO" }, { 254, "HW_SUPPORTED_CHANNELS" },
+		{ 564, "EVENT_FILTER" },
 	};
 
 	for (unsigned i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
@@ -278,14 +279,24 @@ _Static_assert(sizeof(struct apple80211_scan_result) == 1164 && offsetof(struct 
 enum { EVENT_POWER_CHANGED = 1, EVENT_SSID_CHANGED = 2, EVENT_BSSID_CHANGED = 3, EVENT_LINK_CHANGED = 4, EVENT_ASSOC_DONE = 9,
        EVENT_SCAN_DONE = 10, EVENT_LQM_CHANGED = 39 };
 
+/* iOS 27 (24A437) CWFXPCRequestProxy expects 592 bytes (0x250) for APPLE80211_M_RSSI_CHANGED (39)
+ * and 28 bytes (0x1c) for APPLE80211_M_BSSID_CHANGED (3) (verified in r58 device log). */
 struct apple80211_lqm_event {
 	uint8_t rssi_valid;
 	uint8_t pad0[3];
 	int32_t rssi;
-	uint8_t rest[472 - 8];
+	uint8_t rest[592 - 8];
 };
-_Static_assert(sizeof(struct apple80211_lqm_event) == 0x1d8 && offsetof(struct apple80211_lqm_event, rssi) == 4,
-    "LQM event (39) layout must match IO80211 parser (0x1d8 bytes, valid@0, rssi@4)");
+_Static_assert(sizeof(struct apple80211_lqm_event) == 0x250 && offsetof(struct apple80211_lqm_event, rssi) == 4,
+    "LQM event (39) layout must match iOS 27 CWFXPCRequestProxy (0x250 = 592 bytes, valid@0, rssi@4)");
+
+struct apple80211_bssid_changed {
+	uint32_t version;
+	uint8_t bssid[6];
+	uint8_t pad[18];
+};
+_Static_assert(sizeof(struct apple80211_bssid_changed) == 28 && offsetof(struct apple80211_bssid_changed, bssid) == 4,
+    "BSSID changed event (3) layout must match iOS 27 CWFXPCRequestProxy (28 bytes)");
 
 _Static_assert(offsetof(struct apple80211_assoc_27, ssid_length) == 0x10 && offsetof(struct apple80211_assoc_27, bssid) == 0x34 &&
     offsetof(struct apple80211_assoc_27, key_length) == 0x40 && offsetof(struct apple80211_assoc_27, key_cipher) == 0x44 &&
@@ -973,6 +984,33 @@ set(const struct apple80211req *request, char *said, size_t said_size)
 	}
 	case 10:
 		return set_scan(request, said, said_size);
+	case 564: {                             /* Apple80211FilterMonitoringEvent (32-byte mask); accept without hard-filtering */
+		uint8_t mask[32] = { 0 };
+		struct hakios_sta_state *state;
+
+		if (request->req_len > 0) {
+			if (request->req_len < sizeof(mask)) {
+				return EINVAL;
+			}
+			int error = copyin(request->req_data, mask, sizeof(mask));
+			if (error != 0) {
+				return error;
+			}
+			hakios_say("apple80211: event filter (564): %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x %02x%02x%02x%02x\n",
+			    mask[0], mask[1], mask[2], mask[3], mask[4], mask[5], mask[6], mask[7],
+			    mask[8], mask[9], mask[10], mask[11], mask[12], mask[13], mask[14], mask[15]);
+			snprintf(said, said_size, " (event filter: b0=%#x)", mask[0]);
+		}
+		state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
+		if (state != NULL) {
+			hakios_sta_state(state);
+			if (state->phase == HAKIOS_STA_JOINED) {
+				hakios_apple80211_event(HAKIOS_STA_LINK, 1);
+			}
+			kfree_data(state, sizeof(*state));
+		}
+		return 0;
+	}
 	default:
 		return EOPNOTSUPP;
 	}
@@ -1053,6 +1091,7 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 	case HAKIOS_STA_LINK: {
 		struct apple80211_link_changed link = { .down = status != 1, .involuntary = status != 1 && status != 0,
 			                                .reason = status != 1 && status != 0 ? 4 : 0 };      /* (4: gone, not asked) */
+		struct apple80211_bssid_changed bssid = { .version = 1 };
 		struct hakios_sta_state *state = kalloc_data(sizeof(*state), Z_WAITOK | Z_ZERO);
 
 		if (state != NULL) {
@@ -1061,11 +1100,12 @@ hakios_apple80211_event(enum hakios_sta_event event, int status)
 				link.rssi = state->bss.rssi;
 				link.noise = (uint16_t)(int16_t)NOISE_FLOOR;
 				link.snr = (uint16_t)(state->bss.rssi > NOISE_FLOOR ? state->bss.rssi - NOISE_FLOOR : 0);
+				memcpy(bssid.bssid, state->bss.bssid, sizeof(bssid.bssid));
 			}
 			kfree_data(state, sizeof(*state));
 		}
 		post(EVENT_SSID_CHANGED, NULL, 0);
-		post(EVENT_BSSID_CHANGED, NULL, 0);
+		post(EVENT_BSSID_CHANGED, &bssid, sizeof(bssid));
 		post(EVENT_LINK_CHANGED, &link, sizeof(link));
 		if (status == 1 && link.rssi >= -120 && link.rssi <= -10) {
 			struct apple80211_lqm_event lqm;

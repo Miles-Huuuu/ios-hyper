@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <signal.h>
 #include <sys/ucontext.h>
@@ -1112,18 +1113,44 @@ publish_lock_button(bool down)
 	notify_set_state(token, down ? 2 : 1);
 }
 
+static uint64_t
+now_ns_mono(void)
+{
+	static mach_timebase_info_data_t tb;
+	if (tb.denom == 0) {
+		mach_timebase_info(&tb);
+	}
+	return (uint64_t)((unsigned __int128)mach_absolute_time() * tb.numer / tb.denom);
+}
+
 static uint32_t buttons_held;           /* one bit for each button (HAKIOS_BUTTON_*) whose press was sent and not its release */
+static pthread_mutex_t shot_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t last_vol_hud_ns;        /* last time a real VOL+/VOL- event was sent to iOS (volume HUD active) */
+
+static dispatch_queue_t
+btn_hid_queue(void)
+{
+	static dispatch_queue_t q;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		q = dispatch_queue_create("hakios.btn.hid", DISPATCH_QUEUE_SERIAL);
+	});
+	return q;
+}
 
 static void
-send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
+send_button_locked(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 {
 	uint32_t usage = t->finger == HAKIOS_BUTTON_LOCK ? HID_USAGE_POWER : t->finger == HAKIOS_BUTTON_HOME ? HID_USAGE_MENU :
 	    t->finger == HAKIOS_BUTTON_VOLUME_UP ? HID_USAGE_VOLUME_UP : t->finger == HAKIOS_BUTTON_VOLUME_DOWN ?
 	    HID_USAGE_VOLUME_DOWN : 0;
 	IOHIDEventRef event;
 
-	if (usage == 0) {
+	if (usage == 0 || buttons == NULL) {
 		return;
+	}
+	if (usage == HID_USAGE_VOLUME_UP || usage == HID_USAGE_VOLUME_DOWN) {
+		last_vol_hud_ns = now_ns_mono();
 	}
 	if (t->finger == HAKIOS_BUTTON_LOCK) {
 		publish_lock_button(t->type == HAKIOS_BUTTON_DOWN);
@@ -1139,36 +1166,99 @@ send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 	CFRelease(event);
 }
 
+static void
+send_button(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
+{
+	struct hakios_touch ev = *t;
+	dispatch_sync(btn_hid_queue(), ^{
+		pthread_mutex_lock(&shot_lock);
+		send_button_locked(buttons, &ev);
+		pthread_mutex_unlock(&shot_lock);
+	});
+}
+
 /*
- * Volume Down + Power screenshot chord (Settings > Xiaomi > Accessibility -> volDownPowerShot in com.redwood.edgetools.plist,
- * default ON). Buffers the first DOWN event of either key for 140 ms so pressing both together posts
- * "com.hakios.action.screenshot" (handled in SpringBoard by components/rear/sb_rear.c) without locking or changing volume.
+ * Settings > Xiaomi > Accessibility button shortcuts (com.redwood.edgetools.plist):
+ *   - volDownPowerShot (default ON):  VolDown + Power within 140 ms -> screenshot.
+ *   - volDownLongTorch (default OFF): Long-press VolDown (600 ms) when volume HUD is NOT active -> toggle max torch.
+ *   - volUpLongRecord  (default OFF): Long-press VolUp   (600 ms) when volume HUD is NOT active -> toggle recording.
+ *
+ * Volume HUD guard: if a real volume event was sent to iOS within VOL_HUD_COOLDOWN_MS (3200 ms),
+ * pressing Vol+/Vol- passes straight through so short-tap-then-long-press smoothly adjusts volume
+ * and NEVER triggers flashlight or recording.
  */
-static bool
-shot_chord_enabled(void)
+#define VOL_HUD_COOLDOWN_NS     (3200ULL * NSEC_PER_MSEC)
+#define VOL_LONG_PRESS_NS       (650ULL * NSEC_PER_MSEC)
+#define SHOT_CHORD_WINDOW_NS    (140ULL * NSEC_PER_MSEC)
+
+struct edge_btn_prefs {
+	bool shot_chord;
+	bool vol_down_torch;
+	bool vol_up_record;
+};
+
+static void
+rec_diag_log(const char *msg)
+{
+	char line[256];
+	int n = snprintf(line, sizeof(line), "inject: %s\n", msg);
+	if (n <= 0) {
+		return;
+	}
+	if (n > (int)sizeof(line) - 1) {
+		n = (int)sizeof(line) - 1;
+	}
+	mkdir("/var/mobile/tmp", 0700);
+	chown("/var/mobile/tmp", 501, 501);
+	struct stat st;
+	int fl = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;
+	if (stat("/var/mobile/tmp/hakios-rec.log", &st) == 0 && st.st_size > 65536) {
+		fl = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+	}
+	int lfd = open("/var/mobile/tmp/hakios-rec.log", fl, 0644);
+	if (lfd >= 0) {
+		(void)write(lfd, line, (size_t)n);
+		close(lfd);
+		chown("/var/mobile/tmp/hakios-rec.log", 501, 501);
+	}
+}
+
+static struct edge_btn_prefs
+edge_btn_prefs_get(void)
 {
 	static int token = NOTIFY_TOKEN_INVALID;
-	static bool on = true;
+	static struct edge_btn_prefs prefs = { .shot_chord = true, .vol_down_torch = false, .vol_up_record = false };
+	static bool loaded_once;
 	int changed = 0;
 
 	if (token == NOTIFY_TOKEN_INVALID && notify_register_check("com.redwood.edgetools/reload", &token) != NOTIFY_STATUS_OK) {
-		return true;
+		return prefs;
 	}
-	if (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed) {
+	if (!loaded_once || (notify_check(token, &changed) == NOTIFY_STATUS_OK && changed)) {
 		static UInt8 buf[8192];
 		int fd = open("/var/mobile/Library/Preferences/com.redwood.edgetools.plist", O_RDONLY | O_CLOEXEC);
 		ssize_t n = fd >= 0 ? read(fd, buf, sizeof(buf)) : 0;
 		if (fd >= 0) {
 			close(fd);
 		}
-		on = true;
+		loaded_once = true;
+		prefs = (struct edge_btn_prefs){ .shot_chord = true, .vol_down_torch = false, .vol_up_record = false };
 		if (n > 0) {
 			CFDataRef data = CFDataCreate(NULL, buf, n);
 			CFPropertyListRef d = data != NULL ? CFPropertyListCreateWithData(NULL, data, kCFPropertyListImmutable, NULL, NULL) : NULL;
 			if (d != NULL && CFGetTypeID(d) == CFDictionaryGetTypeID()) {
-				CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)d, CFSTR("volDownPowerShot"));
+				CFTypeRef v;
+				v = CFDictionaryGetValue((CFDictionaryRef)d, CFSTR("volDownPowerShot"));
 				if (v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID()) {
-					on = CFBooleanGetValue((CFBooleanRef)v);
+					prefs.shot_chord = CFBooleanGetValue((CFBooleanRef)v);
+				}
+				v = CFDictionaryGetValue((CFDictionaryRef)d, CFSTR("volDownLongTorch"));
+				if (v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID()) {
+					prefs.vol_down_torch = CFBooleanGetValue((CFBooleanRef)v);
+				}
+				v = CFDictionaryGetValue((CFDictionaryRef)d, CFSTR("volUpLongRecord"));
+				if (v != NULL && CFGetTypeID(v) == CFBooleanGetTypeID()) {
+					prefs.vol_up_record = CFBooleanGetValue((CFBooleanRef)v);
 				}
 			}
 			if (d != NULL) {
@@ -1179,50 +1269,175 @@ shot_chord_enabled(void)
 			}
 		}
 	}
-	return on;
+	return prefs;
 }
 
-static pthread_mutex_t shot_lock = PTHREAD_MUTEX_INITIALIZER;
-static bool shot_pwr_down, shot_vd_down, shot_suppressed, shot_pending_active;
-static uint32_t shot_pending_gen;
-static struct hakios_touch shot_pending_ev;
+static bool shot_pwr_down, shot_vd_down, shot_vu_down, shot_suppressed, shot_pending_active;
+static uint32_t shot_pending_gen, lp_pending_gen, lp_suppressed_mask;
+static bool lp_pending_active;
+static uint64_t lp_pending_start_ns;
+static struct hakios_touch shot_pending_ev, lp_pending_ev;
 static IOHIDServiceClientRef shot_buttons_ref;
+
+static void
+flush_tap_pair(IOHIDServiceClientRef buttons, struct hakios_touch down_ev, struct hakios_touch up_ev, uint64_t held_ns)
+{
+	(void)held_ns;
+	/* Always emit a fresh, cleanly-ordered 40 ms DOWN->UP pair on the serial HID queue
+	 * (avoids SpringBoard timestamp reordering and 500ms-old DOWN timestamps). */
+	down_ev.time = mach_absolute_time();
+	send_button(buttons, &down_ev);
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), btn_hid_queue(), ^{
+		struct hakios_touch u = up_ev;
+		u.time = mach_absolute_time();
+		pthread_mutex_lock(&shot_lock);
+		send_button_locked(buttons, &u);
+		pthread_mutex_unlock(&shot_lock);
+	});
+}
 
 static void
 handle_button_with_shot_chord(IOHIDServiceClientRef buttons, const struct hakios_touch *t)
 {
-	if ((t->finger != HAKIOS_BUTTON_LOCK && t->finger != HAKIOS_BUTTON_VOLUME_DOWN) || !shot_chord_enabled()) {
+	struct edge_btn_prefs prefs = edge_btn_prefs_get();
+	bool is_pwr = (t->finger == HAKIOS_BUTTON_LOCK);
+	bool is_vd = (t->finger == HAKIOS_BUTTON_VOLUME_DOWN);
+	bool is_vu = (t->finger == HAKIOS_BUTTON_VOLUME_UP);
+	bool is_down = (t->type == HAKIOS_BUTTON_DOWN);
+
+	if (!is_pwr && !is_vd && !is_vu) {
 		send_button(buttons, t);
 		return;
 	}
-	bool is_pwr = (t->finger == HAKIOS_BUTTON_LOCK);
-	bool is_down = (t->type == HAKIOS_BUTTON_DOWN);
-	bool fire_shot = false;
-	bool flush_now = false;
-	bool send_cur = false;
-	struct hakios_touch flush_ev;
+	if (!prefs.shot_chord && !prefs.vol_down_torch && !prefs.vol_up_record) {
+		send_button(buttons, t);
+		return;
+	}
+
+	bool fire_shot = false, fire_torch = false, fire_record = false;
+	bool flush_shot_now = false, flush_lp_pair = false, send_cur = false;
+	struct hakios_touch flush_shot_ev, flush_lp_down;
+	uint64_t lp_held_ns = 0;
+	uint64_t now = now_ns_mono();
 
 	pthread_mutex_lock(&shot_lock);
 	shot_buttons_ref = buttons;
+
 	if (is_down) {
-		if (is_pwr) {
-			shot_pwr_down = true;
-		} else {
-			shot_vd_down = true;
+		if (is_pwr) { shot_pwr_down = true; }
+		if (is_vd)  { shot_vd_down = true; }
+		if (is_vu)  { shot_vu_down = true; }
+
+		/* 1. Cancel any pending long-press if a second button arrives. */
+		if (lp_pending_active && lp_pending_ev.finger != t->finger) {
+			uint32_t pf = lp_pending_ev.finger;
+			bool vd_pwr_chord = (prefs.shot_chord && is_pwr && pf == HAKIOS_BUTTON_VOLUME_DOWN &&
+			    now >= lp_pending_start_ns && (now - lp_pending_start_ns) <= SHOT_CHORD_WINDOW_NS);
+			bool vu_pwr_native = (is_pwr && pf == HAKIOS_BUTTON_VOLUME_UP);
+			bool vd_pwr_late = (is_pwr && pf == HAKIOS_BUTTON_VOLUME_DOWN && !vd_pwr_chord);
+			bool both_vol = ((is_vu && pf == HAKIOS_BUTTON_VOLUME_DOWN) || (is_vd && pf == HAKIOS_BUTTON_VOLUME_UP));
+			struct hakios_touch vu_down = lp_pending_ev;
+			lp_pending_active = false;
+			lp_pending_gen++;
+			if (vd_pwr_chord) {
+				shot_pending_active = false;
+				shot_pending_gen++;
+				if (!shot_suppressed) {
+					shot_suppressed = true;
+					fire_shot = true;
+				}
+				pthread_mutex_unlock(&shot_lock);
+				say("hakios: button chord VolDown+Power -> screenshot\n");
+				notify_post("com.hakios.action.screenshot");
+				return;
+			}
+			if (vu_pwr_native) {
+				/* Preserve iOS native VolUp+Power screenshot/power-off slider. */
+				vu_down.time = mach_absolute_time();
+				struct hakios_touch pwr_ev = *t;
+				pwr_ev.time = mach_absolute_time();
+				pthread_mutex_unlock(&shot_lock);
+				send_button(buttons, &vu_down);
+				send_button(buttons, &pwr_ev);
+				return;
+			}
+			if (vd_pwr_late) {
+				/* Cancel flashlight, swallow buffered VolDown, pass Power cleanly. */
+				lp_suppressed_mask |= (1u << HAKIOS_BUTTON_VOLUME_DOWN);
+			} else if (both_vol) {
+				lp_suppressed_mask |= (1u << pf) | (1u << t->finger);
+				pthread_mutex_unlock(&shot_lock);
+				return;
+			}
 		}
-		if (shot_pwr_down && shot_vd_down) {
+
+		/* 2. Screenshot chord (Power + VolDown). */
+		if (prefs.shot_chord && shot_pwr_down && shot_vd_down) {
 			shot_pending_active = false;
 			shot_pending_gen++;
 			if (!shot_suppressed) {
 				shot_suppressed = true;
 				fire_shot = true;
 			}
-		} else if (!shot_suppressed) {
+			pthread_mutex_unlock(&shot_lock);
+			if (fire_shot) {
+				say("hakios: button chord VolDown+Power -> screenshot\n");
+				notify_post("com.hakios.action.screenshot");
+			}
+			return;
+		}
+
+		/* 3. Volume long-press candidate (ONLY when volume HUD is NOT active and no other key is held). */
+		bool want_lp = (is_vd && prefs.vol_down_torch) || (is_vu && prefs.vol_up_record);
+		bool hud_active = (last_vol_hud_ns != 0 && now >= last_vol_hud_ns && (now - last_vol_hud_ns) < VOL_HUD_COOLDOWN_NS);
+		bool single_key = (is_vd && !shot_pwr_down && !shot_vu_down) || (is_vu && !shot_pwr_down && !shot_vd_down);
+		if (is_vu && prefs.vol_up_record && hud_active) {
+			rec_diag_log("VolUp skipped: hud_active (cooldown)");
+		}
+		if (want_lp && !hud_active && single_key && !shot_suppressed && !lp_pending_active) {
+			lp_pending_ev = *t;
+			lp_pending_start_ns = now;
+			lp_pending_active = true;
+			uint32_t gen = ++lp_pending_gen;
+			uint32_t finger = t->finger;
+			pthread_mutex_unlock(&shot_lock);
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)VOL_LONG_PRESS_NS),
+			    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+				bool do_torch = false, do_rec = false;
+				uint64_t tnow = now_ns_mono();
+				pthread_mutex_lock(&shot_lock);
+				if (lp_pending_active && lp_pending_gen == gen && !shot_suppressed) {
+					bool still_clean = (finger == HAKIOS_BUTTON_VOLUME_DOWN ? (shot_vd_down && !shot_pwr_down && !shot_vu_down) :
+					    (shot_vu_down && !shot_pwr_down && !shot_vd_down));
+					bool still_idle_hud = (last_vol_hud_ns == 0 || tnow < last_vol_hud_ns ||
+					    (tnow - last_vol_hud_ns) >= VOL_HUD_COOLDOWN_NS);
+					if (still_clean && still_idle_hud) {
+						lp_pending_active = false;
+						lp_suppressed_mask |= (1u << finger);
+						do_torch = (finger == HAKIOS_BUTTON_VOLUME_DOWN);
+						do_rec = (finger == HAKIOS_BUTTON_VOLUME_UP);
+					}
+				}
+				pthread_mutex_unlock(&shot_lock);
+				if (do_torch) {
+					say("hakios: long-press VolDown -> toggle flashlight (max)\n");
+					notify_post("com.hakios.action.flashlight.toggle");
+				} else if (do_rec) {
+					say("hakios: long-press VolUp -> toggle recording\n");
+					rec_diag_log("long-press VolUp -> notify_post record.toggle");
+					notify_post("com.hakios.action.record.toggle");
+				}
+			});
+			return;
+		}
+
+		/* 4. Screenshot-only 140 ms delay when Power or VolDown pressed without long-press buffering. */
+		if (prefs.shot_chord && (is_pwr || is_vd) && !shot_suppressed) {
 			shot_pending_ev = *t;
 			shot_pending_active = true;
 			uint32_t gen = ++shot_pending_gen;
 			pthread_mutex_unlock(&shot_lock);
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 140 * NSEC_PER_MSEC),
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)SHOT_CHORD_WINDOW_NS),
 			    dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
 				bool do_flush = false;
 				struct hakios_touch ev;
@@ -1241,21 +1456,33 @@ handle_button_with_shot_chord(IOHIDServiceClientRef buttons, const struct hakios
 			});
 			return;
 		}
+
+		send_cur = true;
 	} else {
-		if (is_pwr) {
-			shot_pwr_down = false;
-		} else {
-			shot_vd_down = false;
-		}
-		if (shot_suppressed) {
+		if (is_pwr) { shot_pwr_down = false; }
+		if (is_vd)  { shot_vd_down = false; }
+		if (is_vu)  { shot_vu_down = false; }
+
+		if ((lp_suppressed_mask & (1u << t->finger)) != 0) {
+			lp_suppressed_mask &= ~(1u << t->finger);
+		} else if (lp_pending_active && lp_pending_ev.finger == t->finger) {
+			lp_pending_active = false;
+			lp_pending_gen++;
+			flush_lp_down = lp_pending_ev;
+			lp_held_ns = now >= lp_pending_start_ns ? (now - lp_pending_start_ns) : 0;
+			if (is_vu && prefs.vol_up_record) {
+				rec_diag_log("VolUp released <650ms (short tap)");
+			}
+			flush_lp_pair = true;
+		} else if (shot_suppressed && (is_pwr || is_vd)) {
 			if (!shot_pwr_down && !shot_vd_down) {
 				shot_suppressed = false;
 			}
 		} else if (shot_pending_active && shot_pending_ev.finger == t->finger) {
 			shot_pending_active = false;
 			shot_pending_gen++;
-			flush_ev = shot_pending_ev;
-			flush_now = true;
+			flush_shot_ev = shot_pending_ev;
+			flush_shot_now = true;
 			send_cur = true;
 		} else {
 			send_cur = true;
@@ -1263,13 +1490,13 @@ handle_button_with_shot_chord(IOHIDServiceClientRef buttons, const struct hakios
 	}
 	pthread_mutex_unlock(&shot_lock);
 
-	if (fire_shot) {
-		say("hakios: button chord VolDown+Power -> screenshot\n");
-		notify_post("com.hakios.action.screenshot");
+	(void)fire_shot; (void)fire_torch; (void)fire_record;
+	if (flush_lp_pair) {
+		flush_tap_pair(buttons, flush_lp_down, *t, lp_held_ns);
 		return;
 	}
-	if (flush_now) {
-		send_button(buttons, &flush_ev);
+	if (flush_shot_now) {
+		send_button(buttons, &flush_shot_ev);
 	}
 	if (send_cur) {
 		send_button(buttons, t);
@@ -1350,6 +1577,13 @@ release_all(IOHIDServiceClientRef screen, IOHIDServiceClientRef buttons)
 	}
 	t.type = HAKIOS_BUTTON_UP;
 	t.x = t.y = 0;
+	pthread_mutex_lock(&shot_lock);
+	shot_pwr_down = shot_vd_down = shot_vu_down = false;
+	shot_suppressed = shot_pending_active = lp_pending_active = false;
+	shot_pending_gen++;
+	lp_pending_gen++;
+	lp_suppressed_mask = 0;
+	pthread_mutex_unlock(&shot_lock);
 	for (uint32_t b = 0; buttons != NULL && b < 32; b++) {
 		if (held & (1u << b)) {
 			t.finger = b;

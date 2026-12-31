@@ -887,8 +887,18 @@ ssc_publish(struct ssc_stream *st, uint32_t msg_id, const int64_t *v, unsigned c
 		ssc_light_count = MIN(count, 6u);
 		lck_spin_unlock(&ssc_shown_lock);
 		if (v[0] >= 0 && v[0] < INT32_MAX) {
-			ssc_lux_mlx = (int32_t)v[0];
-			hakios_als_report((uint32_t)v[0], "tcs3760 (sensor hub)");
+			extern bool hakios_torch_als_blanked(void);
+			static bool als_was_blanked;
+			if (hakios_torch_als_blanked()) {
+				als_was_blanked = true;
+			} else {
+				if (als_was_blanked) {
+					als_was_blanked = false;
+					ssc_say("ssc: als resumed after torch blank (lux_mlx=%lld)\n", (long long)v[0]);
+				}
+				ssc_lux_mlx = (int32_t)v[0];
+				hakios_als_report((uint32_t)v[0], "tcs3760 (sensor hub)");
+			}
 		}
 		which = 2;
 	} else if (strcmp(t, "proximity") == 0 && msg_id == SSC_MSG_PROXIMITY_EVENT && count >= 1) {

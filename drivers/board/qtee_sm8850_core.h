@@ -219,13 +219,17 @@ qtee8_wr_u64(uint8_t *p, uint64_t v)
 
 #define GF_CMD_START_TAP                10u   /* target=1000, len=0x120 */
 #define GF_CMD_ALGO_INIT                0u    /* target=1001, len=0x28 */
-#define GF_CMD_SENSOR_DETECT            0u    /* target=1002, len=0x28 */
+#define GF_CMD_SENSOR_INIT              0u    /* target=1002, len=0x28 (SensorDetector::init, +0x20=sec) */
+#define GF_CMD_SENSOR_DETECT            1u    /* target=1002, len=0x30 (SensorDetector::detectSensor) */
+#define GF_CMD_US_SENSOR_INIT           2u    /* target=1002, len=0x118 (UsSensor::init) */
 #define GF_CMD_SPI_TEST                 3u    /* target=1003, len=0xbc, result u32 at +0x20 */
 #define GF_CMD_GET_VERSION              105u  /* target=1010, len=0x1f0 */
 
 #define GF_START_TAP_SIZE               0x120u
 #define GF_ALGO_INIT_SIZE               0x28u
-#define GF_SENSOR_DETECT_SIZE           0x28u
+#define GF_SENSOR_INIT_SIZE             0x28u
+#define GF_SENSOR_DETECT_SIZE           0x30u
+#define GF_US_SENSOR_INIT_SIZE          0x118u
 #define GF_SPI_TEST_SIZE                0xbcu
 #define GF_GET_VERSION_SIZE             0x1f0u
 #define GF_CMD_MIN_SIZE                 0x20u /* gfus_v1.b01 0x8d44: cmp w1, #0x1f; b.ls */

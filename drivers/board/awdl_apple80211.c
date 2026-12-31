@@ -8,6 +8,7 @@
 #include "awdl_apple80211.h"
 #include "awdl_internal.h"
 #ifdef KERNEL
+#include "awdl_link.h"
 #include <sys/errno.h>
 #else
 #include <errno.h>
@@ -453,6 +454,13 @@ int a80211_awdl_request(struct a80211_awdl *f, int set, int32_t type, int32_t *v
             flog(f, "AWDL: traffic %s for %02x:%02x:%02x:%02x:%02x:%02x (%.40s), %u active",
                  t.active ? "registered" : "cleared", t.address[0], t.address[1], t.address[2], t.address[3],
                  t.address[4], t.address[5], (const char *)t.unique_id, f->traffic_registrations);
+#ifdef KERNEL
+            if (unique_bytes >= 12 && !memcmp(t.unique_id, "CARPLAY_UUID", 12)) {
+                pk_awdl_set_carplay(t.active ? 1 : 0);
+            } else if (!t.active && !f->traffic_registrations) {
+                pk_awdl_set_carplay(0);
+            }
+#endif
             return 0;
         }
         case A80211_IOC_POST_PRESENCE_DONE:

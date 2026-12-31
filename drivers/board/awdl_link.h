@@ -35,6 +35,7 @@ uint8_t board_awdl_channel(void);
 void board_awdl_set_channel(uint16_t freq_mhz);         /* 0: revert to boot-arg awdl_ch */
 #define BOARD_AWDL_FREQ (board_awdl_freq())
 int pk_awdl_enable(int on, const uint8_t mac[6]);       /* 0: asked (the outcome comes as board_awdl_state) */
+void pk_awdl_set_carplay(int active);                   /* 1: suppress off-channel AWDL MCC while CarPlay active */
 /* one 802.11 frame (no FCS); token: a data frame's sequence number for board_awdl_tx_done, and it is sent only within FOR_US (then
  * its neighbour leaves the channel); -1: no word about it, and no end. 0 or EAGAIN (full) */
 int pk_awdl_tx(const uint8_t *frame, size_t length, int token, uint64_t for_us);

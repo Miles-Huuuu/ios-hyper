@@ -277,6 +277,15 @@ loader_keep_wanted(const char *line)
 static char     loader_events[LOADER_EVENTS_SIZE];
 static uint32_t loader_events_len;
 
+/* Tail rings keep the LATEST lines for late-session CarPlay (airplayd) and AirDrop (awdl) debugging. */
+#define LOADER_TAIL_AP_CAP   120
+#define LOADER_TAIL_AWDL_CAP 48
+#define LOADER_TAIL_LINE_MAX 200
+static char     loader_tail_ap[LOADER_TAIL_AP_CAP][LOADER_TAIL_LINE_MAX];
+static uint32_t loader_tail_ap_head, loader_tail_ap_count;
+static char     loader_tail_awdl[LOADER_TAIL_AWDL_CAP][LOADER_TAIL_LINE_MAX];
+static uint32_t loader_tail_awdl_head, loader_tail_awdl_count;
+
 static bool
 loader_line_has(const char *line, const char *word, bool at_start)
 {
@@ -309,7 +318,12 @@ loader_event_wanted(const char *line)
 		{ "apple80211: the station says: the link", true, 20, 0 },
 		{ "nw: pk: the radio is up", true, 5, 0 },
 		{ "nw: pk: band: ", true, 40, 0 },
-		{ "nw: pk: awdl: ", true, 24, 0 },
+		{ "nw: pk: awdl: ", true, 36, 0 },
+		{ "nw: pk: DEBUG awdl_", true, 12, 0 },
+		{ "nw: pk: cpdiag ", true, 64, 0 },
+		{ "nw: pk: link lost", true, 16, 0 },
+		{ "awdl0: ", true, 32, 0 },
+		{ "hakios-rec:", false, 32, 0 },
 		{ "nw: pk: WMI hw mode ", true, 8, 0 },
 		{ "nw: pk: link: ", true, 12, 0 },
 		{ "nw: pk: selected ", true, 15, 0 },
@@ -375,6 +389,41 @@ loader_event_add(const char *line)
 	loader_events_len = n;
 }
 
+static void
+loader_tail_push(char ring[][LOADER_TAIL_LINE_MAX], uint32_t cap,
+    uint32_t *head, uint32_t *count, const char *line)
+{
+	uint64_t hz = __builtin_arm_rsr64("CNTFRQ_EL0");
+	uint32_t s = hz != 0 ? (uint32_t)(__builtin_arm_rsr64("CNTVCT_EL0") / hz) : 0;
+	char *dst = ring[*head];
+	uint32_t n = 0;
+
+	dst[n++] = '[';
+	for (uint32_t d = 100000; d != 0; d /= 10) {
+		dst[n++] = (char)('0' + s / d % 10);
+	}
+	dst[n++] = ']';
+	dst[n++] = ' ';
+	for (uint32_t i = 0; n + 1 < LOADER_TAIL_LINE_MAX && line[i] != 0; i++) {
+		dst[n++] = line[i];
+	}
+	dst[n] = 0;
+	*head = (*head + 1u) % cap;
+	if (*count < cap) {
+		(*count)++;
+	}
+}
+
+static bool
+loader_airplay_noisy(const char *line)
+{
+	return loader_line_has(line, "[connection]", false) ||
+	       loader_line_has(line, "[query]", false) ||
+	       loader_line_has(line, "[xpc]", false) ||
+	       loader_line_has(line, "[thread-local-client-debug]", false) ||
+	       loader_line_has(line, "[secitemratelimit]", false);
+}
+
 /* (under the log's lock) one more character of the line being written */
 static void
 loader_keep_char(char c)
@@ -386,6 +435,15 @@ loader_keep_char(char c)
 		return;
 	}
 	loader_keep_line[loader_keep_line_len] = 0;
+	if (loader_line_has(loader_keep_line, "airplayd", false) && !loader_airplay_noisy(loader_keep_line)) {
+		loader_tail_push(loader_tail_ap, LOADER_TAIL_AP_CAP,
+		    &loader_tail_ap_head, &loader_tail_ap_count, loader_keep_line);
+	}
+	if (loader_line_has(loader_keep_line, "nw: pk: awdl:", true) ||
+	    loader_line_has(loader_keep_line, "awdl0: ", true)) {
+		loader_tail_push(loader_tail_awdl, LOADER_TAIL_AWDL_CAP,
+		    &loader_tail_awdl_head, &loader_tail_awdl_count, loader_keep_line);
+	}
 	if (loader_event_wanted(loader_keep_line)) {
 		loader_event_add(loader_keep_line);
 	}
@@ -740,6 +798,22 @@ loader_return(void)
 		loader_log_puts("\n--- events (seconds since the phone's start) ---\n");
 		for (uint32_t i = 0; i < loader_events_len; i++) {
 			loader_log_putc(loader_events[i]);
+		}
+	}
+	if (!loader_return_entered && loader_tail_ap_count != 0) {
+		loader_log_puts("\n--- airplayd tail ---\n");
+		uint32_t start = (loader_tail_ap_head + LOADER_TAIL_AP_CAP - loader_tail_ap_count) % LOADER_TAIL_AP_CAP;
+		for (uint32_t i = 0; i < loader_tail_ap_count; i++) {
+			loader_log_puts(loader_tail_ap[(start + i) % LOADER_TAIL_AP_CAP]);
+			loader_log_putc('\n');
+		}
+	}
+	if (!loader_return_entered && loader_tail_awdl_count != 0) {
+		loader_log_puts("\n--- awdl tail ---\n");
+		uint32_t start = (loader_tail_awdl_head + LOADER_TAIL_AWDL_CAP - loader_tail_awdl_count) % LOADER_TAIL_AWDL_CAP;
+		for (uint32_t i = 0; i < loader_tail_awdl_count; i++) {
+			loader_log_puts(loader_tail_awdl[(start + i) % LOADER_TAIL_AWDL_CAP]);
+			loader_log_putc('\n');
 		}
 	}
 	if (!loader_return_entered && loader_keep_len != 0) {

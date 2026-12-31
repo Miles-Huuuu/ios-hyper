@@ -98,6 +98,27 @@ static UIView *pill_view;
 static UIWindow *pill_window;
 static NSHashTable *busy_islands;
 
+static BOOL not_hidden(UIView *v);
+static CGFloat seen_alpha(UIView *v);
+
+static BOOL
+container_has_active_elem(UIView *v)
+{
+	SEL activeSel = sel_registerName("activeElement");
+	if ([v respondsToSelector:activeSel]) {
+		if (((id (*)(id, SEL))objc_msgSend)(v, activeSel) != nil) {
+			return YES;
+		}
+	}
+	SEL lmSel = sel_registerName("layoutMode");
+	if ([v respondsToSelector:lmSel]) {
+		if (((long long (*)(id, SEL))objc_msgSend)(v, lmSel) >= 2) {
+			return YES;
+		}
+	}
+	return NO;
+}
+
 static void
 update_pill_visibility(const char *why, CGSize size)
 {
@@ -108,7 +129,9 @@ update_pill_visibility(const char *why, CGSize size)
 	BOOL any = siri_active;
 	if (!any && busy_islands != nil) {
 		for (UIView *v in busy_islands.allObjects) {
-			if (v.window != nil && !v.hidden && (v.bounds.size.width > 130 || v.bounds.size.height > 39)) {
+			BOOL live = v.window != nil && not_hidden(v) && seen_alpha(v) > 0.1 &&
+			    (v.bounds.size.width > 127 || v.bounds.size.height > 38.5 || container_has_active_elem(v));
+			if (live) {
 				any = YES;
 			} else {
 				[busy_islands removeObject:v];
@@ -431,8 +454,10 @@ pill_while_busy(UIView *self, CGSize size)
 	CGFloat W = self.window.screen.bounds.size.width;
 	/* Widened vertical/horizontal tolerance so shifted islands (e.g. Siri / Apple Intelligence) also hide the static pill. */
 	BOOL at_top = r.origin.y > -32 && r.origin.y < 80 && fabs(CGRectGetMidX(r) - W / 2) < 80;
+	BOOL has_active_elem = container_has_active_elem(self);
 
-	if (on_screen(self) && at_top && (size.width > 130 || size.height > 39)) {
+	if (not_hidden(self) && seen_alpha(self) > 0.1 && at_top &&
+	    (size.width > 127 || size.height > 38.5 || has_active_elem)) {
 		[busy_islands addObject:self];
 	} else {
 		[busy_islands removeObject:self];
@@ -599,7 +624,7 @@ my_container_layout(UIView *self, SEL cmd)
 	/* (12-21) only the island that is on screen: SpringBoard lays out more than one, and the pill kept the size of whichever
 	 * came last -- the lock screen's 102.5 x 37.5 at y 13 on the Home Screen (idle there 95.5 x 36.5 at y 14), a sliver
 	 * above and below it */
-	if (pill_view != nil && !pill_fixed && not_hidden(self) && size.height > 20 && size.height <= 40 && size.width <= 140) {
+	if (pill_view != nil && !pill_fixed && on_screen(self) && size.height > 20 && size.height <= 40 && size.width <= 140) {
 		CGRect s = [self convertRect:self.bounds toCoordinateSpace:self.window.screen.coordinateSpace];
 		CGRect p = [pill_view.superview convertRect:s fromCoordinateSpace:self.window.screen.coordinateSpace];
 		CGFloat W = pill_view.superview.bounds.size.width;

@@ -327,16 +327,30 @@ link_changes(void)
 		unsigned before = fake_events;
 
 		hakios_apple80211_event(HAKIOS_STA_LINK, cases[i].status);
-		CHECK(fake_events == before + 3 && fake_event_codes[before % 16] == EVENT_SSID_CHANGED &&
-		    fake_event_codes[(before + 1) % 16] == EVENT_BSSID_CHANGED && fake_event_codes[(before + 2) % 16] == EVENT_LINK_CHANGED,
-		    "%d: the name, the access point, then the link (%u events)", cases[i].status, fake_events - before);
-		/* (the interface's name first, then the link's) */
-		CHECK(fake_last_event_length == 16 + sizeof(link), "%d: the name and the link carried: %u bytes", cases[i].status,
-		    fake_last_event_length);
-		memcpy(&link, fake_last_event_data + 16, sizeof(link));
-		CHECK(link.down == cases[i].down && link.involuntary == cases[i].involuntary && link.reason == cases[i].reason &&
-		    link.rssi == cases[i].rssi, "%d: down %u involuntary %u reason %u rssi %d", cases[i].status, link.down, link.involuntary,
-		    link.reason, link.rssi);
+		if (cases[i].status == 1) {
+			CHECK(fake_events == before + 4 && fake_event_codes[before % 16] == EVENT_SSID_CHANGED &&
+			    fake_event_codes[(before + 1) % 16] == EVENT_BSSID_CHANGED &&
+			    fake_event_codes[(before + 2) % 16] == EVENT_LINK_CHANGED &&
+			    fake_event_codes[(before + 3) % 16] == EVENT_LQM_CHANGED,
+			    "%d: ssid, bssid, link, then lqm (%u events)", cases[i].status, fake_events - before);
+			CHECK(fake_last_event_length == 16 + sizeof(struct apple80211_lqm_event) &&
+			    sizeof(struct apple80211_lqm_event) == 592,
+			    "%d: lqm event length %u bytes", cases[i].status, fake_last_event_length);
+			CHECK(fake_last_event_data[16] == 1 &&
+			    *(const int32_t *)(fake_last_event_data + 20) == cases[i].rssi,
+			    "%d: lqm valid=1 rssi=%d", cases[i].status, cases[i].rssi);
+		} else {
+			CHECK(fake_events == before + 3 && fake_event_codes[before % 16] == EVENT_SSID_CHANGED &&
+			    fake_event_codes[(before + 1) % 16] == EVENT_BSSID_CHANGED &&
+			    fake_event_codes[(before + 2) % 16] == EVENT_LINK_CHANGED,
+			    "%d: the name, the access point, then the link (%u events)", cases[i].status, fake_events - before);
+			CHECK(fake_last_event_length == 16 + sizeof(link), "%d: the name and the link carried: %u bytes", cases[i].status,
+			    fake_last_event_length);
+			memcpy(&link, fake_last_event_data + 16, sizeof(link));
+			CHECK(link.down == cases[i].down && link.involuntary == cases[i].involuntary && link.reason == cases[i].reason &&
+			    link.rssi == cases[i].rssi, "%d: down %u involuntary %u reason %u rssi %d", cases[i].status, link.down,
+			    link.involuntary, link.reason, link.rssi);
+		}
 	}
 	hakios_apple80211_event(HAKIOS_STA_SCAN_DONE, 0);
 	CHECK(fake_last_event.event_code == EVENT_SCAN_DONE && fake_last_event_length == 16, "an event without data: the name alone");

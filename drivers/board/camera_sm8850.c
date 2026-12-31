@@ -1702,15 +1702,16 @@ phy_lane(uint32_t base, bool clock_lane)
 }
 
 /*
- * The current camera's CSIPHY (cur->phy): supplies (dt: csi-vdd-1p2 = L1D_E0 on every PHY -- cam8 had voted L9B_E0 for
- * PHY 4, kept as it works; csi-vdd-0p9 = L3I_E0 for PHY 0 / 1, L3D_E0 for 2 / 4), PHY 4's AON select, its timer
+ * The current camera's CSIPHY (cur->phy): supplies (DT verified on popsicle-hyperos.dtb: csi-vdd-1p2 = L1D_E0 on all six
+ * PHYs csiphy0..5; L9B_E0 / pmh0101_l9 is fixed 3.3 V for /soc/xiaomi_fingerprint only -- removed legacy cam8 vdd12_old
+ * 1.2 V vote on L9B_E0 to prevent clobbering the fingerprint rail on shared apps_rsc drv-2; csi-vdd-0p9 = L3I_E0 for
+ * PHY 0 / 1, L3D_E0 for 2 / 4), PHY 4's AON select, its timer
  * (csiNphytimer RCG 400 MHz) and branches, then cam_csiphy_core.c's START_DEV as for PHY 4 before, D-PHY or C-PHY.
  * A PHY's registers are mapped once (the mappings kept: a camera switch maps another).
  */
 static bool
 csiphy_on(void)
 {
-	static const struct supply vdd12_old = { "csi-vdd-1p2", "L9B_E0", 1200, true, 0, 0, true };
 	static const struct supply vdd12 = { "csi-vdd-1p2", "L1D_E0", 1200, true, 0, 0, true };
 	static const uint32_t timer_rcg[5] = { 0x20000, 0x20024, 0x20044, 0x20064, 0x20084 };
 	static const uint32_t timer_branch[5] = { 0x20018, 0x2003c, 0x2005c, 0x2007c, 0x2009c };
@@ -1725,7 +1726,7 @@ csiphy_on(void)
 	struct rcg timer = { timer_names[cur->phy], timer_rcg[cur->phy], 3 /* PLL0 odd = 400 MHz */, 2, 400 };
 	unsigned n = cur->phy;
 
-	if ((n == 4 && !supply(&vdd12_old, true)) || !supply(&vdd12, true) || !supply(&vdd09, true)) {
+	if (!supply(&vdd12, true) || !supply(&vdd09, true)) {
 		return false;
 	}
 	if (n == 4) {

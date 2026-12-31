@@ -551,6 +551,22 @@ torch_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
 
 /* what is lit now: the level, 0 if nothing */
 static uint32_t shown;
+static uint64_t torch_blank_until_ms;
+extern void hakios_backlight_torch_set(bool active);
+
+static uint64_t now_ms(void);
+
+bool
+hakios_torch_als_blanked(void)
+{
+	uint32_t s = __atomic_load_n(&shown, __ATOMIC_ACQUIRE);
+	uint64_t until = __atomic_load_n(&torch_blank_until_ms, __ATOMIC_ACQUIRE);
+
+	if (s != 0) {
+		return true;
+	}
+	return until != 0 && now_ms() < until;
+}
 
 static int
 torch_read(__unused dev_t dev, struct uio *uio, __unused int ioflag)
@@ -614,20 +630,38 @@ serve(void)
 			want = 0;
 		}
 		if (want != applied) {
+			if (want != 0) {
+				__atomic_store_n(&torch_blank_until_ms, now + 3500ULL, __ATOMIC_RELEASE);
+				hakios_backlight_torch_set(true);
+			}
 			if (want == 0 ? dark() : light(want)) {
 				if (applied == 0) {
 					since = now;
 					times++;
 				}
 				if (want == 0) {
+					__atomic_store_n(&torch_blank_until_ms, now + 3500ULL, __ATOMIC_RELEASE);
 					note("off (Darwin asked for 0)");
 				} else {
 					note("ON (Darwin asked for %u of 1000; the battery %d C)", wanted, hakios_battery_temperature());
 				}
 				applied = want;
-				shown = want;
+				__atomic_store_n(&shown, want, __ATOMIC_RELEASE);
 			} else {
+				if (applied == 0) {
+					__atomic_store_n(&torch_blank_until_ms, 0ULL, __ATOMIC_RELEASE);
+					hakios_backlight_torch_set(false);
+				}
 				break;
+			}
+		}
+		if (applied != 0) {
+			__atomic_store_n(&torch_blank_until_ms, now + 3500ULL, __ATOMIC_RELEASE);
+		} else {
+			uint64_t until = __atomic_load_n(&torch_blank_until_ms, __ATOMIC_ACQUIRE);
+			if (until != 0 && now >= until) {
+				__atomic_store_n(&torch_blank_until_ms, 0ULL, __ATOMIC_RELEASE);
+				hakios_backlight_torch_set(false);
 			}
 		}
 		if (applied != 0 && now - since >= max_secs * 1000ull) {

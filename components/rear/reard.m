@@ -36,12 +36,16 @@
 #include <math.h>
 #include <notify.h>
 #include <objc/message.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
+#include <sys/wait.h>
 #include <unistd.h>
+extern char **environ;
 #include "rear_motion.h"
 
 #define SEEN_W          976
@@ -4811,6 +4815,103 @@ main(void)
 				g_force_aod = false;
 				say("notification %u (icon %d, text %d)", g_note_no, g_note_icon != nil, g_note_text != nil);
 				note_activity("notification"); refresh();
+			}
+		});
+		int rec_token = 0;
+		static uint64_t last_rec_toggle_ms;
+		static pid_t g_rec_pid;
+		void (^rec_log)(NSString *) = ^(NSString *msg) {
+			char buf[384];
+			int n = snprintf(buf, sizeof(buf), "[%ld] reard: %s\n", (long)time(NULL), msg.UTF8String ?: "");
+			if (n > 0) {
+				mkdir("/var/mobile/tmp", 0700);
+				chown("/var/mobile/tmp", 501, 501);
+				struct stat st;
+				int fl = O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC;
+				if (stat("/var/mobile/tmp/hakios-rec.log", &st) == 0 && st.st_size > 65536) {
+					fl = O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC;
+				}
+				int fd = open("/var/mobile/tmp/hakios-rec.log", fl, 0644);
+				if (fd >= 0) {
+					(void)write(fd, buf, (size_t)(n > (int)sizeof(buf) ? (int)sizeof(buf) : n));
+					close(fd);
+					chown("/var/mobile/tmp/hakios-rec.log", 501, 501);
+				}
+			}
+		};
+		notify_register_dispatch("com.hakios.action.record.toggle", &rec_token, dispatch_get_main_queue(), ^(int token) {
+			(void)token;
+			uint64_t tms = now_ms();
+			if (last_rec_toggle_ms != 0 && tms >= last_rec_toggle_ms && (tms - last_rec_toggle_ms) < 500) {
+				return;
+			}
+			last_rec_toggle_ms = tms;
+			@autoreleasepool {
+				NSString *s = [NSString stringWithContentsOfFile:@"/var/mobile/tmp/hakios-rec.pid"
+				                                        encoding:NSUTF8StringEncoding error:nil];
+				pid_t pid = g_rec_pid > 1 ? g_rec_pid : (s ? (pid_t)[s intValue] : 0);
+				if (pid > 1) {
+					int wst = 0;
+					pid_t wp = waitpid(pid, &wst, WNOHANG);
+					if (wp == pid) {
+						rec_log([NSString stringWithFormat:@"reaped exited pid %d status=%d", (int)pid, wst]);
+						pid = 0;
+						g_rec_pid = 0;
+					}
+				}
+				BOOL active = (pid > 1 && kill(pid, 0) == 0);
+				rec_log([NSString stringWithFormat:@"toggle received pid=%d active=%d", (int)pid, active ? 1 : 0]);
+				if (active) {
+					(void)kill(pid, SIGTERM);
+					say("record toggle -> stopping pid %d", (int)pid);
+					rec_log([NSString stringWithFormat:@"sent SIGTERM to pid %d", (int)pid]);
+					g_note_app = L(@"Recorder", @"录音");
+					g_note_title = L(@"Recording saved", @"录音已保存");
+					g_note_text = L(@"Files > On My iPhone > 录音", @"文件 > 我的 iPhone > 录音");
+				} else {
+					pid_t child = 0;
+					char *args[] = { "/hakios/bin/hakios-rec", NULL };
+					posix_spawnattr_t attr;
+					posix_spawn_file_actions_t fa;
+					posix_spawnattr_init(&attr);
+					posix_spawnattr_setflags(&attr, POSIX_SPAWN_CLOEXEC_DEFAULT);
+					posix_spawn_file_actions_init(&fa);
+					posix_spawn_file_actions_addopen(&fa, 0, "/dev/null", O_RDONLY, 0);
+					posix_spawn_file_actions_addopen(&fa, 1, "/dev/null", O_WRONLY, 0);
+					posix_spawn_file_actions_addopen(&fa, 2, "/dev/null", O_WRONLY, 0);
+					int rc = posix_spawn(&child, args[0], &fa, &attr, args, environ);
+					posix_spawn_file_actions_destroy(&fa);
+					posix_spawnattr_destroy(&attr);
+					if (rc == 0 && child > 0) {
+						g_rec_pid = child;
+						say("record toggle -> spawned hakios-rec pid %d", (int)child);
+						rec_log([NSString stringWithFormat:@"spawned hakios-rec pid=%d", (int)child]);
+						dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+							int st = 0;
+							pid_t wr = waitpid(child, &st, 0);
+							dispatch_async(dispatch_get_main_queue(), ^{
+								if (g_rec_pid == child) { g_rec_pid = 0; }
+							});
+							say("hakios-rec pid %d exited (wr=%d status=%d)", (int)child, (int)wr, st);
+							rec_log([NSString stringWithFormat:@"exited pid=%d wr=%d status=%#x", (int)child, (int)wr, st]);
+						});
+						g_note_app = L(@"Recorder", @"录音");
+						g_note_title = L(@"Recording…", @"正在录音…");
+						g_note_text = L(@"Hold Volume Up again to stop", @"再次长按音量上键结束");
+					} else {
+						say("record toggle -> posix_spawn failed (%d)", rc);
+						rec_log([NSString stringWithFormat:@"posix_spawn failed rc=%d errno=%d", rc, errno]);
+						return;
+					}
+				}
+				if (g_user_power) {
+					g_note_icon = nil;
+					g_note_until = [NSDate dateWithTimeIntervalSinceNow:4.0];
+					g_note_no++;
+					g_force_aod = false;
+					note_activity("notification");
+					refresh();
+				}
 			}
 		});
 		dispatch_resume(tick); rc_start(); touch_start(); dispatch_main();

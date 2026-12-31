@@ -23,6 +23,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
 #include <stdarg.h>
@@ -260,6 +261,93 @@ torch_on_this_boot(void)
 	return sysctlbyname("kern.bootargs", args, &size, NULL, 0) == 0 && strstr(args, "torch=3") != NULL;
 }
 
+static uint32_t
+torch_hw_level(void)
+{
+	uint32_t val = 0;
+	int fd = open("/dev/hakios-torch", O_RDONLY | O_CLOEXEC);
+
+	if (fd < 0) {
+		return lit ? 1000u : 0u;
+	}
+	ssize_t n = read(fd, &val, sizeof(val));
+	close(fd);
+	return n == (ssize_t)sizeof(val) ? val : (lit ? 1000u : 0u);
+}
+
+static void
+flashlight_haptic_tick(void)
+{
+	typedef void (*play_fn)(uint32_t);
+	static play_fn play;
+	static bool looked;
+
+	if (!looked) {
+		looked = true;
+		void *fw = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY);
+		play = fw ? (play_fn)dlsym(fw, "AudioServicesPlaySystemSound") : NULL;
+	}
+	if (play != NULL) {
+		play(1519); /* brief peek haptic */
+	}
+}
+
+static void
+watch_flashlight_toggle(void)
+{
+	static int tok = NOTIFY_TOKEN_INVALID;
+
+	if (tok != NOTIFY_TOKEN_INVALID) {
+		return;
+	}
+	if (notify_register_dispatch("com.hakios.action.flashlight.toggle", &tok, dispatch_get_main_queue(), ^(int token) {
+		(void)token;
+		id controller = shared_controller();
+		id av = (controller != nil && controller_flashlight(controller) != nil) ?
+		    controller_flashlight(controller) : own_flashlight;
+		/* Sync against kernel /dev/hakios-torch so 30 s hardware safety auto-off never desyncs toggle state. */
+		uint32_t hw = torch_hw_level();
+		bool was_lit = lit;
+		bool want_on = (hw == 0);
+
+		lit = want_on;
+		if (av != nil) {
+			if (want_on && was_lit && hw == 0) {
+				/* Hardware 30 s safety timer auto-shutoff leaves torch.c waiting_for_off=true.
+				 * Send 0 first and wait >20 ms so the kernel resets waiting_for_off before lighting again. */
+				av_power(av, false);
+				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+					if (lit) {
+						av_power(av, true);
+					}
+				});
+			} else {
+				av_power(av, want_on); /* always max level 1.0f (1000/1000) when turning on */
+			}
+		} else {
+			int fd = open("/dev/hakios-torch", O_WRONLY | O_CLOEXEC);
+			if (fd >= 0) {
+				uint32_t lv = want_on ? 1000u : 0u;
+				if (want_on && was_lit && hw == 0) {
+					uint32_t zero = 0;
+					(void)write(fd, &zero, sizeof(zero));
+					usleep(40000);
+				}
+				(void)write(fd, &lv, sizeof(lv));
+				close(fd);
+				fl_say("direct /dev/hakios-torch -> %u", lv);
+			}
+		}
+		if (controller != nil && orig_set_level != NULL) {
+			((void (*)(id, SEL, unsigned long long))orig_set_level)(controller, sel_registerName("setLevel:"), want_on ? 4 : 0);
+		}
+		flashlight_haptic_tick();
+		fl_say("shortcut toggle -> %s (was_lit=%d prev_hw=%u)", want_on ? "ON(1000)" : "OFF", was_lit ? 1 : 0, hw);
+	}) == NOTIFY_STATUS_OK) {
+		fl_say("watching com.hakios.action.flashlight.toggle");
+	}
+}
+
 static void
 take_controller(int tries)
 {
@@ -290,6 +378,7 @@ take_controller(int tries)
 		give_controller_a_flashlight();
 	});
 	hook_module_when_loaded(0);
+	watch_flashlight_toggle();
 	fl_say("built in (libhakios-sb): Control Center's and the lock screen's flashlight through AVFlashlight");
 }
 
