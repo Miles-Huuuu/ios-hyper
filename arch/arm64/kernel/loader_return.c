@@ -545,6 +545,79 @@ loader_log_linearize(void)
 	loader_log_len = LOADER_LOG_HEAD + LOADER_LOG_RING;
 }
 
+/*
+ * Read-only linearized view of loader_log for user space (kern.hakios.boot_log).
+ * Matches boot_b IOSHLOG2 order without mutating loader_log* or touching loader_log_scratch,
+ * so returning to HyperOS later still writes the complete log as usual.
+ */
+uint32_t loader_log_copy_linear(uint32_t offset, char *dst, uint32_t cap, uint32_t *total_out);
+uint32_t
+loader_log_copy_linear(uint32_t offset, char *dst, uint32_t cap, uint32_t *total_out)
+{
+	static const char note[] = "\n\n[... the log between the first 256 KB and the last 1 MB was dropped ...]\n\n";
+	const uint32_t note_len = (uint32_t)(sizeof(note) - 1u);
+	bool linear = os_atomic_load(&loader_log_linear, relaxed);
+	bool wrapped = os_atomic_load(&loader_log_wrapped, relaxed);
+	uint32_t len = os_atomic_load(&loader_log_len, relaxed);
+	uint32_t ring_at = os_atomic_load(&loader_log_ring_at, relaxed);
+
+	if (len > LOADER_LOG_SIZE) {
+		len = LOADER_LOG_SIZE;
+	}
+	if (ring_at >= LOADER_LOG_RING) {
+		ring_at = 0;
+	}
+
+	const char *seg_ptr[4];
+	uint32_t seg_len[4];
+	int nseg = 0;
+
+	if (linear || !wrapped) {
+		seg_ptr[0] = loader_log;
+		seg_len[0] = len;
+		nseg = 1;
+	} else {
+		seg_ptr[0] = loader_log;
+		seg_len[0] = LOADER_LOG_HEAD;
+		seg_ptr[1] = note;
+		seg_len[1] = note_len;
+		seg_ptr[2] = loader_log + LOADER_LOG_HEAD + ring_at;
+		seg_len[2] = LOADER_LOG_RING - ring_at;
+		seg_ptr[3] = loader_log + LOADER_LOG_HEAD;
+		seg_len[3] = ring_at;
+		nseg = 4;
+	}
+
+	uint32_t total = 0;
+	for (int i = 0; i < nseg; i++) {
+		total += seg_len[i];
+	}
+	if (total_out != NULL) {
+		*total_out = total;
+	}
+	if (dst == NULL || cap == 0 || offset >= total) {
+		return 0;
+	}
+
+	uint32_t copied = 0, pos = 0;
+	for (int i = 0; i < nseg && copied < cap; i++) {
+		uint32_t sl = seg_len[i];
+		if (offset >= pos + sl) {
+			pos += sl;
+			continue;
+		}
+		uint32_t start = (offset > pos) ? (offset - pos) : 0;
+		uint32_t take = sl - start;
+		if (take > cap - copied) {
+			take = cap - copied;
+		}
+		__builtin_memcpy(dst + copied, seg_ptr[i] + start, take);
+		copied += take;
+		pos += sl;
+	}
+	return copied;
+}
+
 /* Patched by the loader: { magic, PA of its return stub, checkpoint to stop at, PA - VA }. See start.s. */
 extern uint64_t loader_stub_slot[4];
 

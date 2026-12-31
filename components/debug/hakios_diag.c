@@ -518,6 +518,42 @@ dump_fp_sysctls(FILE *out, char *last_gfus, size_t last_cap)
 	}
 }
 
+static void
+dump_full_boot_log(FILE *out, bool raw)
+{
+	size_t sz = 0;
+	if (sysctlbyname("kern.hakios.boot_log", NULL, &sz, NULL, 0) != 0 || sz == 0) {
+		fprintf(out, "  (kern.hakios.boot_log unavailable on this kernel; rebuild boot_b r69+)\n");
+		return;
+	}
+	size_t cap = sz + 65536u;
+	if (cap > 2u * 1024u * 1024u) {
+		cap = 2u * 1024u * 1024u;
+	}
+	char *buf = malloc(cap);
+	if (!buf) {
+		fprintf(out, "  (malloc %zu failed)\n", cap);
+		return;
+	}
+	size_t got = cap - 1u;
+	if (sysctlbyname("kern.hakios.boot_log", buf, &got, NULL, 0) != 0) {
+		fprintf(out, "  (sysctlbyname kern.hakios.boot_log failed: errno=%d)\n", errno);
+		free(buf);
+		return;
+	}
+	while (got > 0 && buf[got - 1u] == '\0') {
+		got--;
+	}
+	if (!raw) {
+		fprintf(out, "-- kern.hakios.boot_log (%zu bytes, matches boot_b IOSHLOG2) --\n", got);
+	}
+	(void)fwrite(buf, 1u, got, out);
+	if (got > 0 && buf[got - 1u] != '\n') {
+		fputc('\n', out);
+	}
+	free(buf);
+}
+
 int
 main(int argc, char **argv)
 {
@@ -527,6 +563,7 @@ main(int argc, char **argv)
 	const char *section = "all";
 	bool do_probe = true;
 	bool to_console = false;
+	bool raw = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--section") == 0 && i + 1 < argc) {
 			section = argv[++i];
@@ -534,7 +571,23 @@ main(int argc, char **argv)
 			do_probe = false;
 		} else if (strcmp(argv[i], "--to-console") == 0) {
 			to_console = true;
+		} else if (strcmp(argv[i], "--raw") == 0) {
+			raw = true;
 		}
+	}
+
+	bool want_full = (strcmp(section, "full") == 0);
+	if (want_full) {
+		if (!raw) {
+			time_t now = time(NULL);
+			struct tm tm_now;
+			localtime_r(&now, &tm_now);
+			char ts[64];
+			strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+			printf("=== Hyper-IOS Full Boot Log (%s) ===\n", ts);
+		}
+		dump_full_boot_log(stdout, raw);
+		return 0;
 	}
 
 	bool want_fp  = (strcmp(section, "all") == 0 || strcmp(section, "fp") == 0);

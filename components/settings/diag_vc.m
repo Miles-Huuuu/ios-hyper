@@ -25,6 +25,8 @@ extern char **environ;
 	UITextView *_textView;
 	UIButton *_refreshBtn;
 	NSString *_lastOutput;
+	NSURL *_lastFullFileURL;
+	BOOL _lastWasFull;
 }
 
 - (instancetype)initWithChinese:(BOOL)zh
@@ -66,6 +68,7 @@ extern char **environ;
 		[self t:@"指纹" en:@"FP"],
 		[self t:@"红外" en:@"IR"],
 		[self t:@"2FA/网络" en:@"2FA/Net"],
+		[self t:@"完整日志" en:@"Full"],
 	]];
 	_secSeg.selectedSegmentIndex = 0;
 	[_secSeg addTarget:self action:@selector(onRefresh) forControlEvents:UIControlEventValueChanged];
@@ -132,6 +135,7 @@ extern char **environ;
 	case 1: return @"fp";
 	case 2: return @"ir";
 	case 3: return @"net";
+	case 4: return @"full";
 	default: return @"all";
 	}
 }
@@ -139,23 +143,41 @@ extern char **environ;
 - (void)onRefresh
 {
 	NSString *sec = [self sectionArg];
+	BOOL isFull = [sec isEqualToString:@"full"];
 	_refreshBtn.enabled = NO;
-	_textView.text = [self t:@"正在运行 /hakios/bin/hakios-diag..." en:@"Running /hakios/bin/hakios-diag..."];
+	_textView.text = isFull
+		? [self t:@"正在读取完整内核日志 (kern.hakios.boot_log)..." en:@"Reading full boot log (kern.hakios.boot_log)..."]
+		: [self t:@"正在运行 /hakios/bin/hakios-diag..." en:@"Running /hakios/bin/hakios-diag..."];
 
 	__weak typeof(self) ws = self;
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-		NSString *out = [self runDiagWithSection:sec];
+		NSURL *fullURL = nil;
+		NSString *out = [self runDiagWithSection:sec fullFileURL:&fullURL];
 		dispatch_async(dispatch_get_main_queue(), ^{
 			typeof(self) s = ws;
 			if (!s) return;
 			s->_refreshBtn.enabled = YES;
+			s->_lastWasFull = isFull;
+			s->_lastFullFileURL = fullURL;
 			s->_lastOutput = out ?: @"";
 			s->_textView.text = s->_lastOutput;
+			if (isFull && fullURL) {
+				NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:fullURL.path error:nil];
+				unsigned long long fsz = [attr fileSize];
+				s->_hintLabel.text = [NSString stringWithFormat:@"%@",
+					[s t:[NSString stringWithFormat:@"完整日志共 %.1f KB（预览仅显示末尾 64 KB 防卡顿），点「分享导出」发送完整 .txt 文件。", fsz / 1024.0]
+					  en:[NSString stringWithFormat:@"Full log is %.1f KB (showing last 64 KB). Tap Share to export the complete .txt file.", fsz / 1024.0]]];
+				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
+			} else {
+				s->_hintLabel.text = [s t:@"采集时会自动同步摘要到 boot_b 离线日志（切回澎湃 OS 用工具箱 APK 也可读取）。"
+				                       en:@"Summary is also mirrored to boot_b ring log for SwitchToIos APK."];
+				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
+			}
 		});
 	});
 }
 
-- (NSString *)runDiagWithSection:(NSString *)sec
+- (NSString *)runDiagWithSection:(NSString *)sec fullFileURL:(NSURL *__autoreleasing *)fullURLOut
 {
 	const char *bin = "/hakios/bin/hakios-diag";
 	if (access(bin, X_OK) != 0) {
@@ -166,6 +188,7 @@ extern char **environ;
 		return [NSString stringWithFormat:@"Error: pipe() failed (%d)", errno];
 	}
 
+	BOOL isFull = [sec isEqualToString:@"full"];
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
 	posix_spawn_file_actions_addclose(&fa, pfd[0]);
@@ -175,10 +198,11 @@ extern char **environ;
 
 	char secBuf[16];
 	strlcpy(secBuf, sec.UTF8String, sizeof(secBuf));
-	char *argv[] = { (char *)bin, "--section", secBuf, "--to-console", NULL };
+	char *argv_norm[] = { (char *)bin, "--section", secBuf, "--to-console", NULL };
+	char *argv_full[] = { (char *)bin, "--section", secBuf, NULL };
 
 	pid_t pid = 0;
-	int rc = posix_spawn(&pid, bin, &fa, NULL, argv, environ);
+	int rc = posix_spawn(&pid, bin, &fa, NULL, isFull ? argv_full : argv_norm, environ);
 	posix_spawn_file_actions_destroy(&fa);
 	close(pfd[1]);
 	if (rc != 0) {
@@ -186,10 +210,11 @@ extern char **environ;
 		return [NSString stringWithFormat:@"Error: posix_spawn(%s) failed (%d)", bin, rc];
 	}
 
+	NSUInteger maxBytes = isFull ? (2 * 1024 * 1024) : (512 * 1024);
 	NSMutableData *data = [NSMutableData data];
-	char chunk[4096];
+	char chunk[8192];
 	struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
-	while (data.length < 512 * 1024 && poll(&pf, 1, 5000) > 0) {
+	while (data.length < maxBytes && poll(&pf, 1, 10000) > 0) {
 		ssize_t n = read(pfd[0], chunk, sizeof(chunk));
 		if (n <= 0) {
 			break;
@@ -200,6 +225,21 @@ extern char **environ;
 	int st = 0;
 	(void)waitpid(pid, &st, 0);
 
+	if (isFull && data.length > 0) {
+		NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"hyper-ios-full-boot.txt"];
+		if ([data writeToFile:path atomically:YES] && fullURLOut) {
+			*fullURLOut = [NSURL fileURLWithPath:path];
+		}
+		NSUInteger previewLen = 64 * 1024;
+		if (data.length > previewLen) {
+			NSData *tail = [data subdataWithRange:NSMakeRange(data.length - previewLen, previewLen)];
+			NSString *tailStr = [[NSString alloc] initWithData:tail encoding:NSUTF8StringEncoding]
+				?: [[NSString alloc] initWithData:tail encoding:NSISOLatin1StringEncoding];
+			return [NSString stringWithFormat:@"[... 共 %lu 字节，以下显示末尾 64 KB；点「分享导出」导出完整 .txt ...]\n%@",
+				(unsigned long)data.length, tailStr ?: @""];
+		}
+	}
+
 	NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 	if (!text) {
 		text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
@@ -209,6 +249,22 @@ extern char **environ;
 
 - (void)onCopy
 {
+	if (_lastWasFull && _lastFullFileURL) {
+		NSData *d = [NSData dataWithContentsOfURL:_lastFullFileURL];
+		if (d.length > 0) {
+			NSString *full = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]
+				?: [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding];
+			if (full.length > 0) {
+				UIPasteboard.generalPasteboard.string = full;
+				_hintLabel.text = [NSString stringWithFormat:@"✓ %@ (%lu %@)",
+					[self t:@"已复制完整日志到剪贴板" en:@"Copied full log to clipboard"],
+					(unsigned long)full.length,
+					[self t:@"字符" en:@"chars"]];
+				_hintLabel.textColor = UIColor.systemGreenColor;
+				return;
+			}
+		}
+	}
 	if (_lastOutput.length == 0) {
 		return;
 	}
@@ -222,10 +278,15 @@ extern char **environ;
 
 - (void)onShare
 {
-	if (_lastOutput.length == 0) {
+	NSArray *items = nil;
+	if (_lastWasFull && _lastFullFileURL && [[NSFileManager defaultManager] fileExistsAtPath:_lastFullFileURL.path]) {
+		items = @[ _lastFullFileURL ];
+	} else if (_lastOutput.length > 0) {
+		items = @[ _lastOutput ];
+	} else {
 		return;
 	}
-	UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:@[ _lastOutput ]
+	UIActivityViewController *avc = [[UIActivityViewController alloc] initWithActivityItems:items
 	                                                                  applicationActivities:nil];
 	avc.popoverPresentationController.sourceView = self.view;
 	avc.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2, 80, 1, 1);

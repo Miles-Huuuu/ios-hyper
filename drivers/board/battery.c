@@ -74,6 +74,38 @@ SYSCTL_INT(_kern_hakios, OID_AUTO, battery_soc_estimated, CTLFLAG_RD | CTLFLAG_L
 SYSCTL_INT(_kern_hakios, OID_AUTO, battery_charger_action, CTLFLAG_RD | CTLFLAG_LOCKED,
     &battery_charger_action, 0, "last Qualcomm charger action, for diagnostics");
 
+extern uint32_t loader_log_copy_linear(uint32_t offset, char *dst, uint32_t cap, uint32_t *total_out);
+
+static int
+sysctl_hakios_boot_log SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t total = 0;
+	(void)loader_log_copy_linear(0, NULL, 0, &total);
+	if (req->oldptr == USER_ADDR_NULL) {
+		req->oldidx = (size_t)total + 1u;
+		return 0;
+	}
+	char chunk[1024];
+	uint32_t off = 0;
+	while (off < total) {
+		uint32_t got = loader_log_copy_linear(off, chunk, sizeof(chunk), &total);
+		if (got == 0) {
+			break;
+		}
+		int err = SYSCTL_OUT(req, chunk, got);
+		if (err != 0) {
+			return err;
+		}
+		off += got;
+	}
+	char nul = '\0';
+	return SYSCTL_OUT(req, &nul, 1u);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, boot_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_hakios_boot_log, "A", "Full linearized boot_b-equivalent kernel/console log");
+
 /* what was loaded so far is loaded before what follows (the loader writes the cache on another core) */
 static inline void
 barrier(void)
