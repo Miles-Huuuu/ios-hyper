@@ -284,6 +284,10 @@ tags yet, so the current work is one section.
 - The two fastest cores stop at 3.65 GHz instead of 4.61: half the power at the top (`scmi_prime_max=0`: as before)
 - The two fastest cores idle slower while the display is off (`scmi_prime_idle=0`: as before)
 
+## 2026-12-31
+
+- JIT for the apps you pick (Settings > Xiaomi > JIT), which emulators need; off until you turn an app on
+
 ## Unreleased: one image for a phone, a phone's own repository, Bluetooth, the kernel's own UFS driver
 
 ### For whoever brings up a phone
