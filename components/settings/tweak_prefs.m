@@ -2408,10 +2408,16 @@ search_log_file(const char *c)
 	if (c == NULL) {
 		return;
 	}
-	int lfd = open("/private/var/tmp/search_trace.log", O_WRONLY | O_CREAT | O_APPEND | O_NOCTTY, 0644);
+	/* r87: one fd kept for the trace file (was open+write+close per line) */
+	static int lfd = -1;
+	if (lfd < 0) {
+		int fd = open("/private/var/tmp/search_trace.log", O_WRONLY | O_CREAT | O_APPEND | O_NOCTTY, 0644);
+		if (fd >= 0) {
+			lfd = fd;
+		}
+	}
 	if (lfd >= 0) {
 		(void)write(lfd, c, strlen(c));
-		close(lfd);
 	}
 }
 
@@ -2432,10 +2438,16 @@ search_say(NSString *fmt, ...)
 	const char *c = line.UTF8String;
 	search_log_file(c);
 	if (n < 36 && c != NULL) {
-		int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
-		if (fd >= 0) {
-			(void)write(fd, c, strlen(c));
-			close(fd);
+		/* r87: one console fd kept for the process (was open+write+close per line) */
+		static int console = -1;
+		if (console < 0) {
+			int fd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+			if (fd >= 0) {
+				console = fd;
+			}
+		}
+		if (console >= 0) {
+			(void)write(console, c, strlen(c));
 		}
 	}
 }

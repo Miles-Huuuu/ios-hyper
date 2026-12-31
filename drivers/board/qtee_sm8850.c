@@ -2387,6 +2387,8 @@ qtee8_ctl_exec_locked(const char *arg)
 		}
 		uint32_t env_err = 0, cmd_err = 0;
 		qtee8_trace_cbs = true;
+		/* r87: reset the callback trace counter per ctl command (was never reset: cap 32 at L989 silenced cb[] after ~4 reprobes) */
+		qtee8_trace_cb_n = 0u;
 		int sr = qtee8_send_gf_cmd_locked(qtee8_ctl_obj, qtee8_dyn_regions[0].arch_type,
 		    cmd, len, &env_err, &cmd_err);
 		qtee8_trace_cbs = false;
