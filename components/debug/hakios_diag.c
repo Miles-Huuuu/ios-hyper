@@ -460,6 +460,64 @@ probe_ir_dev(FILE *out, bool do_probe, char *summary, size_t sum_cap)
 	close(fd);
 }
 
+static void
+dump_fp_sysctls(FILE *out, char *last_gfus, size_t last_cap)
+{
+	int32_t ready = -1, shm_mode = -1;
+	uint32_t ta_obj = 0, start_err = 0, ver_err = 0, spi_err = 0, spi_val = 0;
+	uint64_t time_ops = 0, rpmb_blk = 0, fs_blk = 0, gpfs_blk = 0;
+	size_t sz;
+
+	sz = sizeof(ready);    (void)sysctlbyname("kern.hakios.qtee_ready", &ready, &sz, NULL, 0);
+	sz = sizeof(shm_mode); (void)sysctlbyname("kern.hakios.qtee_shm_mode", &shm_mode, &sz, NULL, 0);
+	sz = sizeof(ta_obj);   (void)sysctlbyname("kern.hakios.qtee_last_ta_obj", &ta_obj, &sz, NULL, 0);
+	sz = sizeof(start_err);(void)sysctlbyname("kern.hakios.gfus_start_err", &start_err, &sz, NULL, 0);
+	sz = sizeof(ver_err);  (void)sysctlbyname("kern.hakios.gfus_ver_err", &ver_err, &sz, NULL, 0);
+	sz = sizeof(spi_err);  (void)sysctlbyname("kern.hakios.gfus_spi_err", &spi_err, &sz, NULL, 0);
+	sz = sizeof(spi_val);  (void)sysctlbyname("kern.hakios.gfus_spi_val", &spi_val, &sz, NULL, 0);
+	sz = sizeof(time_ops); (void)sysctlbyname("kern.hakios.qtee_time_ops", &time_ops, &sz, NULL, 0);
+	sz = sizeof(rpmb_blk); (void)sysctlbyname("kern.hakios.qtee_rpmb_blocked", &rpmb_blk, &sz, NULL, 0);
+	sz = sizeof(fs_blk);   (void)sysctlbyname("kern.hakios.qtee_fs_blocked", &fs_blk, &sz, NULL, 0);
+	sz = sizeof(gpfs_blk); (void)sysctlbyname("kern.hakios.qtee_gpfs_blocked", &gpfs_blk, &sz, NULL, 0);
+
+	fprintf(out, "  sysctls: qtee_ready=%d shm_mode=%d ta_obj=%u\n", ready, shm_mode, ta_obj);
+	fprintf(out, "           start_err=%u ver_err=%u spi_err=%u spi_val=%#x\n",
+	        start_err, ver_err, spi_err, spi_val);
+	fprintf(out, "           time_ops=%llu rpmb_blk=%llu fs_blk=%llu gpfs_blk=%llu\n",
+	        (unsigned long long)time_ops, (unsigned long long)rpmb_blk,
+	        (unsigned long long)fs_blk, (unsigned long long)gpfs_blk);
+
+	char summary[512] = {0};
+	sz = sizeof(summary) - 1;
+	if (sysctlbyname("kern.hakios.gfus_summary", summary, &sz, NULL, 0) == 0 && summary[0]) {
+		fprintf(out, "  gfus_summary: %s\n", summary);
+		if (last_gfus && last_cap > 0) {
+			snprintf(last_gfus, last_cap, "%s", summary);
+		}
+	}
+
+	sz = 0;
+	if (sysctlbyname("kern.hakios.gfus_log", NULL, &sz, NULL, 0) == 0 && sz > 1) {
+		size_t alloc_sz = sz < 32768 ? sz + 16 : 32768;
+		char *logbuf = calloc(1, alloc_sz);
+		if (logbuf) {
+			size_t got = alloc_sz - 1;
+			if (sysctlbyname("kern.hakios.gfus_log", logbuf, &got, NULL, 0) == 0 && logbuf[0]) {
+				fprintf(out, "-- persistent kern.hakios.gfus_log (%zu bytes) --\n", strlen(logbuf));
+				fprintf(out, "%s", logbuf);
+				if (logbuf[strlen(logbuf) - 1] != '\n') {
+					fprintf(out, "\n");
+				}
+			} else {
+				fprintf(out, "  (kern.hakios.gfus_log empty)\n");
+			}
+			free(logbuf);
+		}
+	} else {
+		fprintf(out, "  (kern.hakios.gfus_log unavailable or empty)\n");
+	}
+}
+
 int
 main(int argc, char **argv)
 {
@@ -506,11 +564,19 @@ main(int argc, char **argv)
 
 	if (want_fp) {
 		static const char *const fp_summary_pat[] = { "gfus_summary" };
-		static const char *const fp_pats[] = { "gfus", "qtee_sm8850", "goodix" };
+		static const char *const fp_pats[] = {
+			"gfus", "qtee_sm8850", "qtee8", "goodix", "fp_vdd", "fp_pin", "fp_gcc",
+			"sensorDet", "usSensor", "spiTest", "bi2_raw", "det_raw", "usi_raw", "spi_raw", "loadFromRegion"
+		};
 		printf("[1. Fingerprint / QTEE (gfus_v1)]\n");
-		print_matching_lines(stdout, dmesg, fp_summary_pat, 1, 5, last_gfus, sizeof(last_gfus));
-		printf("-- detail (last 35 lines) --\n");
-		print_matching_lines(stdout, dmesg, fp_pats, 3, 35, NULL, 0);
+		dump_fp_sysctls(stdout, last_gfus, sizeof(last_gfus));
+		printf("-- dmesg fallback (last 45 lines) --\n");
+		char dmesg_sum[512] = {0};
+		print_matching_lines(stdout, dmesg, fp_summary_pat, 1, 5, dmesg_sum, sizeof(dmesg_sum));
+		if (!last_gfus[0] && dmesg_sum[0]) {
+			snprintf(last_gfus, sizeof(last_gfus), "%s", dmesg_sum);
+		}
+		print_matching_lines(stdout, dmesg, fp_pats, sizeof(fp_pats) / sizeof(fp_pats[0]), 45, NULL, 0);
 		printf("\n");
 	}
 

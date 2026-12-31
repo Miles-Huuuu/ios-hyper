@@ -3718,13 +3718,10 @@ apply_options(void)
 	g_opt.aod = is(@"alwaysOn", true); g_opt.smart = is(@"smart", false);
 	g_opt.shot = is(@"screenshot", true); g_opt.shot_case = is(@"screenshotCase", true); g_opt.shot_whole = is(@"screenshotWhole", false);
 	g_opt.camera = is(@"camera", false); g_opt.auto_bright = is(@"autoBrightness", true); g_opt.sunlight = is(@"sunlight", false);
-	/* Use new key 'legacyFrontAod' (default false) so stale 'frontAod=true' plists never mask native iOS AOD. */
-	g_opt.front_aod = is(@"legacyFrontAod", false);
-	g_opt.front_aod_battery = is(@"frontAodBattery", true);
-	g_opt.front_aod_music = is(@"frontAodMusic", true);
-	g_opt.front_aod_smart_off = is(@"frontAodSmartOff", true);
-	g_opt.front_aod_style = [o[@"frontAodStyle"] isKindOfClass:[NSNumber class]] ? [o[@"frontAodStyle"] intValue] : 0;
-	set_sysctl("hw.backlight.aod", g_opt.front_aod ? 1 : 0);
+	/* Legacy mock front AOD removed; always keep overlay off and forward native AOD toggle. */
+	g_opt.front_aod = false;
+	set_sysctl("hw.backlight.aod", 0);
+	set_sysctl("hw.backlight.native_aod", is(@"nativeFrontAod", true) ? 1 : 0);
 	NSString *scol = [o[@"screenshotColor"] isKindOfClass:[NSString class]] ? o[@"screenshotColor"] : @"auto";
 	strlcpy(g_opt.shot_color, scol.UTF8String ?: "auto", sizeof(g_opt.shot_color));
 	say("options: pages %d%d%d%d always-on=%d smart=%d shot=%d%d%d(%s) auto=%d sun=%d", g_opt.music, g_opt.power, g_opt.pomo, g_opt.timer,
@@ -4771,31 +4768,14 @@ main(void)
 				if (last_poll_ms == 0 || ms - last_poll_ms >= mr_gap) { last_poll_ms = ms; music_ask(); }
 				static uint64_t last_tm_ms;
 				if (last_tm_ms == 0 || ms - last_tm_ms >= 1000) { last_tm_ms = ms; timer_ask(); }
-				static uint64_t last_faod_ms;
-				if (last_faod_ms == 0 || ms - last_faod_ms >= 1000) {
-					last_faod_ms = ms;
-					Telemetry ft = telemetry_now();
-					front_aod_update(&ft, [NSDate date], false);
-				}
 				refresh();
 			}
 		});
-		int faod_bl_tok = 0, faod_opt_tok = 0;
-		notify_register_dispatch("com.ioshyper.backlight.changed", &faod_bl_tok, dispatch_get_main_queue(), ^(int token) {
-			(void)token;
-			@autoreleasepool {
-				if (!is_front_on()) {
-					Telemetry ft = telemetry_now_cached(true);
-					front_aod_update(&ft, [NSDate date], true);
-				}
-			}
-		});
+		int faod_opt_tok = 0;
 		notify_register_dispatch("com.ioshyper.front_aod.changed", &faod_opt_tok, dispatch_get_main_queue(), ^(int token) {
 			(void)token;
 			@autoreleasepool {
 				apply_options();
-				Telemetry ft = telemetry_now_cached(true);
-				front_aod_update(&ft, [NSDate date], true);
 			}
 		});
 		int note_token = 0;

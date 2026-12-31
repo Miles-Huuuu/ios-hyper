@@ -40,6 +40,46 @@
 #include "log.h"
 #include "qtee_sm8850_core.h"
 
+/* Persistent in-kernel fingerprint log buffer exposed via kern.hakios.gfus_log
+ * so iOS Settings > Xiaomi > Diagnostics can extract complete probe output
+ * even after dmesg rotates or without /var/jb/sbin/dmesg. */
+#define QTEE8_FP_LOG_CAP 16384u
+static char qtee8_fp_log[QTEE8_FP_LOG_CAP];
+static uint32_t qtee8_fp_log_len;
+static volatile uint32_t qtee8_fp_log_lock;
+
+static void qtee8_fp_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void
+qtee8_fp_say(const char *fmt, ...)
+{
+	char line[384];
+	va_list ap;
+
+	va_start(ap, fmt);
+	int n = vsnprintf(line, sizeof(line), fmt, ap);
+	va_end(ap);
+	if (n > 0) {
+		uint32_t copy = (uint32_t)(n < (int)(sizeof(line) - 1) ? n : (int)(sizeof(line) - 1));
+		while (__sync_lock_test_and_set(&qtee8_fp_log_lock, 1u) != 0u) {
+			__asm__ volatile ("yield" ::: "memory");
+		}
+		if (qtee8_fp_log_len + copy < QTEE8_FP_LOG_CAP) {
+			memcpy(qtee8_fp_log + qtee8_fp_log_len, line, copy);
+			qtee8_fp_log_len += copy;
+			qtee8_fp_log[qtee8_fp_log_len] = '\0';
+		} else if (qtee8_fp_log_len < QTEE8_FP_LOG_CAP - 1u) {
+			uint32_t rem = (QTEE8_FP_LOG_CAP - 1u) - qtee8_fp_log_len;
+			memcpy(qtee8_fp_log + qtee8_fp_log_len, line, rem);
+			qtee8_fp_log_len += rem;
+			qtee8_fp_log[qtee8_fp_log_len] = '\0';
+		}
+		__sync_lock_release(&qtee8_fp_log_lock);
+		hakios_say("%s", line);
+	}
+}
+
+#define hakios_say(...) qtee8_fp_say(__VA_ARGS__)
+
 extern lck_mtx_t hakios_rsc_lock;
 
 extern const uint8_t *hakios_image_file(const char *dir, const char *name,
@@ -433,6 +473,25 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_fs_blocked, CTLFLAG_RD | CTLFLAG_LOCKED
     &qtee8_stats.fs_blocked, "QTEE FS listener calls hard-blocked (Stage 2b)");
 SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_gpfs_blocked, CTLFLAG_RD | CTLFLAG_LOCKED,
     &qtee8_stats.gpfs_blocked, "QTEE GPFS listener calls hard-blocked (Stage 2b)");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, gfus_summary, CTLFLAG_RD | CTLFLAG_LOCKED,
+    qtee8_gfus_summary, sizeof(qtee8_gfus_summary), "Latest gfus_v1 probe summary");
+
+static int
+sysctl_gfus_log SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	uint32_t len;
+
+	while (__sync_lock_test_and_set(&qtee8_fp_log_lock, 1u) != 0u) {
+		__asm__ volatile ("yield" ::: "memory");
+	}
+	len = qtee8_fp_log_len;
+	__sync_lock_release(&qtee8_fp_log_lock);
+	return SYSCTL_OUT(req, qtee8_fp_log, (size_t)len + 1u);
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gfus_log, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_gfus_log, "A", "Persistent Goodix gfus_v1/QTEE diagnostic log");
 
 /* ---- Low-level SMC64 + TrustZone waitq support ---- */
 

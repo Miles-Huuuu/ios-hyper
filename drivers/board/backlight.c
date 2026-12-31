@@ -194,7 +194,8 @@ bl_choose(void)
 static volatile uint32_t user_level = 600;      /* the slider */
 static volatile uint32_t automatic;             /* automatic brightness */
 static volatile uint32_t power = 1;             /* the display: 0 off, 1 on, 2 dimmed (hw.backlight.power) */
-static volatile uint32_t aod_enabled = 0;       /* legacy mock /dev/hakios-aod overlay (default 0 so native iOS AOD shows) */
+static volatile uint32_t aod_enabled = 0;       /* legacy mock /dev/hakios-aod overlay (removed from UI; kept 0) */
+static volatile uint32_t native_aod_enabled = 1;/* native iOS Always-On Display (hw.backlight.native_aod; 0 forces screen off) */
 static volatile uint32_t aod_hide;              /* pocket / face-down hide (hw.backlight.aod_hide) */
 static volatile uint32_t aod_level = 380;       /* soft AOD panel level 10..600 (hw.backlight.aod_level; ~12% linear light) */
 static volatile uint32_t aod_1hz_enabled;        /* opt-in only (default 0): clearing INTF_1 AUTOREFRESH stalled DPU CTL0 to 0 Hz on p2_42_0d_0b */
@@ -1669,6 +1670,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 		uint32_t seen = pokes, on = power, cap = thermal_cap, lux = ambient_mlx, goal, want;
 		bool by_hand = automatic == 0;
 
+		if (on == 2 && !native_aod_enabled) {
+			on = 0;
+		}
 		want = by_hand ? user_level : bl_auto_target(lux, auto_offset);
 		if (on == 0) {
 #ifndef FAKEKERNEL_H
@@ -2034,6 +2038,8 @@ sysctl_aod_u32 SYSCTL_HANDLER_ARGS
 	*slot = value;
 	if (slot == &aod_1hz_enabled || slot == &aod_1hz_cmd) {
 		say("backlight: aod-1hz: %s = %u\n", slot == &aod_1hz_enabled ? "aod_1hz" : "aod_1hz_cmd", value);
+	} else if (slot == &native_aod_enabled) {
+		say("backlight: native_aod = %u\n", value);
 	}
 	bl_poke();
 	return 0;
@@ -2041,6 +2047,8 @@ sysctl_aod_u32 SYSCTL_HANDLER_ARGS
 
 SYSCTL_PROC(_hw_backlight, OID_AUTO, aod, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &aod_enabled), 0, sysctl_aod_u32, "IU", "front-screen AOD enabled");
+SYSCTL_PROC(_hw_backlight, OID_AUTO, native_aod, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    __DEVOLATILE(void *, &native_aod_enabled), 0, sysctl_aod_u32, "IU", "native iOS Always-On Display enabled");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_hide, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     __DEVOLATILE(void *, &aod_hide), 0, sysctl_aod_u32, "IU", "front-screen AOD hidden (pocket/face-down)");
 SYSCTL_PROC(_hw_backlight, OID_AUTO, aod_level, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
