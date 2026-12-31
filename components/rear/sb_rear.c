@@ -40,6 +40,8 @@
 #define RESPRING_CC_BNDL "/hakios/lib/ControlCenter/Bundles/RespringModule.bundle"
 #define SHOT_NOTIFY_NAME "com.hakios.action.screenshot"
 #define REAR_STYLE_FILE  "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
+#define REAR_FRONTAPP_FILE "/var/mobile/Library/Caches/com.ioshyper.rear.frontapp"
+#define REAR_FRONTAPP_NOTE "com.ioshyper.rear.frontapp"
 #define REAR_OPTIONS    "/var/mobile/Library/Preferences/com.ioshyper.rear.options.plist"
 #define REAR_NOTE       "/var/mobile/Library/Caches/com.ioshyper.rear.note.plist"
 #define MSG(ret, ...)   ((ret (*)(__VA_ARGS__))objc_msgSend)
@@ -353,13 +355,59 @@ sync_ui_style(void)
 }
 
 static void
+sync_front_app(void)
+{
+	static char last_bundle[128] = { 0 };
+	static BOOL initialized = NO;
+	SEL resp = sel_registerName("respondsToSelector:");
+	SEL frontSel = sel_registerName("_accessibilityFrontMostApplication");
+	SEL bidSel = sel_registerName("bundleIdentifier");
+	const char *cur = "";
+
+	Class appCls = objc_getClass("UIApplication");
+	id app = appCls ? MSG(id, Class, SEL)(appCls, sel_registerName("sharedApplication")) : nil;
+	if (app != nil && MSG(BOOL, id, SEL, SEL)(app, resp, frontSel)) {
+		id front = MSG(id, id, SEL)(app, frontSel);
+		if (front != nil && MSG(BOOL, id, SEL, SEL)(front, resp, bidSel)) {
+			id bid = MSG(id, id, SEL)(front, bidSel);
+			if (bid != nil && MSG(BOOL, id, SEL, SEL)(bid, resp, sel_registerName("UTF8String"))) {
+				const char *s = MSG(const char *, id, SEL)(bid, sel_registerName("UTF8String"));
+				if (s != NULL) {
+					cur = s;
+				}
+			}
+		}
+	}
+	if (!initialized || strcmp(cur, last_bundle) != 0) {
+		initialized = YES;
+		strlcpy(last_bundle, cur, sizeof(last_bundle));
+		int fd = open(REAR_FRONTAPP_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		if (fd >= 0) {
+			write(fd, last_bundle, strlen(last_bundle));
+			write(fd, "\n", 1);
+			close(fd);
+			notify_post(REAR_FRONTAPP_NOTE);
+			rc_say("front app -> %s", last_bundle[0] ? last_bundle : "(none)");
+		}
+	}
+}
+
+static void
 start_style_sync(void)
 {
 	static dispatch_source_t t;
+	static unsigned tick_no;
 	sync_ui_style();
+	sync_front_app();
 	t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), 2 * NSEC_PER_SEC, 500 * NSEC_PER_MSEC);
-	dispatch_source_set_event_handler(t, ^{ sync_ui_style(); });
+	dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), 1 * NSEC_PER_SEC, 250 * NSEC_PER_MSEC);
+	dispatch_source_set_event_handler(t, ^{
+		tick_no++;
+		sync_front_app();
+		if ((tick_no & 1u) == 0u) {
+			sync_ui_style();
+		}
+	});
 	dispatch_resume(t);
 }
 

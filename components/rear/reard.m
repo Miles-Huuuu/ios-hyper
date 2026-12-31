@@ -73,6 +73,9 @@ extern char **environ;
 #define LYRIC_OFFSET_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.lyric-offset"
 #define NET_LYRICS_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.net-lyrics" /* its presence: lyrics are looked up online */
 #define OPTIONS         @"/var/mobile/Library/Preferences/com.ioshyper.rear.options.plist" /* Settings > Xiaomi > Rear Display */
+#define FRONTAPP_FILE   "/var/mobile/Library/Caches/com.ioshyper.rear.frontapp"
+#define FRONTAPP_NOTE   "com.ioshyper.rear.frontapp"
+#define FRONT_TOUCH_DEV "/dev/hakios-touch"
 #define NOTE_FILE       @"/var/mobile/Library/Caches/com.ioshyper.rear.note.plist"         /* sb_rear.c's, read once */
 #define NOTE_SECS       8.0
 #define DCIM_DIR        "/var/mobile/Media/DCIM/100APPLE"
@@ -253,9 +256,11 @@ static bool g_user_power = true;
 static struct {
 	bool music, power, pomo, timer, aod, smart, shot, shot_case, shot_whole, auto_bright, sunlight, camera;
 	bool front_aod, front_aod_battery, front_aod_music, front_aod_smart_off;
+	bool douyin_rear;
+	int douyin_comment_y;
 	int front_aod_style;
 	char shot_color[16]; /* "auto" | "black" | "white" | "purple" | "green" | "orange" */
-} g_opt = { .music = true, .power = true, .pomo = true, .timer = true, .aod = true, .shot = true, .shot_case = true, .auto_bright = true, .front_aod = false, .front_aod_battery = true, .front_aod_music = true, .front_aod_smart_off = true, .shot_color = "auto" };
+} g_opt = { .music = true, .power = true, .pomo = true, .timer = true, .aod = true, .shot = true, .shot_case = true, .auto_bright = true, .front_aod = false, .front_aod_battery = true, .front_aod_music = true, .front_aod_smart_off = true, .douyin_rear = false, .douyin_comment_y = 68, .shot_color = "auto" };
 /* the notification on show */
 static NSString *g_note_app, *g_note_title, *g_note_text;
 static NSDate *g_note_until; static UIImage *g_note_icon; static unsigned g_note_no;
@@ -3718,14 +3723,17 @@ apply_options(void)
 	g_opt.aod = is(@"alwaysOn", true); g_opt.smart = is(@"smart", false);
 	g_opt.shot = is(@"screenshot", true); g_opt.shot_case = is(@"screenshotCase", true); g_opt.shot_whole = is(@"screenshotWhole", false);
 	g_opt.camera = is(@"camera", false); g_opt.auto_bright = is(@"autoBrightness", true); g_opt.sunlight = is(@"sunlight", false);
+	g_opt.douyin_rear = is(@"douyinRear", false);
+	NSNumber *dcy = o[@"douyinCommentY"];
+	g_opt.douyin_comment_y = [dcy isKindOfClass:[NSNumber class]] ? MAX(50, MIN(85, dcy.intValue)) : 68;
 	/* Legacy mock front AOD removed; always keep overlay off and forward native AOD toggle. */
 	g_opt.front_aod = false;
 	set_sysctl("hw.backlight.aod", 0);
 	set_sysctl("hw.backlight.native_aod", is(@"nativeFrontAod", true) ? 1 : 0);
 	NSString *scol = [o[@"screenshotColor"] isKindOfClass:[NSString class]] ? o[@"screenshotColor"] : @"auto";
 	strlcpy(g_opt.shot_color, scol.UTF8String ?: "auto", sizeof(g_opt.shot_color));
-	say("options: pages %d%d%d%d always-on=%d smart=%d shot=%d%d%d(%s) auto=%d sun=%d", g_opt.music, g_opt.power, g_opt.pomo, g_opt.timer,
-	    g_opt.aod, g_opt.smart, g_opt.shot, g_opt.shot_case, g_opt.shot_whole, g_opt.shot_color, g_opt.auto_bright, g_opt.sunlight);
+	say("options: pages %d%d%d%d always-on=%d smart=%d shot=%d%d%d(%s) auto=%d sun=%d dy=%d(%d%%)", g_opt.music, g_opt.power, g_opt.pomo, g_opt.timer,
+	    g_opt.aod, g_opt.smart, g_opt.shot, g_opt.shot_case, g_opt.shot_whole, g_opt.shot_color, g_opt.auto_bright, g_opt.sunlight, g_opt.douyin_rear, g_opt.douyin_comment_y);
 }
 
 /* ---- touch, pre-rendered idle neighbor cache, coalesced direct 2-pwrite pan ---- */
@@ -3752,6 +3760,136 @@ static void note_activity(const char *reason) {
 	}
 }
 static bool is_front_on(void) { return sysctl_get("hw.backlight.power", 0) == 1; }
+
+/* ---- Douyin rear display gesture control (via /dev/hakios-touch, foreground-guarded) ---- */
+static char g_front_app[128];
+static uint64_t g_dy_last_swipe_ms, g_dy_last_tap_ms;
+static dispatch_queue_t g_dy_queue;
+
+static void
+load_front_app(void)
+{
+	char buf[128];
+	memset(buf, 0, sizeof(buf));
+	int fd = open(FRONTAPP_FILE, O_RDONLY);
+	if (fd >= 0) {
+		ssize_t n = read(fd, buf, sizeof(buf) - 1);
+		close(fd);
+		if (n > 0) {
+			buf[n] = '\0';
+			char *nl = strpbrk(buf, "\r\n");
+			if (nl) { *nl = '\0'; }
+		}
+	}
+	if (strcmp(buf, g_front_app) != 0) {
+		strlcpy(g_front_app, buf, sizeof(g_front_app));
+		say("douyin: front app=%s", g_front_app[0] ? g_front_app : "(none)");
+	}
+}
+
+static bool
+is_douyin_front(void)
+{
+	return strcmp(g_front_app, "com.ss.iphone.ugc.Aweme") == 0 ||
+	    strcmp(g_front_app, "com.ss.iphone.ugc.AwemeLite") == 0 ||
+	    strcmp(g_front_app, "com.ss.iphone.ugc.AwemeMax") == 0 ||
+	    strcmp(g_front_app, "com.zhiliaoapp.musically") == 0 ||
+	    strcmp(g_front_app, "com.ss.iphone.ugc.Live") == 0;
+}
+
+static bool
+is_douyin_active(void)
+{
+	return g_opt.douyin_rear && g_user_power && is_front_on() && is_douyin_front();
+}
+
+static dispatch_queue_t
+douyin_queue(void)
+{
+	if (!g_dy_queue) {
+		g_dy_queue = dispatch_queue_create("com.ioshyper.rear.douyin-touch", DISPATCH_QUEUE_SERIAL);
+	}
+	return g_dy_queue;
+}
+
+static void
+front_touch_send(int fd, uint32_t type, uint32_t finger, uint32_t x, uint32_t y)
+{
+	struct rear_touch ev;
+	ev.time = mach_absolute_time();
+	ev.type = type;
+	ev.finger = finger;
+	ev.x = x > 65535u ? 65535u : x;
+	ev.y = y > 65535u ? 65535u : y;
+	(void)write(fd, &ev, sizeof(ev));
+}
+
+static void
+douyin_inject_swipe(bool next_video)
+{
+	uint64_t ms = now_ms();
+	if (!is_douyin_active() || (g_dy_last_swipe_ms != 0 && ms - g_dy_last_swipe_ms < 320)) {
+		return;
+	}
+	g_dy_last_swipe_ms = ms;
+	say("douyin: swipe %s", next_video ? "up (next)" : "down (prev)");
+	dispatch_async(douyin_queue(), ^{
+		if (!is_douyin_active()) { return; }
+		int fd = open(FRONT_TOUCH_DEV, O_WRONLY | O_CLOEXEC);
+		if (fd < 0) {
+			say("douyin: open %s failed (%s)", FRONT_TOUCH_DEV, strerror(errno));
+			return;
+		}
+		const uint32_t finger = 4u;
+		const uint32_t x = 32768u;
+		const int32_t y0 = next_video ? 49000 : 16000;
+		const int32_t y1 = next_video ? 16000 : 49000;
+		const int steps = 10;
+		front_touch_send(fd, 1u, finger, x, (uint32_t)y0);
+		for (int i = 1; i <= steps; i++) {
+			usleep(11000);
+			if (!is_douyin_active()) {
+				front_touch_send(fd, 3u, finger, x, (uint32_t)y0);
+				close(fd);
+				return;
+			}
+			double t = (double)i / (double)steps;
+			double ease = 1.0 - (1.0 - t) * (1.0 - t);
+			uint32_t y = (uint32_t)((double)y0 + (double)(y1 - y0) * ease);
+			front_touch_send(fd, 2u, finger, x, y);
+		}
+		usleep(8000);
+		front_touch_send(fd, 3u, finger, x, (uint32_t)y1);
+		close(fd);
+	});
+}
+
+static void
+douyin_inject_comment_tap(void)
+{
+	uint64_t ms = now_ms();
+	if (!is_douyin_active() || (g_dy_last_tap_ms != 0 && ms - g_dy_last_tap_ms < 420)) {
+		return;
+	}
+	g_dy_last_tap_ms = ms;
+	int pct = MAX(50, MIN(85, g_opt.douyin_comment_y));
+	uint32_t tx = 60300u; /* ~92% width: right-side action rail comment icon */
+	uint32_t ty = (uint32_t)((pct * 65535) / 100);
+	say("douyin: double-tap -> comment (%u,%u pct=%d%%)", tx, ty, pct);
+	dispatch_async(douyin_queue(), ^{
+		if (!is_douyin_active()) { return; }
+		int fd = open(FRONT_TOUCH_DEV, O_WRONLY | O_CLOEXEC);
+		if (fd < 0) {
+			say("douyin: open %s failed (%s)", FRONT_TOUCH_DEV, strerror(errno));
+			return;
+		}
+		const uint32_t finger = 4u;
+		front_touch_send(fd, 1u, finger, tx, ty);
+		usleep(40000);
+		front_touch_send(fd, 3u, finger, tx, ty);
+		close(fd);
+	});
+}
 static bool is_front_locked(NSDate *now) {
 	if (!is_front_on() || access(TOUCH_ALWAYS, F_OK) == 0) { return false; }
 	return !rear_unlocked_until || [now timeIntervalSinceDate:rear_unlocked_until] >= 0;
@@ -3993,7 +4131,7 @@ touch_record(struct rear_touch t)
 	static mach_timebase_info_data_t tb;
 	static uint32_t down_mask, finger;
 	static double f_sy[4], f_ly[4]; static bool f_on[4];
-	static bool tracking, spoilt, horiz_pan, shot_fired;
+	static bool tracking, spoilt, horiz_pan, vert_pan, shot_fired;
 	static double sx, sy, lx, ly; static uint64_t t0, last_tap_ms;
 
 	if (rc_touch(t)) { return; }
@@ -4027,9 +4165,9 @@ touch_record(struct rear_touch t)
 		 * without poisoning the second tap! Only true horizontal drag blocks takeover. */
 		if (tracking) {
 			if (ms - last_down_ms > 1200) {
-				down_mask = 0; shot_fired = false; horiz_pan = false; g_panning = false;
-			} else if (horiz_pan || active_cnt >= 3) {
-				spoilt = true; g_panning = false; horiz_pan = false; return;
+				down_mask = 0; shot_fired = false; horiz_pan = false; vert_pan = false; g_panning = false;
+			} else if (horiz_pan || vert_pan || active_cnt >= 3) {
+				spoilt = true; g_panning = false; horiz_pan = false; vert_pan = false; return;
 			}
 			/* Rapid second-tap takeover before previous UP arrived */
 			tracking = false; spoilt = false;
@@ -4039,9 +4177,10 @@ touch_record(struct rear_touch t)
 		if (touch_said < 12) { touch_said++; say("touch: down #%d f=%u at %.0f,%.0f (screen=%s aod=%d sleep=%d)", touch_said, t.finger, x, y, shown_screen.UTF8String ?: "?", is_in_place_aod([NSDate date]), rear_auto_asleep); }
 		if (t.finger < 32) { down_mask |= 1u << t.finger; }
 		if (down_mask == (1u << t.finger)) { shot_fired = false; }
-		tracking = true; horiz_pan = false; g_pan_ready = false;
+		tracking = true; horiz_pan = false; vert_pan = false; g_pan_ready = false;
 		bool in_sleep_or_aod = rear_auto_asleep || is_in_place_aod([NSDate date]);
-		spoilt = !g_user_power || (!in_sleep_or_aod && x < (CAMERA_W - 24)) || (in_sleep_or_aod && x < 180);
+		bool dy_on = is_douyin_active();
+		spoilt = !g_user_power || (!in_sleep_or_aod && !dy_on && x < (CAMERA_W - 24)) || ((in_sleep_or_aod || dy_on) && x < 180);
 		if (spoilt && dtap_diag < 20) { dtap_diag++; say("touch: spoilt x=%.0f sleep_aod=%d pwr=%d", x, in_sleep_or_aod, g_user_power); }
 		finger = t.finger; sx = lx = x; sy = ly = y; t0 = ms;
 		g_snap_gen++; g_snapping = false; g_idle_cache_gen++; g_idle_cache_pending = false;
@@ -4050,6 +4189,11 @@ touch_record(struct rear_touch t)
 	if (t.type == 2) {
 		if (!tracking || t.finger != finger || spoilt || shot_fired) { return; }
 		lx = x; ly = y; double dx = lx - sx, dy = ly - sy;
+		if (!horiz_pan && !vert_pan && is_douyin_active() && fabs(dy) >= 24 && fabs(dy) > fabs(dx) * 1.25) {
+			vert_pan = true;
+			return;
+		}
+		if (vert_pan) { return; }
 		if (!horiz_pan && !rear_auto_asleep && !is_in_place_aod([NSDate date]) && fabs(dx) >= 12 && fabs(dx) > fabs(dy) * 1.15) {
 			if (!g_pan_ready) {
 				prepare_pan_buffers();
@@ -4074,14 +4218,25 @@ touch_record(struct rear_touch t)
 	if (t.finger < 32) { down_mask &= ~(1u << t.finger); }
 	if (!tracking || t.finger != finger) { return; }
 	lx = x; ly = y; tracking = false;
-	if (shot_fired) { g_panning = false; horiz_pan = false; g_pan_ready = false; return; }
-	if (spoilt) { g_panning = false; horiz_pan = false; g_pan_ready = false; return; }
+	if (shot_fired) { g_panning = false; horiz_pan = false; vert_pan = false; g_pan_ready = false; return; }
+	if (spoilt) { g_panning = false; horiz_pan = false; vert_pan = false; g_pan_ready = false; return; }
 
 	NSDate *now = [NSDate date]; double dx = lx - sx, dy = ly - sy; uint64_t held = ms - t0;
 
 	static uint64_t last_awake_tap_ms; static double last_awake_x, last_awake_y;
+	if (vert_pan) {
+		vert_pan = false; g_panning = false; horiz_pan = false; g_pan_ready = false;
+		if (is_douyin_active() && fabs(dy) >= 65 && fabs(dy) > fabs(dx) * 1.2 && held <= 900) {
+			last_tap_ms = 0; last_awake_tap_ms = 0;
+			douyin_inject_swipe(dy < 0);
+			note_activity(dy < 0 ? "douyin next" : "douyin prev");
+			refresh();
+		}
+		return;
+	}
 	if (rear_auto_asleep || is_in_place_aod(now)) {
-		/* Wide blind-friendly double-tap wake: 720 ms window, 105 px drag tolerance, 180 px radius, 700 ms hold */
+		/* Wide blind-friendly double-tap wake (or instant Douyin comment tap when active):
+		 * 720 ms window, 105 px drag tolerance, 180 px radius, 700 ms hold */
 		if (fabs(dx) > 105 || fabs(dy) > 105 || held > 700) {
 			if (dtap_diag < 20) { dtap_diag++; say("dtap wake skip: dx=%.0f dy=%.0f held=%llu", dx, dy, (unsigned long long)held); }
 			return;
@@ -4090,8 +4245,15 @@ touch_record(struct rear_touch t)
 		double dist = hypot(sx - last_wake_x, sy - last_wake_y);
 		if (last_tap_ms != 0 && gap >= 40 && gap <= 720 && dist <= 180) {
 			if (ms < g_aod_toggle_cooldown_ms) { last_tap_ms = 0; return; }
-			last_tap_ms = 0; g_force_aod = false; last_awake_tap_ms = 0;
+			last_tap_ms = 0; last_awake_tap_ms = 0;
 			g_aod_toggle_cooldown_ms = ms + 320;
+			if (is_douyin_active()) {
+				douyin_inject_comment_tap();
+				note_activity("douyin comment");
+				refresh();
+				return;
+			}
+			g_force_aod = false;
 			if (dtap_diag < 20) { dtap_diag++; say("dtap wake OK: gap=%llu dist=%.0f", (unsigned long long)gap, dist); }
 			if (is_front_on() && access(TOUCH_ALWAYS, F_OK) != 0) { rear_unlocked_until = [now dateByAddingTimeInterval:UNLOCK_SECS]; }
 			note_activity("double-tap wake"); refresh();
@@ -4139,8 +4301,15 @@ touch_record(struct rear_touch t)
 		double adist = hypot(sx - last_awake_x, sy - last_awake_y);
 		if (!is_btn && last_awake_tap_ms != 0 && agap >= 40 && agap <= 650 && adist <= 160) {
 			if (ms < g_aod_toggle_cooldown_ms) { last_awake_tap_ms = 0; return; }
-			last_awake_tap_ms = 0; last_tap_ms = 0; g_force_aod = true;
+			last_awake_tap_ms = 0; last_tap_ms = 0;
 			g_aod_toggle_cooldown_ms = ms + 350;
+			if (is_douyin_active()) {
+				douyin_inject_comment_tap();
+				note_activity("douyin comment");
+				refresh();
+				return;
+			}
+			g_force_aod = true;
 			say("dtap aod OK (screen=%s gap=%llu dist=%.0f)", shown_screen.UTF8String ?: "?", (unsigned long long)agap, adist);
 			refresh();
 			return;
@@ -4777,6 +4946,19 @@ main(void)
 			@autoreleasepool {
 				apply_options();
 			}
+		});
+		int rear_opt_tok = 0;
+		notify_register_dispatch("com.ioshyper.rear.options.changed", &rear_opt_tok, dispatch_get_main_queue(), ^(int token) {
+			(void)token;
+			@autoreleasepool {
+				apply_options();
+			}
+		});
+		int front_app_tok = 0;
+		load_front_app();
+		notify_register_dispatch(FRONTAPP_NOTE, &front_app_tok, dispatch_get_main_queue(), ^(int token) {
+			(void)token;
+			load_front_app();
 		});
 		int note_token = 0;
 		notify_register_dispatch("com.ioshyper.rear.note", &note_token, dispatch_get_main_queue(), ^(int token) {

@@ -598,7 +598,15 @@ rear_option_set(NSString *key, BOOL on)
 	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE] ?: [NSMutableDictionary dictionary];
 	d[key] = @(on);
 	[d writeToFile:REAR_OPTIONS_FILE atomically:YES];
+	notify_post("com.ioshyper.rear.options.changed");
 	say(@"rear settings: %@ = %d", key, on);
+}
+
+static int
+rear_option_int(NSString *key, int otherwise)
+{
+	NSNumber *v = [NSDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE][key];
+	return [v isKindOfClass:[NSNumber class]] ? v.intValue : otherwise;
 }
 
 static NSString *
@@ -624,6 +632,7 @@ rear_option_set_val(NSString *key, id val)
 	NSMutableDictionary *d = [NSMutableDictionary dictionaryWithContentsOfFile:REAR_OPTIONS_FILE] ?: [NSMutableDictionary dictionary];
 	d[key] = val;
 	[d writeToFile:REAR_OPTIONS_FILE atomically:YES];
+	notify_post("com.ioshyper.rear.options.changed");
 	say(@"rear settings: %@ = %@", key, val);
 }
 
@@ -1449,11 +1458,29 @@ push_ours(UIViewController *from, UIViewController *page)
 			push_ours(s, [[HKRecordingsController alloc] initWithChinese:s->_zh]);
 		}
 	};
+	int commentY = rear_option_int(@"douyinCommentY", 68);
+	NSArray<NSNumber *> *commentYs = @[ @60, @64, @68, @72, @76 ];
+	if (![commentYs containsObject:@(commentY)]) {
+		commentY = 68;
+	}
 	return @[ [self group:@[
 		[self row:_zh ? @"返回手势" : @"Back gesture" on:edge_back_on() changed:^(BOOL on) { edge_back_set(on); }],
 		[self row:_zh ? @"悬浮球" : @"Quick ball" on:edge_tool_on(@"quickBall") changed:^(BOOL on) { edge_tool_set(@"quickBall", on); }],
 		[self row:_zh ? @"侧边工具箱" : @"Side toolbox" on:edge_tool_on(@"sideToolbox") changed:^(BOOL on) { edge_tool_set(@"sideToolbox", on); }],
 	] header:nil footer:nil], [self group:@[
+		[self row:_zh ? @"背屏控制抖音" : @"Rear display Douyin controls" on:rear_option(@"douyinRear", NO) changed:^(BOOL on) { rear_option_set(@"douyinRear", on); }],
+		[self row:_zh ? @"评论按钮位置" : @"Comment button position" value:commentY of:commentYs text:^NSString *(int v) {
+			if (v == 60) { return _zh ? @"偏上 (60%)" : @"Top (60%)"; }
+			if (v == 64) { return _zh ? @"较高 (64%)" : @"Upper (64%)"; }
+			if (v == 68) { return _zh ? @"标准 (68%)" : @"Standard (68%)"; }
+			if (v == 72) { return _zh ? @"较低 (72%)" : @"Lower (72%)"; }
+			return _zh ? @"偏下 (76%)" : @"Bottom (76%)";
+		} chosen:^(int v) {
+			rear_option_set_val(@"douyinCommentY", @(v));
+		}],
+	] header:_zh ? @"背屏交互" : @"Rear Display Gestures"
+	   footer:_zh ? @"仅在正屏亮屏且前台为抖音时生效：背屏上滑下一条视频、下滑上一条视频、双击打开评论区（保留左右滑切换背屏页面与三指截屏）。若双击未点中评论图标，可微调位置。"
+	              : @"Active only while screen is on and Douyin is in the foreground: swipe up for next video, down for previous, double-tap to open comments. Adjust position if the tap misses."], [self group:@[
 		[self row:_zh ? @"锁屏时双击熄灭屏幕" : @"Double tap to turn off screen when device is locked" on:edge_tool_on(@"doubleTapSleep") changed:^(BOOL on) { edge_tool_set(@"doubleTapSleep", on); }],
 		[self row:_zh ? @"音量减 + 电源键截屏" : @"Volume Down + Power screenshot" on:edge_tool_on(@"volDownPowerShot") changed:^(BOOL on) { edge_tool_set(@"volDownPowerShot", on); }],
 	] header:nil footer:nil], [self group:@[
