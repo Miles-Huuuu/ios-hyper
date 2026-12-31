@@ -533,7 +533,13 @@ hakios_scmi_perf_quiesce(void)
  * once (SCMI_MAIN_JUMP / 90 % busy) and come down only after GOV_DOWN_LOOKS quiet looks. Boot-args scmi_prime_least=KHZ,
  * scmi_main_least=KHZ (0: the floor as before).
  */
-#define GOV_PRIME_LEAST_KHZ     1977600
+/*
+ * r85 (PR #67 two-stage prime floor): idle prime rests at 1.0 GHz (<20% busy) even with screen on,
+ * and steps up to 1.98 GHz as soon as busiest >= 20% while awake (display on).
+ */
+#define GOV_PRIME_LEAST_KHZ     1000000
+#define GOV_PRIME_ACTIVE_KHZ    1977600
+#define GOV_WAKE_BUSY           20
 #define GOV_MAIN_LEAST_KHZ      1200000
 static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = GOV_MAIN_LEAST_KHZ;
 #define GOV_FAILURES    5
@@ -725,6 +731,11 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		} else {
 			/* 1.75x headroom scales up smoothly starting ~58% busy (1.25x had a <80% deadzone) */
 			need = (uint32_t)((uint64_t)scmi_khz[d][at] * busiest * 175 / 10000);
+			/* r85 (PR #67): when awake and prime is active (>=20% busy), jump straight to GOV_PRIME_ACTIVE_KHZ. */
+			if (prime && fc && (hakios_backlight_power == NULL || hakios_backlight_power() != 0) &&
+			    busiest >= GOV_WAKE_BUSY && need < GOV_PRIME_ACTIVE_KHZ) {
+				need = GOV_PRIME_ACTIVE_KHZ;
+			}
 			for (want = least; want < cap && scmi_khz[d][want] < need; want++) {
 			}
 			if (busiest >= jump) {

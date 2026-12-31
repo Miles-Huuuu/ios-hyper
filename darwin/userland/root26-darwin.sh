@@ -245,6 +245,13 @@ if [ -d "$SEED" ] && [ -n "$(ls "$SEED"/*.stage 2> /dev/null)" ]; then
 	cp "$SEED"/*.stage "$T/share/hakios-metal-cache/"
 	echo "  Metal: $(ls "$SEED"/*.stage | wc -l) compiled stages from an earlier boot ($(du -sh "$SEED" | cut -f1))"
 fi
+NM_SEED=${NM_IR3_SEED:-$OBJ/nm-ir3-seed}
+if [ -f "$NM_SEED/air-cache.nmpack" ]; then
+	mkdir -p "$T/share/nm-ir3-seed"
+	cp "$NM_SEED/air-cache.nmpack" "$T/share/nm-ir3-seed/air-cache.nmpack"
+	chmod 644 "$T/share/nm-ir3-seed/air-cache.nmpack"
+	echo "  NativeMetal: air-cache.nmpack seed ($(du -sh "$NM_SEED/air-cache.nmpack" | cut -f1))"
+fi
 cp "$OBJ"/*.dylib "$T/lib/"
 # (2026-11-28) the arm64 libraries for the owner's arm64 apps (darwin/userland/opengl27.sh: OpenGL ES + Mesa), kept out of $OBJ (inj26.sh
 # pacstrips every $OBJ/*.dylib, arm64e only)
@@ -598,7 +605,8 @@ PY
 # (2026-12-18) findmydeviced SIGABRT-loops 25-30x/10min without Apple FindMy hardware lock; disable with findmybeaconingd to save CPU/heat and avoid abnormal FindMy server pings.
 for job in com.apple.ScreenTimeAgent com.apple.airplayd com.apple.PerfPowerServices \
     com.apple.fileindexerd com.apple.SafariBookmarksSyncAgent com.apple.safetyalertsd com.apple.security.cryptexd \
-    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd com.apple.managedappdistributiond; do
+    com.apple.icloud.findmydeviced com.apple.findmy.findmybeaconingd com.apple.icloud.fmflocatord \
+    com.apple.managedappdistributiond; do
 	rm -f "$J/$job.plist" && echo "  no job $job"
 done
 # The last migration: the first generation's var/ says 20F66 (16.5), so iOS 26 took itself for just updated

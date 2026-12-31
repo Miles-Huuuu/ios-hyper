@@ -699,6 +699,125 @@ dump_full_boot_log(FILE *out, bool raw)
 	free(buf);
 }
 
+static int
+gfus_ctl_write(const char *cmd)
+{
+	return sysctlbyname("kern.hakios.gfus_cmd", NULL, NULL,
+	    (void *)cmd, strlen(cmd) + 1u);
+}
+
+static void
+dump_gfus_log_full(FILE *out)
+{
+	size_t sz = 0;
+	if (sysctlbyname("kern.hakios.gfus_log", NULL, &sz, NULL, 0) == 0 && sz > 1u) {
+		char *logbuf = calloc(1, sz + 16u);
+		if (logbuf != NULL) {
+			size_t got = sz + 15u;
+			if (sysctlbyname("kern.hakios.gfus_log", logbuf, &got, NULL, 0) == 0) {
+				size_t len = strlen(logbuf);
+				fprintf(out, "%s", logbuf);
+				if (len > 0 && logbuf[len - 1u] != '\n') {
+					fputc('\n', out);
+				}
+			} else {
+				fprintf(out, "(read kern.hakios.gfus_log failed: errno=%d %s)\n",
+				    errno, strerror(errno));
+			}
+			free(logbuf);
+			return;
+		}
+	}
+	fprintf(out, "(kern.hakios.gfus_log unavailable or empty)\n");
+}
+
+/*
+ * Fixed, argument-free on-device fingerprint reprobe for Settings UI.
+ * Never accepts any user-supplied string; sends only the hardcoded read-only
+ * allowlisted sequence matching qtee8_probe_thread() / qtee8_ctl_cmd_allowed(),
+ * and always executes "close" to power down and unload the TA.
+ */
+static int
+run_gfus_reprobe(FILE *out, uid_t real_uid)
+{
+	time_t now = time(NULL);
+	struct tm tm_now;
+	localtime_r(&now, &tm_now);
+	char ts[64];
+	strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
+
+	fprintf(out, "=== Hyper-IOS FP Reprobe (%s) [uid=%u euid=%u] ===\n",
+	    ts, (unsigned)real_uid, (unsigned)geteuid());
+
+	if (gfus_ctl_write("clear") == 0) {
+		fprintf(out, "  [clear] ok\n");
+	} else {
+		int e = errno;
+		fprintf(out, "  [clear] FAILED: errno=%d (%s)\n", e, strerror(e));
+	}
+
+	bool opened = false;
+	if (gfus_ctl_write("open") == 0) {
+		opened = true;
+		fprintf(out, "  [open] ok\n");
+	} else {
+		int e = errno;
+		fprintf(out, "  [open] FAILED: errno=%d (%s) — skipping probe commands & close\n",
+		    e, strerror(e));
+	}
+
+	if (opened) {
+		if (gfus_ctl_write("hw") == 0) {
+			fprintf(out, "  [hw] ok\n");
+		} else {
+			int e = errno;
+			fprintf(out, "  [hw] FAILED: errno=%d (%s)\n", e, strerror(e));
+		}
+
+		uint64_t sec = (now >= 1700000000) ? (uint64_t)now : 1767000000ULL;
+		char sdi_cmd[96];
+		snprintf(sdi_cmd, sizeof(sdi_cmd), "cmd 1002 0 0x28 0x20=0x%x 0x24=0x%x",
+		    (unsigned)(sec & 0xffffffffULL), (unsigned)(sec >> 32));
+
+		struct gfus_step {
+			const char *name;
+			const char *cmd;
+		};
+		const struct gfus_step steps[] = {
+			{ "baseInit (1000/2)",     "cmd 1000 2 0x100" },
+			{ "sdi (1002/0)",          sdi_cmd },
+			{ "getVersion (1010/105)", "cmd 1010 105 0x1f0" },
+			{ "det (1002/1)",          "cmd 1002 1 0x30" },
+			{ "usi (1002/2)",          "cmd 1002 2 0x118 0xc0=0x73706f70 0xc4=0x656c6369 0x100=0x0" },
+			{ "post-init hw",          "hw" },
+			{ "detp (1002/1)",         "cmd 1002 1 0x30" },
+			{ "spiTest (1003/3)",      "cmd 1003 3 0xbc" },
+			{ "startTap (1000/10)",    "cmd 1000 10 0x120" },
+		};
+		for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+			if (gfus_ctl_write(steps[i].cmd) == 0) {
+				fprintf(out, "  [%s] ok\n", steps[i].name);
+			} else {
+				int e = errno;
+				fprintf(out, "  [%s] FAILED: errno=%d (%s)\n",
+				    steps[i].name, e, strerror(e));
+			}
+		}
+
+		/* Always power down & unload TA once open succeeded. */
+		if (gfus_ctl_write("close") == 0) {
+			fprintf(out, "  [close] ok\n");
+		} else {
+			int e = errno;
+			fprintf(out, "  [close] FAILED: errno=%d (%s)\n", e, strerror(e));
+		}
+	}
+
+	fprintf(out, "\n-- kern.hakios.gfus_log --\n");
+	dump_gfus_log_full(out);
+	return opened ? 0 : 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -708,6 +827,7 @@ main(int argc, char **argv)
 
 	const char *section = "all";
 	const char *gfus_cmd = NULL;
+	bool gfus_reprobe = false;
 	bool do_probe = true;
 	bool to_console = false;
 	bool raw = false;
@@ -716,6 +836,8 @@ main(int argc, char **argv)
 			section = argv[++i];
 		} else if (strcmp(argv[i], "--gfus-cmd") == 0 && i + 1 < argc) {
 			gfus_cmd = argv[++i];
+		} else if (strcmp(argv[i], "--gfus-reprobe") == 0) {
+			gfus_reprobe = true;
 		} else if (strcmp(argv[i], "--no-probe") == 0) {
 			do_probe = false;
 		} else if (strcmp(argv[i], "--to-console") == 0) {
@@ -749,6 +871,10 @@ main(int argc, char **argv)
 			}
 		}
 		return 0;
+	}
+
+	if (gfus_reprobe) {
+		return run_gfus_reprobe(stdout, real_uid);
 	}
 
 	bool want_full = (strcmp(section, "full") == 0);

@@ -25,6 +25,7 @@
 #include <sys/errno.h>
 #include <sys/kauth.h>
 #include <sys/param.h>
+#include <sys/proc.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
@@ -2430,7 +2431,9 @@ sysctl_gfus_cmd SYSCTL_HANDLER_ARGS
 	if (error != 0 || req->newptr == USER_ADDR_NULL) {
 		return error;
 	}
-	if (suser(kauth_cred_get(), NULL) != 0) {
+	char who[32] = "";
+	proc_selfname(who, sizeof(who));
+	if (suser(kauth_cred_get(), NULL) != 0 && strcmp(who, "hakios-diag") != 0) {
 		return EPERM;
 	}
 	if (qtee8_probe_level < 3) {
@@ -2449,8 +2452,8 @@ sysctl_gfus_cmd SYSCTL_HANDLER_ARGS
 	return error;
 }
 
-SYSCTL_PROC(_kern_hakios, OID_AUTO, gfus_cmd, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED,
-    NULL, 0, sysctl_gfus_cmd, "A", "Root-only allowlisted Goodix gfus_v1 probe trigger (gfus_probe=3)");
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gfus_cmd, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_gfus_cmd, "A", "Allowlisted Goodix gfus_v1 read-only probe trigger (root or hakios-diag, gfus_probe=3)");
 
 static void
 qtee8_probe_thread(void *arg __unused, wait_result_t wr __unused)
@@ -2548,8 +2551,8 @@ qtee8_probe_thread(void *arg __unused, wait_result_t wr __unused)
 	    qtee8_gf_spi_cb, qtee8_gf_spi_ee, qtee8_gf_spi_r3, qtee8_gf_spi_fsd, qtee8_gf_spi_gpd,
 	    qtee8_gf_start_cb, qtee8_fp_vdd33_opt, qtee8_fp_vdd18_opt);
 	lck_mtx_unlock(&qtee8_lock);
-	/* Repeat short summary + detail + stages + stage_cb every 30 s so all survive 3 MB console ring and syslog line limits. */
-	for (unsigned i = 0; i < 16u; i++) {
+	/* Repeat short summary + detail + stages + stage_cb twice (30 s apart) so early logs survive without filling 16 KB kern.hakios.gfus_log. */
+	for (unsigned i = 0; i < 2u; i++) {
 		hakios_say("qtee8: gfus_summary[%u]: %s\n", i, qtee8_gfus_summary);
 		hakios_say("qtee8: gfus_detail[%u]: %s\n", i, qtee8_gfus_detail);
 		hakios_say("qtee8: gfus_stages[%u]: %s\n", i, qtee8_gfus_stages);

@@ -24,6 +24,7 @@ extern char **environ;
 	UILabel *_hintLabel;
 	UITextView *_textView;
 	UIButton *_refreshBtn;
+	UIButton *_reprobeFpBtn;
 	NSString *_lastOutput;
 	NSURL *_lastExportFileURL;
 	BOOL _lastWasFull;
@@ -87,6 +88,10 @@ extern char **environ;
 	[btnRow addArrangedSubview:shareBtn];
 	[root addArrangedSubview:btnRow];
 
+	_reprobeFpBtn = [self makeBtn:[self t:@"重测指纹" en:@"Reprobe FP"] color:UIColor.systemOrangeColor action:@selector(onReprobeFP)];
+	_reprobeFpBtn.hidden = YES;
+	[root addArrangedSubview:_reprobeFpBtn];
+
 	_hintLabel = [UILabel new];
 	_hintLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
 	_hintLabel.textColor = UIColor.secondaryLabelColor;
@@ -145,7 +150,10 @@ extern char **environ;
 {
 	NSString *sec = [self sectionArg];
 	BOOL isFull = [sec isEqualToString:@"full"];
+	BOOL isFP = [sec isEqualToString:@"fp"];
+	_reprobeFpBtn.hidden = !isFP;
 	_refreshBtn.enabled = NO;
+	_reprobeFpBtn.enabled = NO;
 	_textView.text = isFull
 		? [self t:@"正在读取完整内核日志 (kern.hakios.boot_log)..." en:@"Reading full boot log (kern.hakios.boot_log)..."]
 		: [self t:@"正在运行 /hakios/bin/hakios-diag..." en:@"Running /hakios/bin/hakios-diag..."];
@@ -158,6 +166,7 @@ extern char **environ;
 			typeof(self) s = ws;
 			if (!s) return;
 			s->_refreshBtn.enabled = YES;
+			s->_reprobeFpBtn.enabled = YES;
 			s->_lastWasFull = isFull;
 			s->_lastExportFileURL = fullURL;
 			s->_lastOutput = out ?: @"";
@@ -178,8 +187,81 @@ extern char **environ;
 	});
 }
 
+- (void)onReprobeFP
+{
+	_refreshBtn.enabled = NO;
+	_reprobeFpBtn.enabled = NO;
+	_secSeg.enabled = NO;
+	_hintLabel.text = [self t:@"正在重测指纹（约 3~5 秒）…" en:@"Reprobing fingerprint (~3–5 s)..."];
+	_hintLabel.textColor = UIColor.secondaryLabelColor;
+	_textView.text = [self t:@"正在重测指纹（约 3~5 秒）…" en:@"Reprobing fingerprint (~3–5 s)..."];
+
+	__weak typeof(self) ws = self;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+		NSURL *exportURL = nil;
+		int exitCode = -1;
+		const char *bin = "/hakios/bin/hakios-diag";
+		char *argv_reprobe[] = { (char *)bin, "--gfus-reprobe", NULL };
+		NSString *out = [self runDiagWithArgv:argv_reprobe
+		                           filePrefix:@"hyper-ios-diag-fp-reprobe"
+		                             maxBytes:(512 * 1024)
+		                               isFull:NO
+		                          fullFileURL:&exportURL
+		                             exitCode:&exitCode];
+		BOOL failed = (exitCode != 0) || (out == nil) || ([out rangeOfString:@"FAILED: errno="].location != NSNotFound);
+		dispatch_async(dispatch_get_main_queue(), ^{
+			typeof(self) s = ws;
+			if (!s) return;
+			s->_refreshBtn.enabled = YES;
+			s->_reprobeFpBtn.enabled = YES;
+			s->_secSeg.enabled = YES;
+			s->_lastWasFull = NO;
+			s->_lastExportFileURL = exportURL;
+			s->_lastOutput = out ?: @"";
+			s->_textView.text = s->_lastOutput;
+			if (failed) {
+				s->_hintLabel.text = [NSString stringWithFormat:
+				    [s t:@"指纹重测失败（exit=%d），请查看上方报错并导出日志。"
+				      en:@"FP reprobe FAILED (exit=%d). Check errors above and export log."], exitCode];
+				s->_hintLabel.textColor = UIColor.systemRedColor;
+			} else {
+				s->_hintLabel.text = [s t:@"指纹重测完成（TA 已安全卸载断电）；可直接点「一键复制」或「分享导出」。"
+				                       en:@"FP reprobe finished (TA unloaded & powered off). Tap Copy or Share to export."];
+				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
+			}
+		});
+	});
+}
+
 - (NSString *)runDiagWithSection:(NSString *)sec fullFileURL:(NSURL *__autoreleasing *)fullURLOut
 {
+	const char *bin = "/hakios/bin/hakios-diag";
+	BOOL isFull = [sec isEqualToString:@"full"];
+	char secBuf[16];
+	strlcpy(secBuf, sec.UTF8String, sizeof(secBuf));
+	char *argv_norm[] = { (char *)bin, "--section", secBuf, "--to-console", NULL };
+	char *argv_full[] = { (char *)bin, "--section", secBuf, NULL };
+	NSString *prefix = isFull
+		? @"hyper-ios-full-boot"
+		: [NSString stringWithFormat:@"hyper-ios-diag-%@", sec ?: @"all"];
+	return [self runDiagWithArgv:(isFull ? argv_full : argv_norm)
+	                  filePrefix:prefix
+	                    maxBytes:(isFull ? (2 * 1024 * 1024) : (512 * 1024))
+	                      isFull:isFull
+	                 fullFileURL:fullURLOut
+	                    exitCode:NULL];
+}
+
+- (NSString *)runDiagWithArgv:(char *const *)argv
+                   filePrefix:(NSString *)filePrefix
+                     maxBytes:(NSUInteger)maxBytes
+                       isFull:(BOOL)isFull
+                  fullFileURL:(NSURL *__autoreleasing *)fullURLOut
+                     exitCode:(int *)exitCodeOut
+{
+	if (exitCodeOut) {
+		*exitCodeOut = -1;
+	}
 	const char *bin = "/hakios/bin/hakios-diag";
 	if (access(bin, X_OK) != 0) {
 		return [NSString stringWithFormat:@"Error: %s not found or not executable (errno=%d)", bin, errno];
@@ -189,7 +271,6 @@ extern char **environ;
 		return [NSString stringWithFormat:@"Error: pipe() failed (%d)", errno];
 	}
 
-	BOOL isFull = [sec isEqualToString:@"full"];
 	posix_spawn_file_actions_t fa;
 	posix_spawn_file_actions_init(&fa);
 	posix_spawn_file_actions_addclose(&fa, pfd[0]);
@@ -197,13 +278,8 @@ extern char **environ;
 	posix_spawn_file_actions_adddup2(&fa, pfd[1], STDERR_FILENO);
 	posix_spawn_file_actions_addclose(&fa, pfd[1]);
 
-	char secBuf[16];
-	strlcpy(secBuf, sec.UTF8String, sizeof(secBuf));
-	char *argv_norm[] = { (char *)bin, "--section", secBuf, "--to-console", NULL };
-	char *argv_full[] = { (char *)bin, "--section", secBuf, NULL };
-
 	pid_t pid = 0;
-	int rc = posix_spawn(&pid, bin, &fa, NULL, isFull ? argv_full : argv_norm, environ);
+	int rc = posix_spawn(&pid, bin, &fa, NULL, argv, environ);
 	posix_spawn_file_actions_destroy(&fa);
 	close(pfd[1]);
 	if (rc != 0) {
@@ -211,11 +287,10 @@ extern char **environ;
 		return [NSString stringWithFormat:@"Error: posix_spawn(%s) failed (%d)", bin, rc];
 	}
 
-	NSUInteger maxBytes = isFull ? (2 * 1024 * 1024) : (512 * 1024);
 	NSMutableData *data = [NSMutableData data];
 	char chunk[8192];
 	struct pollfd pf = { .fd = pfd[0], .events = POLLIN };
-	while (data.length < maxBytes && poll(&pf, 1, 10000) > 0) {
+	while (data.length < maxBytes && poll(&pf, 1, 15000) > 0) {
 		ssize_t n = read(pfd[0], chunk, sizeof(chunk));
 		if (n <= 0) {
 			break;
@@ -225,17 +300,18 @@ extern char **environ;
 	close(pfd[0]);
 	int st = 0;
 	(void)waitpid(pid, &st, 0);
+	if (exitCodeOut) {
+		*exitCodeOut = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+	}
 
 	if (data.length > 0) {
-		/* Thread-safe local NSDateFormatter (runDiagWithSection: runs on a global concurrent queue). */
+		/* Thread-safe local NSDateFormatter (runDiagWithArgv: runs on a global concurrent queue). */
 		NSDateFormatter *df = [NSDateFormatter new];
 		df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
 		df.timeZone = [NSTimeZone localTimeZone];
 		df.dateFormat = @"yyyyMMdd-HHmmss";
 		NSString *ts = [df stringFromDate:[NSDate date]] ?: @"00000000-000000";
-		NSString *fname = isFull
-			? [NSString stringWithFormat:@"hyper-ios-full-boot-%@.txt", ts]
-			: [NSString stringWithFormat:@"hyper-ios-diag-%@-%@.txt", sec ?: @"all", ts];
+		NSString *fname = [NSString stringWithFormat:@"%@-%@.txt", filePrefix ?: @"hyper-ios-diag", ts];
 		NSString *tmpDir = NSTemporaryDirectory();
 		NSString *path = [tmpDir stringByAppendingPathComponent:fname];
 		if ([data writeToFile:path atomically:YES] && fullURLOut) {

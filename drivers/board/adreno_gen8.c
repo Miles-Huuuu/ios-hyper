@@ -2954,11 +2954,14 @@ ring_yield(uint32_t data)
 	ring(0);
 }
 
+static void
+ring_to_memory(const struct gpu_block *block, uint32_t from, uint32_t to);
+
 /* the ring's new wptr to the core if it is the current ring and no switch is in flight (a6xx_flush), else for later */
 static void
-ring_flush(uint32_t r)
+ring_flush(uint32_t r, uint32_t from)
 {
-	to_memory(ring_blocks[r]->memory, ring_blocks[r]->size);
+	ring_to_memory(ring_blocks[r], from, *ring_ats[r]);
 	if (!preempt_in_flight() && cur_ring == r) {
 		Gw(G8_CP_RB_WPTR, *ring_ats[r]);
 	} else {
@@ -3205,7 +3208,7 @@ preempt_setup(void)
 static uint32_t
 submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	uint32_t r = submit_ring, wanted = 96 + 4 * count, room = 0, ticket, slot;
+	uint32_t r = submit_ring, wanted = 96 + 4 * count, room = 0, ticket, slot, ring_from;
 
 	submit_ring = 0;
 	lck_mtx_lock(preempt_lock);
@@ -3243,6 +3246,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	preempt_stat.submitted[r]++;
 
 	ring_select(r);
+	ring_from = *ring_ats[r];
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	ring_pseudo_regs(r);
 	ring_command(CP_REG_TO_MEM, 3);
@@ -3298,7 +3302,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring(MARKER_IFPC_ON);
 	ring_yield(1);
 	ring_select(0);
-	ring_flush(r);
+	ring_flush(r, ring_from);
 	preempt_trigger();
 	lck_mtx_unlock(preempt_lock);
 	thread_wakeup((event_t)&preempt_poller);
@@ -3355,11 +3359,32 @@ hakios_gpu_submission_dropped(void)
 	}
 }
 
+static void
+ring_to_memory(const struct gpu_block *block, uint32_t from, uint32_t to)
+{
+	const uint32_t words = (uint32_t)(block->size / 4);
+
+	if (words == 0 || from == to) {
+		__asm__ volatile ("dsb sy");
+		return;
+	}
+	from %= words;
+	to %= words;
+	if (from < to) {
+		to_memory(block->memory + (vm_offset_t)from * 4, (vm_size_t)(to - from) * 4);
+	} else {
+		to_memory(block->memory + (vm_offset_t)from * 4, (vm_size_t)(words - from) * 4);
+		if (to > 0) {
+			to_memory(block->memory, (vm_size_t)to * 4);
+		}
+	}
+}
+
 /* Linux's a7xx_submit (which a8xx uses), for one ring and the one address space */
 uint32_t
 gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	uint32_t wanted = 64 + 4 * count, room = 0;
+	uint32_t wanted = 64 + 4 * count, room = 0, ring_from;
 
 	(void)hakios_gpu_stuck_ms();
 	if (preempt_on) {
@@ -3375,6 +3400,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (room < wanted) {
 		return 0;
 	}
+	ring_from = ring_at;
 	times_add();
 	if (++fence == 0) {
 		fence = 1;
@@ -3418,7 +3444,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring_thread(THREAD_BOTH);
 	ring_command(CP_SET_MARKER, 1);
 	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
-	to_memory(core_ring.memory, core_ring.size);
+	ring_to_memory(&core_ring, ring_from, ring_at);
 	Gw(G8_CP_RB_WPTR, ring_at);
 	gov_submitted();
 	return fence;
@@ -4180,7 +4206,7 @@ gov_wake_index(void)
  * frame. Now also: the speed at which the longest submission since the last look would have taken gpu8_frame_us
  * (default 4 ms; 0 = by load alone, as before) -- up at once, down as before (after GOV_DOWN_LOOKS).
  */
-static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 6000);
+static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 3500);
 static uint32_t frame_raised;           /* looks that went higher for a frame's time than load would have (the 30 s line) */
 
 static bool

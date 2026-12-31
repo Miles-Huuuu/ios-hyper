@@ -209,8 +209,8 @@ struct ramfs_flash {
 static LCK_MTX_DECLARE(ramfs_flash_mount_lock, &ramfs_lck_grp);
 static struct ramfs_mount *ramfs_flash_mount;  /* the one flash mount */
 static TUNABLE(uint32_t, ramfs_flash_secs, "ramfs_flash_secs", 30);
-/* ramfs_rcache_mb=N: the clean blocks kept in memory, in MB (r80: default 256 = 16384 x 16KB pages); 0 = no cache */
-static TUNABLE(uint32_t, ramfs_rcache_mb, "ramfs_rcache_mb", 256);
+/* ramfs_rcache_mb=N: the clean blocks kept in memory, in MB (r85: default 128 MB in KMA_DATA_SHARED with 128->64 step-down); 0 = no cache */
+static TUNABLE(uint32_t, ramfs_rcache_mb, "ramfs_rcache_mb", 128);
 
 /* ---- the device & clean block read cache ---- */
 
@@ -363,6 +363,32 @@ rf_rcache_inval(struct ramfs_flash *f, uint64_t blk, uint64_t n)
 	lck_mtx_unlock(&f->rcache_lock);
 }
 
+/*
+ * PR #80: charge optional flash cache & RA pools against the shared half used by file pages,
+ * leaving the private data range free for code signatures and system allocations.
+ */
+static kern_return_t
+rf_pool_alloc(vm_offset_t *addr, uint32_t pages)
+{
+	kern_return_t kr = KERN_NO_SPACE;
+
+	if (os_atomic_add(&ramfs_shared_pages, pages, relaxed) <= ramfs_shared_cap(2)) {
+		kr = kmem_alloc(kernel_map, addr, (vm_size_t)pages * RF_BSIZE,
+		    KMA_KOBJECT | KMA_DATA_SHARED, VM_KERN_MEMORY_FILE);
+	}
+	if (kr != KERN_SUCCESS) {
+		os_atomic_sub(&ramfs_shared_pages, pages, relaxed);
+	}
+	return kr;
+}
+
+static void
+rf_pool_free(vm_offset_t addr, uint32_t pages)
+{
+	kmem_free(kernel_map, addr, (vm_size_t)pages * RF_BSIZE);
+	os_atomic_sub(&ramfs_shared_pages, pages, relaxed);
+}
+
 static void
 rf_rcache_init(struct ramfs_flash *f)
 {
@@ -377,7 +403,7 @@ rf_rcache_init(struct ramfs_flash *f)
 	if (mb > 256u) {
 		mb = 256u;
 	}
-	/* r80: step down (256 -> 128 -> 64 MB) if kmem_alloc hits a submap cap, never degrading to 0 MB. */
+	/* r85: charge against KMA_DATA_SHARED half (PR #80) and step down (128 -> 64 MB) if capped. */
 	for (; mb >= 64u; mb >>= 1) {
 		nslots = (mb << 20) / RF_BSIZE;
 		if (nslots < 64u) {
@@ -388,16 +414,11 @@ rf_rcache_init(struct ramfs_flash *f)
 			nbuckets <<= 1;
 		}
 		pool = 0;
-		kr = kmem_alloc(kernel_map, &pool, (vm_size_t)nslots * RF_BSIZE,
-		    KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_FILE);
-		if (kr != KERN_SUCCESS) {
-			kr = kmem_alloc(kernel_map, &pool, (vm_size_t)nslots * RF_BSIZE,
-			    KMA_KOBJECT | KMA_DATA_SHARED, VM_KERN_MEMORY_FILE);
-		}
+		kr = rf_pool_alloc(&pool, nslots);
 		if (kr == KERN_SUCCESS) {
 			break;
 		}
-		printf("ramfs-flash: read cache (%u MB) kmem_alloc failed (%d), stepping down\n", mb, kr);
+		printf("ramfs-flash: read cache (%u MB) rf_pool_alloc failed (%d), stepping down\n", mb, kr);
 	}
 	if (kr != KERN_SUCCESS) {
 		printf("ramfs-flash: read cache skipped after step-down (last kr=%d)\n", kr);
@@ -414,7 +435,7 @@ rf_rcache_init(struct ramfs_flash *f)
 			kfree_data(f->rcache_buckets, (size_t)nbuckets * sizeof(int32_t));
 			f->rcache_buckets = NULL;
 		}
-		kmem_free(kernel_map, pool, (vm_size_t)nslots * RF_BSIZE);
+		rf_pool_free(pool, nslots);
 		printf("ramfs-flash: read cache (%u MB) metadata alloc failed\n", mb);
 		return;
 	}
@@ -436,20 +457,15 @@ rf_rcache_init(struct ramfs_flash *f)
 	f->rcache_lru_tail = (int32_t)(nslots - 1u);
 	{
 		vm_offset_t ra_pool = 0;
-		vm_size_t ra_bytes = (vm_size_t)RF_RA_POOL_N * RF_READ_BATCH * RF_BSIZE;
-		kern_return_t rkr = kmem_alloc(kernel_map, &ra_pool, ra_bytes,
-		    KMA_KOBJECT | KMA_DATA, VM_KERN_MEMORY_FILE);
+		uint32_t ra_pages = (uint32_t)RF_RA_POOL_N * RF_READ_BATCH;
+		kern_return_t rkr = rf_pool_alloc(&ra_pool, ra_pages);
 
-		if (rkr != KERN_SUCCESS) {
-			rkr = kmem_alloc(kernel_map, &ra_pool, ra_bytes,
-			    KMA_KOBJECT | KMA_DATA_SHARED, VM_KERN_MEMORY_FILE);
-		}
 		if (rkr == KERN_SUCCESS) {
 			f->rcache_ra_pool = ra_pool;
 			f->rcache_ra_busy = 0;
 		} else {
-			printf("ramfs-flash: read-ahead pool (%u MB) skipped: kmem_alloc failed (%d)\n",
-			    (uint32_t)(ra_bytes >> 20), rkr);
+			printf("ramfs-flash: read-ahead pool (%u MB) skipped: rf_pool_alloc failed (%d)\n",
+			    (uint32_t)(((vm_size_t)ra_pages * RF_BSIZE) >> 20), rkr);
 		}
 	}
 	printf("ramfs-flash: clean block read cache enabled: %u MB (%u pages of %u KB, %u buckets, ra=%u, ra_slots=%u)\n",
@@ -2058,11 +2074,10 @@ ramfs_flash_free(struct ramfs_mount *rm)
 		kfree_data(f->rcache_buckets, (size_t)(f->rcache_mask + 1u) * sizeof(int32_t));
 	}
 	if (f->rcache_ra_pool != 0) {
-		kmem_free(kernel_map, f->rcache_ra_pool,
-		    (vm_size_t)RF_RA_POOL_N * RF_READ_BATCH * RF_BSIZE);
+		rf_pool_free(f->rcache_ra_pool, (uint32_t)RF_RA_POOL_N * RF_READ_BATCH);
 	}
 	if (f->rcache_pool != 0) {
-		kmem_free(kernel_map, f->rcache_pool, (vm_size_t)f->rcache_n * RF_BSIZE);
+		rf_pool_free(f->rcache_pool, f->rcache_n);
 	}
 	if (f->rcache_lock_inited) {
 		lck_mtx_destroy(&f->rcache_lock, &ramfs_lck_grp);

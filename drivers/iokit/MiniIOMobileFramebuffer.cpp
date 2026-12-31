@@ -189,6 +189,8 @@ static TUNABLE(uint32_t, gDoubleBuffer, "fb_double", 0);
 static TUNABLE(uint32_t, gThreads, "fb_threads", 4);
 /* Boot-arg fb_direct=1 (popsicle, 2026-12-07): the display reads whole-display frames itself, no copy (see show()). */
 static TUNABLE(uint32_t, gDirect, "fb_direct", 1);      /* (default since kernel.dd2-1207, owner OK'd 12-07) */
+/* Boot-arg fb_cpu_sync=1: invalidate stale CPU cache lines before !direct CPU reads of GPU-drawn surfaces. */
+static TUNABLE(uint32_t, gCpuSync, "fb_cpu_sync", 1);
 extern "C" bool hakios_dd_show(const void * pixels, uint32_t width, uint32_t height, uint32_t stride);
 extern "C" void hakios_dd_off(void);
 extern "C" bool hakios_display_colour(const int64_t matrix[9]);
@@ -2168,6 +2170,20 @@ panelSpan(int32_t at, int32_t length, uint32_t display, uint32_t panel, int32_t 
 	return true;
 }
 
+static inline void
+fbSyncSurfaceForCpu(MiniIOSurface * s)
+{
+	if (gCpuSync == 0 || s == NULL) {
+		return;
+	}
+	uint32_t drawn = __atomic_load_n(&s->drawn, __ATOMIC_ACQUIRE);
+
+	if (drawn != 0 && drawn != __atomic_load_n(&s->cpuSynced, __ATOMIC_ACQUIRE)) {
+		MiniIOSurfaceFlushPixels(s);
+		__atomic_store_n(&s->cpuSynced, drawn, __ATOMIC_RELEASE);
+	}
+}
+
 /*
  * fb_yuv: a rectangle of a two-plane YCbCr surface ('420f' full range, '420v' video range: luma, then interleaved
  * Cb Cr at half size each way) on the screen, by nearest neighbour, on this thread, BT.601 as CoreVideo's camera
@@ -2189,6 +2205,7 @@ IOMobileFramebuffer::drawYUV(MiniIOSurface * s, const int32_t * src, const int32
 		OSSafeReleaseNULL(yuvPxMap);
 		return false;
 	}
+	fbSyncSurfaceForCpu(s);
 	if (sw <= 0 || sh <= 0) {
 		sx = sy = 0;
 		sw = (int32_t) luma->width;
@@ -2395,6 +2412,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 		OSSafeReleaseNULL(layerPxMap);
 		return;
 	}
+	fbSyncSurfaceForCpu(s);
 	job.pixels = layerPx;
 	job.stride = s->info.bytesPerRow;
 	job.sx = sx;
