@@ -2526,8 +2526,11 @@ hm_boot_arg_set(const char *what)
  * HM_NM_APP_NOT lists apps that stay on metal2vulkan even there: Douyin (Aweme) played sound with no picture
  * and took ~15 s to open under NativeMetal V2 (log 2026-12-31 22:53, Aweme[277]/[402]: zero drawable presents,
  * no NM-V2 submits; the same feed played under metal2vulkan at 14:55). TikTok is the same app.
+ * (2027-01-01 r90) AMapiPhone (Gaode Maps) flickered on NativeMetal V2: log 2027-01-01 00:29, AMapiPhone[414]
+ * hit 13 GPU SMMU refusals (fsr 80000402 fsynr0 00190012, addresses 0x0..0xac0), 123 ms preemption spikes and a
+ * 491 ms main-thread drawable unstick; it needs metal2vulkan's Depth16->Depth32Float patch (23fc8de). No spaces after commas.
  */
-#define HM_NM_APP_NOT  "Aweme,TikTok"
+#define HM_NM_APP_NOT  "Aweme,TikTok,AMapiPhone"
 
 static bool
 hm_nm_wanted(const char *name)
@@ -2541,6 +2544,11 @@ hm_nm_wanted(const char *name)
 			return false;
 		}
 		return access("/hakios/lib/libNativeAdrenoMetalV2.dylib", R_OK) == 0;
+	}
+	/* r90: HM_NM_APP_NOT applies on both paths (sandboxed apps cannot read kern.bootargs and
+	 * rely on the branch above; readable-bootargs processes might not carry metal_nm_not=). */
+	if (name != NULL && hm_listed(HM_NM_APP_NOT, name)) {
+		return false;
 	}
 	if (strstr(args, "metal_nm=0") != NULL) {
 		return false;
