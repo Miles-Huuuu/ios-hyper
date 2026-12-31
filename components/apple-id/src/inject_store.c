@@ -4272,13 +4272,13 @@ new_akbag_bool(id self, SEL cmd, id key)
 
 	entered[COUNT_akbagBool]++;
 	akbag_note("boolForKey:", key);
-	if (on != NULL && *on != '0' && key != NULL && me != NULL && strcmp(me, "AppStore") == 0) {
+	if (key != NULL && me != NULL && strcmp(me, "AppStore") == 0) {
 		text_of(key, kb, sizeof(kb));
-		if (noisy("HAKIOS_TRACE_BAG") && shown < 80) {
+		if (shown < (noisy("HAKIOS_TRACE_BAG") ? 80 : 24)) {
 			shown++;
 			say("hakios: store: akbag boolForKey \"%s\"\n", kb);
 		}
-		if (strcmp(kb, "jetpackassetdDisabled") == 0) {
+		if (on != NULL && *on != '0' && strcmp(kb, "jetpackassetdDisabled") == 0) {
 			Class bagvalue = objc_getClass("AMSBagValue");
 
 			entered[COUNT_killSwitch]++;
@@ -4304,7 +4304,14 @@ static void (*old_akbag_snapshot)(id, SEL, id);
 static void
 new_akbag_snapshot(id self, SEL cmd, id completion)
 {
+	static int snap_shown;
+	const char *me = who_i_am();
+
 	akbag_note("createSnapshot", NULL);
+	if (me != NULL && strcmp(me, "AppStore") == 0 && snap_shown < 8) {
+		snap_shown++;
+		say("hakios: store: akbag createSnapshotWithCompletion: (#%d)\n", snap_shown);
+	}
 	old_akbag_snapshot(self, cmd, completion);
 }
 

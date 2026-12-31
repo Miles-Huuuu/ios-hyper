@@ -1,4 +1,4 @@
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 # (popsicle, iOS 27) PosterBoard keeps the posters it made in its data store, in /private/var, which persists on the flash
 # (var_flash=ufs): a new default wallpaper (DefaultWallpapers~iphone.plist, written by tools/wallpaper27.py) is only used
 # when PosterBoard makes a NEW store. So once per picture (picture.sha1 in the collection vs. the stamp below) the store

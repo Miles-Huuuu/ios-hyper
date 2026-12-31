@@ -1,4 +1,4 @@
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 # (popsicle, iOS 27, 2026-11-28 ~18:55) The gallery's tiles ("Add New Wallpaper") are snapshot bundles PosterBoard keeps per
 # gallery poster in /private/var (persists, var_flash=ufs):
 #   PRBPosterExtensionDataStore/<v>/Extensions/<ext>/descriptors|staticdescriptors/<id>/versions/<n>/scratch/SnapshotCache.cachedb

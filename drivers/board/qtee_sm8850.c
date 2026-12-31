@@ -23,6 +23,7 @@
 #include <mach/vm_param.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+#include <sys/kauth.h>
 #include <sys/param.h>
 #include <sys/sysctl.h>
 #include <sys/systm.h>
@@ -2108,6 +2109,290 @@ qtee8_probe_load_gfus_locked(void)
 	}
 }
 
+/* ---- r70: allowlisted, root-only, gfus_probe=3-gated SSH probe control ---- */
+static uint32_t qtee8_ctl_obj = QTEE8_OBJ_NULL;
+static bool qtee8_ctl_ready;
+static bool qtee8_ctl_vdd33;
+static bool qtee8_ctl_vdd18;
+static uint32_t qtee8_ctl_saved_cfg;
+static uint32_t qtee8_ctl_saved_io;
+
+static bool
+qtee8_ctl_cmd_allowed(uint32_t target, uint32_t cmd_id, uint32_t len)
+{
+	if (len > 512u || (len & 3u) != 0u) {
+		return false;
+	}
+	switch (target) {
+	case GF_TARGET_BASE:
+		return (cmd_id == 2u || cmd_id == GF_CMD_START_TAP) && len >= 0x20u && len <= 0x100u;
+	case GF_TARGET_SENSOR:
+		if (cmd_id == 0u || cmd_id == GF_CMD_SENSOR_DETECT) {
+			return len >= 0x20u && len <= 0x100u;
+		}
+		if (cmd_id == GF_CMD_US_SENSOR_INIT) {
+			return len >= 0x104u && len <= 0x200u;
+		}
+		return false;
+	case GF_TARGET_TEST:
+		return cmd_id == GF_CMD_SPI_TEST && len >= 0x20u && len <= 0x100u;
+	case GF_TARGET_DEBUG:
+		return cmd_id == GF_CMD_GET_VERSION && len >= 0x20u && len <= 0x100u;
+	default:
+		return false;
+	}
+}
+
+static bool
+qtee8_ctl_parse_u32(const char *s, uint32_t *out, const char **endp)
+{
+	uint64_t val = 0;
+	uint32_t base = 10u;
+	const char *p = s;
+
+	while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+		p++;
+	}
+	if (*p == '\0') {
+		return false;
+	}
+	if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
+		base = 16u;
+		p += 2;
+	}
+	if (*p == '\0') {
+		return false;
+	}
+	while (*p != '\0') {
+		uint32_t d;
+		if (*p >= '0' && *p <= '9') {
+			d = (uint32_t)(*p - '0');
+		} else if (base == 16u && *p >= 'a' && *p <= 'f') {
+			d = (uint32_t)(*p - 'a' + 10);
+		} else if (base == 16u && *p >= 'A' && *p <= 'F') {
+			d = (uint32_t)(*p - 'A' + 10);
+		} else {
+			break;
+		}
+		if (d >= base) {
+			return false;
+		}
+		val = val * base + d;
+		if (val > 0xffffffffULL) {
+			return false;
+		}
+		p++;
+	}
+	*out = (uint32_t)val;
+	if (endp != NULL) {
+		*endp = p;
+	}
+	return true;
+}
+
+static void
+qtee8_ctl_close_locked(void)
+{
+	if (qtee8_ctl_obj != QTEE8_OBJ_NULL) {
+		int32_t ures = 0;
+		(void)qtee8_invoke(qtee8_ctl_obj, QTEE8_COMPAT_APP_OP_UNLOAD, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &ures);
+		(void)qtee8_invoke(qtee8_ctl_obj, QTEE8_OP_RELEASE, NULL, 0, NULL, 0, NULL, 0, NULL, 0, &ures);
+		hakios_say("qtee8: ctl close unloaded obj=%u ures=%d\n", qtee8_ctl_obj, ures);
+		qtee8_ctl_obj = QTEE8_OBJ_NULL;
+	}
+	if (qtee8_ctl_vdd18) {
+		qtee8_fp_vdd18_restore(qtee8_ctl_saved_cfg, qtee8_ctl_saved_io);
+		qtee8_ctl_vdd18 = false;
+	}
+	if (qtee8_ctl_vdd33) {
+		IOSleep(5);
+		(void)qtee8_fp_vdd33_set(false);
+		qtee8_ctl_vdd33 = false;
+	}
+}
+
+static int
+qtee8_ctl_exec_locked(const char *arg)
+{
+	while (*arg == ' ' || *arg == '\t' || *arg == '\r' || *arg == '\n') {
+		arg++;
+	}
+	if (strcmp(arg, "clear") == 0) {
+		while (__sync_lock_test_and_set(&qtee8_fp_log_lock, 1u) != 0u) {
+			__asm__ volatile ("yield" ::: "memory");
+		}
+		qtee8_fp_log_len = 0u;
+		qtee8_fp_log[0] = '\0';
+		__sync_lock_release(&qtee8_fp_log_lock);
+		hakios_say("qtee8: ctl clear ok\n");
+		return 0;
+	}
+	if (strcmp(arg, "hw") == 0) {
+		hakios_say("qtee8: ctl hw:\n");
+		qtee8_log_fp_hw_state();
+		return 0;
+	}
+	if (strcmp(arg, "close") == 0) {
+		qtee8_ctl_close_locked();
+		hakios_say("qtee8: ctl close ok\n");
+		return 0;
+	}
+	if (!qtee8_ctl_ready || !qtee8_dyn_regions[0].used || !qtee8_gf_cmd_rgn.used ||
+	    qtee8_compat_loader == QTEE8_OBJ_NULL) {
+		hakios_say("qtee8: ctl refused: transport/MBN not ready\n");
+		return EAGAIN;
+	}
+	if (strcmp(arg, "open") == 0) {
+		if (qtee8_ctl_obj != QTEE8_OBJ_NULL) {
+			hakios_say("qtee8: ctl open already obj=%u\n", qtee8_ctl_obj);
+			return 0;
+		}
+		if (qtee8_fp_vdd33_opt) {
+			qtee8_ctl_vdd33 = qtee8_fp_vdd33_set(true);
+		}
+		if (qtee8_fp_vdd18_opt) {
+			qtee8_ctl_vdd18 = qtee8_fp_vdd18_enable(&qtee8_ctl_saved_cfg, &qtee8_ctl_saved_io);
+		}
+		qtee8_ctl_obj = qtee8_fresh_load_gfus_locked(&qtee8_dyn_regions[0], QTEE8_OBJ_NULL);
+		if (qtee8_ctl_obj == QTEE8_OBJ_NULL) {
+			qtee8_ctl_close_locked();
+			hakios_say("qtee8: ctl open failed\n");
+			return EIO;
+		}
+		hakios_say("qtee8: ctl open ok obj=%u vdd33=%d vdd18=%d\n",
+		    qtee8_ctl_obj, qtee8_ctl_vdd33 ? 1 : 0, qtee8_ctl_vdd18 ? 1 : 0);
+		return 0;
+	}
+	if (strcmp(arg, "reload") == 0) {
+		qtee8_ctl_obj = qtee8_fresh_load_gfus_locked(&qtee8_dyn_regions[0], qtee8_ctl_obj);
+		if (qtee8_ctl_obj == QTEE8_OBJ_NULL) {
+			hakios_say("qtee8: ctl reload failed\n");
+			return EIO;
+		}
+		hakios_say("qtee8: ctl reload ok obj=%u\n", qtee8_ctl_obj);
+		return 0;
+	}
+	if (strncmp(arg, "cmd ", 4) == 0) {
+		const char *p = arg + 4;
+		uint32_t target = 0, cmd_id = 0, len = 0;
+		if (!qtee8_ctl_parse_u32(p, &target, &p) ||
+		    !qtee8_ctl_parse_u32(p, &cmd_id, &p) ||
+		    !qtee8_ctl_parse_u32(p, &len, &p)) {
+			hakios_say("qtee8: ctl cmd syntax error\n");
+			return EINVAL;
+		}
+		if (!qtee8_ctl_cmd_allowed(target, cmd_id, len)) {
+			hakios_say("qtee8: ctl cmd BLOCKED by allowlist (t=%u id=%u len=%#x)\n", target, cmd_id, len);
+			return EPERM;
+		}
+		if (qtee8_ctl_obj == QTEE8_OBJ_NULL) {
+			hakios_say("qtee8: ctl cmd requires open first\n");
+			return ENOTCONN;
+		}
+		uint8_t cmd[512];
+		qtee8_gf_cmd_encode(cmd, len, target, cmd_id);
+		unsigned patches = 0;
+		while (*p != '\0') {
+			while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+				p++;
+			}
+			if (*p == '\0') {
+				break;
+			}
+			if (patches >= 8u) {
+				hakios_say("qtee8: ctl cmd too many patches (max 8)\n");
+				return EINVAL;
+			}
+			uint32_t off = 0, val = 0;
+			const char *eq = NULL;
+			if (!qtee8_ctl_parse_u32(p, &off, &eq) || eq == NULL || *eq != '=') {
+				hakios_say("qtee8: ctl cmd bad patch token\n");
+				return EINVAL;
+			}
+			const char *after = NULL;
+			if (!qtee8_ctl_parse_u32(eq + 1, &val, &after) || after == eq + 1) {
+				hakios_say("qtee8: ctl cmd bad patch value\n");
+				return EINVAL;
+			}
+			if (off < 0x0cu || (off & 3u) != 0u || off + 4u > len) {
+				hakios_say("qtee8: ctl cmd patch offset %#x out of bounds (len=%#x)\n", off, len);
+				return EINVAL;
+			}
+			cmd[off + 0u] = (uint8_t)(val & 0xffu);
+			cmd[off + 1u] = (uint8_t)((val >> 8) & 0xffu);
+			cmd[off + 2u] = (uint8_t)((val >> 16) & 0xffu);
+			cmd[off + 3u] = (uint8_t)((val >> 24) & 0xffu);
+			patches++;
+			p = after;
+		}
+		uint32_t env_err = 0, cmd_err = 0;
+		qtee8_trace_cbs = true;
+		int sr = qtee8_send_gf_cmd_locked(qtee8_ctl_obj, qtee8_dyn_regions[0].arch_type,
+		    cmd, len, &env_err, &cmd_err);
+		qtee8_trace_cbs = false;
+		hakios_say("qtee8: ctl cmd(t=%u id=%u len=%#x patches=%u) res=%d env_err=%u cmd_err=%u r3=%#x cb=%u\n",
+		    target, cmd_id, len, patches, sr, env_err, cmd_err,
+		    qtee8_rd_u32(cmd + 0x0cu), qtee8_last_cb_iters);
+		if (sr == 0) {
+			hakios_say("qtee8: ctl raw: +0c=%#x +10=%#x +14=%#x +18=%#x +1c=%#x +20=%#x +24=%#x +28=%#x +2c=%#x\n",
+			    qtee8_rd_u32(cmd + 0x0cu),
+			    len >= 0x14u ? qtee8_rd_u32(cmd + 0x10u) : 0u,
+			    len >= 0x18u ? qtee8_rd_u32(cmd + 0x14u) : 0u,
+			    len >= 0x1cu ? qtee8_rd_u32(cmd + 0x18u) : 0u,
+			    len >= 0x20u ? qtee8_rd_u32(cmd + 0x1cu) : 0u,
+			    len >= 0x24u ? qtee8_rd_u32(cmd + 0x20u) : 0u,
+			    len >= 0x28u ? qtee8_rd_u32(cmd + 0x24u) : 0u,
+			    len >= 0x2cu ? qtee8_rd_u32(cmd + 0x28u) : 0u,
+			    len >= 0x30u ? qtee8_rd_u32(cmd + 0x2cu) : 0u);
+			unsigned nz = 0;
+			for (uint32_t off = 0x30u; off + 4u <= len && nz < 32u; off += 4u) {
+				uint32_t v = qtee8_rd_u32(cmd + off);
+				if (v != 0u) {
+					hakios_say("qtee8: ctl nz[+%#x]=%#x\n", off, v);
+					nz++;
+				}
+			}
+		}
+		return sr == 0 ? 0 : EIO;
+	}
+	hakios_say("qtee8: ctl unknown verb (use: open|close|reload|hw|clear|cmd <t> <id> <len> [off=val...])\n");
+	return EINVAL;
+}
+
+static int
+sysctl_gfus_cmd SYSCTL_HANDLER_ARGS
+{
+#pragma unused(oidp, arg1, arg2)
+	char buf[256];
+	int error;
+
+	buf[0] = '\0';
+	error = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+	if (error != 0 || req->newptr == USER_ADDR_NULL) {
+		return error;
+	}
+	if (suser(kauth_cred_get(), NULL) != 0) {
+		return EPERM;
+	}
+	if (qtee8_probe_level < 3) {
+		return EPERM;
+	}
+	size_t n = strlen(buf);
+	while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ' || buf[n - 1] == '\t')) {
+		buf[--n] = '\0';
+	}
+	if (n == 0) {
+		return EINVAL;
+	}
+	lck_mtx_lock(&qtee8_lock);
+	error = qtee8_ctl_exec_locked(buf);
+	lck_mtx_unlock(&qtee8_lock);
+	return error;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, gfus_cmd, CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_gfus_cmd, "A", "Root-only allowlisted Goodix gfus_v1 probe trigger (gfus_probe=3)");
+
 static void
 qtee8_probe_thread(void *arg __unused, wait_result_t wr __unused)
 {
@@ -2152,6 +2437,11 @@ qtee8_probe_thread(void *arg __unused, wait_result_t wr __unused)
 		if (vdd33_enabled) {
 			IOSleep(5);
 			(void)qtee8_fp_vdd33_set(false);
+		}
+		if (qtee8_probe_level >= 3 && qtee8_dyn_regions[0].used &&
+		    qtee8_gf_cmd_rgn.used && qtee8_compat_loader != QTEE8_OBJ_NULL) {
+			qtee8_ctl_ready = true;
+			hakios_say("qtee8: ctl ready (kern.hakios.gfus_cmd enabled, root+allowlist only)\n");
 		}
 	}
 	snprintf(qtee8_gfus_summary, sizeof(qtee8_gfus_summary),

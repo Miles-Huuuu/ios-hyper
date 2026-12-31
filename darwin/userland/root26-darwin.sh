@@ -174,7 +174,7 @@ chmod 4755 "$T/bin/hakios-diag"
 [ -f "$OBJ/redwood_fpdec" ] && cp "$OBJ/redwood_fpdec" "$T/bin/redwood_fpdec" && chmod 755 "$T/bin/redwood_fpdec"
 [ -f "$OBJ/redwood_nacd" ] && cp "$OBJ/redwood_nacd" "$T/bin/redwood_nacd" && chmod 755 "$T/bin/redwood_nacd"
 cat > "$T/bin/nacd-keepalive.sh" <<'NACDSH'
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
 sleep 4
 tries=0
@@ -198,7 +198,7 @@ done
 NACDSH
 chmod 755 "$T/bin/nacd-keepalive.sh"
 cat > "$T/bin/anisetted-keepalive.sh" <<'ANISH'
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
 sleep 2
 tries=0
@@ -976,7 +976,7 @@ cp "$RN/userland/port-icon/"*.png "$T/share/port-icon/"
 { echo "/hakios/bin/jbsetup boot &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # Auto-enable SM8850 Apple USB Mode 1 (0x05AC:0x12A8) + hakios-usbmuxd after boot settles
 cat > "$T/bin/usb-autostart.sh" <<'USBEOF'
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/sbin:/sbin:/usr/bin:/bin
 mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records
 touch /private/var/hakios/lockdown_loopback_selftest
@@ -986,7 +986,7 @@ sysctl -w kern.hakios.usb_enable=2 || exit 0
 exec /hakios/bin/hakios-usbmuxd
 USBEOF
 chmod 755 "$T/bin/usb-autostart.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/sh /hakios/bin/usb-autostart.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (local, 2026-12-27) SSH over Wi-Fi for syslog: start dropbear and announce en0 when the small image carries our key.
 # SHARE="" puts this machine's private host key into the image, so this must never be used for an image for somebody else.
 if [ -x "$T/bin/dropbear" ] && [ -f "$T/etc/ssh/dropbear_ed25519_host_key" ]; then
@@ -1131,7 +1131,7 @@ if [ -d "$TWEAKS27" ] && [ -n "$(ls "$TWEAKS27"/*.deb 2> /dev/null)" ]; then
 	cp "$RN/userland/tweaks-removed" "$T/share/tweaks/removed"
 	cp "$RN/userland/tweaks-install.sh" "$T/bin/tweaks-install.sh"
 	chmod 755 "$T/bin/tweaks-install.sh"
-	{ echo "/var/jb/bin/sh /hakios/bin/tweaks-install.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+	{ echo "/hakios/bin/sh /hakios/bin/tweaks-install.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 	echo "  tweaks: $(cd "$TWEAKS27" && ls *.deb | tr '\n' ' ')"
 fi
 # (11-24) the user's picture as wallpaper (darwin/tools/wallpaper27.py puts it in the system image): PosterBoard keeps its
@@ -1139,17 +1139,17 @@ fi
 # its store is moved aside (components/wallpaper/wallpaper-reset.sh; never deleted)
 cp "$RN/../components/wallpaper/wallpaper-reset.sh" "$T/bin/wallpaper-reset.sh"
 chmod 755 "$T/bin/wallpaper-reset.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/wallpaper-reset.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/sh /hakios/bin/wallpaper-reset.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (11-28) the gallery's stale tile caches (made before the poster extensions had the Metal device) moved aside once per
 # version (components/wallpaper/gallery-tiles-reset.sh; never deleted; the owner's own posters untouched)
 cp "$RN/../components/wallpaper/gallery-tiles-reset.sh" "$T/bin/gallery-tiles-reset.sh"
 chmod 755 "$T/bin/gallery-tiles-reset.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/gallery-tiles-reset.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/sh /hakios/bin/gallery-tiles-reset.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (11-28 ~20:45, DIAGNOSTIC, to come out again) dyld's own message for the apps that die in dyld (components/apps/app-dyld-probe.sh)
 # (~23:00: OUT again -- it found the cause, unsigned frameworks; fixed by the installer's ldid. Kept for a later probe:)
 #cp "$RN/../components/apps/app-dyld-probe.sh" "$T/bin/app-dyld-probe.sh"
 #chmod 755 "$T/bin/app-dyld-probe.sh"
-#{ echo "/var/jb/bin/sh /hakios/bin/app-dyld-probe.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+#{ echo "/hakios/bin/sh /hakios/bin/app-dyld-probe.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (11-26) the IPAs a system image carries (mkimage26.py SEED_IPAS=DIR: /hakios-seed) into Files' Downloads, once each
 # (components/installer/seed-ipas.sh; also seeds /hakios/share/feather-repos/*.txt into On My iPhone)
 cp "$RN/../components/installer/seed-ipas.sh" "$T/bin/seed-ipas.sh"
@@ -1160,7 +1160,7 @@ if [ -d "$RN/../components/installer/feather-repos" ]; then
 		[ -f "$f" ] && install -m 0644 "$f" "$T/share/feather-repos/"
 	done
 fi
-{ echo "/var/jb/bin/sh /hakios/bin/seed-ipas.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/sh /hakios/bin/seed-ipas.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) SENSORS_PACK=FILE: the sensor hub's files from YOUR phone (components/sensors/mkpack.py; tools/ios-hyper/phone/
 # pull-sensors.sh takes them off HyperOS). Rotation, auto-brightness, raise to wake and proximity need it (boot-arg ssc=3).
 # It holds that phone's own calibration: make it on the phone it is for.
@@ -1177,7 +1177,7 @@ fi
 # (ios-hyper) sapd, the App Store's signer on the system image (/usr/local/sapd), started first
 # (2026-12-21) One-time App Store tool cache reset so user can cleanly re-sign-in with enrollment.snapshot (does NOT touch iCloud)
 cat > "$T/bin/store-reset-once.sh" <<'SRST'
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 MARK=/private/var/hakios/store-reset-v1.done
 [ -f "$MARK" ] && exit 0
 mkdir -p /private/var/hakios
@@ -1195,7 +1195,7 @@ if [ -n "${NAC_BRIDGE_ENDPOINT:-}" ] && [ -n "${NAC_BRIDGE_NONCE:-}" ]; then
 	chmod 0644 "$T/share/nac_signer.conf.seed"
 fi
 cat > "$T/bin/nac-bridge-init.sh" <<'NACSH'
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 CONF=/private/var/hakios_sapd/nac_signer.conf
 SEED=/hakios/share/nac_signer.conf.seed
 if [ -f "$SEED" ]; then
@@ -1215,7 +1215,7 @@ fi
 NACSH
 chmod 755 "$T/bin/nac-bridge-init.sh"
 cat > "$T/bin/store-lang-cache-reset-once.sh" <<'SLRST'
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 MARK=/private/var/hakios/store-lang-cache-v2.done
 [ -f "$MARK" ] && exit 0
 mkdir -p /private/var/hakios
@@ -1234,7 +1234,7 @@ echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResource
 SLRST
 chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
 cat > "$T/bin/siri-plugin-list.sh" <<'SIRIPL'
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
 # Siri keeps lists of its plug-ins and makes them again only when iOS's version changes. Lists made while the system
 # had no plug-ins stay that way for good: Siri then answers questions but can't set a timer or open an app. A list that
@@ -1266,7 +1266,7 @@ if [ -c /dev/hakios_fp ] && [ -x /hakios/bin/redwood_fpdec ]; then
 fi
 FPDECSH
 chmod 755 "$T/bin/fpdec-scan.sh"
-{ echo "/var/jb/bin/sh /hakios/bin/siri-plugin-list.sh"; echo "/var/jb/bin/sh /hakios/bin/store-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/var/jb/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/var/jb/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/var/jb/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/var/jb/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/sh /hakios/bin/siri-plugin-list.sh"; echo "/hakios/bin/sh /hakios/bin/store-reset-once.sh"; echo "/hakios/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/hakios/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/hakios/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/hakios/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/hakios/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then

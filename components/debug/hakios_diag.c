@@ -557,16 +557,20 @@ dump_full_boot_log(FILE *out, bool raw)
 int
 main(int argc, char **argv)
 {
+	uid_t real_uid = getuid();
 	(void)setuid(0);
 	(void)setgid(0);
 
 	const char *section = "all";
+	const char *gfus_cmd = NULL;
 	bool do_probe = true;
 	bool to_console = false;
 	bool raw = false;
 	for (int i = 1; i < argc; i++) {
 		if (strcmp(argv[i], "--section") == 0 && i + 1 < argc) {
 			section = argv[++i];
+		} else if (strcmp(argv[i], "--gfus-cmd") == 0 && i + 1 < argc) {
+			gfus_cmd = argv[++i];
 		} else if (strcmp(argv[i], "--no-probe") == 0) {
 			do_probe = false;
 		} else if (strcmp(argv[i], "--to-console") == 0) {
@@ -574,6 +578,32 @@ main(int argc, char **argv)
 		} else if (strcmp(argv[i], "--raw") == 0) {
 			raw = true;
 		}
+	}
+
+	if (gfus_cmd != NULL) {
+		if (real_uid != 0) {
+			fprintf(stderr, "hakios-diag: --gfus-cmd requires real uid 0 (SSH root)\n");
+			return 1;
+		}
+		if (sysctlbyname("kern.hakios.gfus_cmd", NULL, NULL,
+		    (void *)gfus_cmd, strlen(gfus_cmd) + 1u) != 0) {
+			fprintf(stderr, "hakios-diag: gfus_cmd '%s' failed: errno=%d (%s)\n",
+			    gfus_cmd, errno, strerror(errno));
+			return 1;
+		}
+		printf("ok: gfus_cmd=%s\n", gfus_cmd);
+		size_t sz = 0;
+		if (sysctlbyname("kern.hakios.gfus_log", NULL, &sz, NULL, 0) == 0 && sz > 1) {
+			char *logbuf = calloc(1, sz + 16);
+			if (logbuf != NULL) {
+				size_t got = sz + 15;
+				if (sysctlbyname("kern.hakios.gfus_log", logbuf, &got, NULL, 0) == 0) {
+					printf("%s\n", logbuf);
+				}
+				free(logbuf);
+			}
+		}
+		return 0;
 	}
 
 	bool want_full = (strcmp(section, "full") == 0);

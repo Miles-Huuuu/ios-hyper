@@ -1,4 +1,4 @@
-#!/var/jb/bin/sh
+#!/hakios/bin/sh
 # (popsicle, iOS 27, 2026-11-26) The IPAs a system image was built with (mkimage26.py SEED_IPAS=DIR: /hakios-seed/*.ipa)
 # copied into Files' On My iPhone > Downloads (the File Provider Storage of the LocalStorage app group), where the Home
 # Screen's Install IPA picker lists them. Each one only when Downloads has no file of that name: /private/var persists on the
