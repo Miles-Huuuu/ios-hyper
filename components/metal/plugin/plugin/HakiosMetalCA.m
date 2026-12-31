@@ -2522,8 +2522,13 @@ hm_boot_arg_set(const char *what)
  * (direct AIR->NIR->IR3->PM4 on Adreno 840 via /hakios/lib/libNativeAdrenoMetalV2.dylib, zero Vulkan/Turnip).
  * metal_nm=0 forces fallback to metal_m2v=1; metal_nm_not=NAME1,NAME2 excludes specific processes.
  * Sandboxed App Store third-party apps have kern.bootargs denied by Seatbelt: default to NativeMetal V2
- * whenever libNativeAdrenoMetalV2.dylib is present in /hakios/lib (and fall back cleanly to metal2vulkan on nil/error).
+ * whenever libNativeAdrenoMetalV2.dylib is present in /hakios/lib (and fall back cleanly to metal2vulkan on nil/error);
+ * HM_NM_APP_NOT lists apps that stay on metal2vulkan even there: Douyin (Aweme) played sound with no picture
+ * and took ~15 s to open under NativeMetal V2 (log 2026-12-31 22:53, Aweme[277]/[402]: zero drawable presents,
+ * no NM-V2 submits; the same feed played under metal2vulkan at 14:55). TikTok is the same app.
  */
+#define HM_NM_APP_NOT  "Aweme,TikTok"
+
 static bool
 hm_nm_wanted(const char *name)
 {
@@ -2532,6 +2537,9 @@ hm_nm_wanted(const char *name)
 	const char *at;
 
 	if (sysctlbyname("kern.bootargs", args, &size, NULL, 0) != 0) {
+		if (name != NULL && hm_listed(HM_NM_APP_NOT, name)) {
+			return false;
+		}
 		return access("/hakios/lib/libNativeAdrenoMetalV2.dylib", R_OK) == 0;
 	}
 	if (strstr(args, "metal_nm=0") != NULL) {
