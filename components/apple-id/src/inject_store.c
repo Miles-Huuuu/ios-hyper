@@ -229,7 +229,6 @@ static const char *const counted[COUNT_last] = {
 	"-[AMSMutablePromise finishWithResult:error:]", "-[AMSMutablePromise thenWithBlock:]",
 	"-[AMSMutablePromise continueWithBlock:]", "-[AMSBagValue valueWithError:]",
 	"-[AMSPromise resultBeforeDate:error:]",
-	"-[AMSBagValue valueWithError:]", "-[AMSPromise resultBeforeDate:error:]",
 	"-[ACAccountStore _ams_localiTunesAccountAfterUpdatingStorefront:]",
 	"ams_addCookiesForAccount:clientInfo:bag:cleanupGlobalCookies:",
 	"-[AMSUserAgent _sharedComponentFairPlayDeviceType]",

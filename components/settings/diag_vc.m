@@ -64,11 +64,11 @@ extern char **environ;
 	]];
 
 	_secSeg = [[UISegmentedControl alloc] initWithItems:@[
-		[self t:@"全部" en:@"All"],
+		[self t:@"完整日志" en:@"Full"],
+		[self t:@"摘要" en:@"Summary"],
 		[self t:@"指纹" en:@"FP"],
 		[self t:@"红外" en:@"IR"],
 		[self t:@"2FA/网络" en:@"2FA/Net"],
-		[self t:@"完整日志" en:@"Full"],
 	]];
 	_secSeg.selectedSegmentIndex = 0;
 	[_secSeg addTarget:self action:@selector(onRefresh) forControlEvents:UIControlEventValueChanged];
@@ -91,8 +91,8 @@ extern char **environ;
 	_hintLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
 	_hintLabel.textColor = UIColor.secondaryLabelColor;
 	_hintLabel.numberOfLines = 0;
-	_hintLabel.text = [self t:@"采集时会自动同步摘要到 boot_b 离线日志（切回澎湃 OS 用工具箱 APK 也可读取）。"
-	                       en:@"Summary is also mirrored to boot_b ring log for SwitchToIos APK."];
+	_hintLabel.text = [self t:@"默认直接读取完整内核日志（与 boot_b 离线日志一致）；精简摘要请切到「摘要」。"
+	                       en:@"Opens the full boot log by default (matches boot_b ring log). Tap Summary for the short overview."];
 	[root addArrangedSubview:_hintLabel];
 
 	_textView = [UITextView new];
@@ -132,11 +132,12 @@ extern char **environ;
 - (NSString *)sectionArg
 {
 	switch (_secSeg.selectedSegmentIndex) {
-	case 1: return @"fp";
-	case 2: return @"ir";
-	case 3: return @"net";
-	case 4: return @"full";
-	default: return @"all";
+	case 0: return @"full";
+	case 1: return @"all";
+	case 2: return @"fp";
+	case 3: return @"ir";
+	case 4: return @"net";
+	default: return @"full";
 	}
 }
 
@@ -165,12 +166,12 @@ extern char **environ;
 				NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:fullURL.path error:nil];
 				unsigned long long fsz = [attr fileSize];
 				s->_hintLabel.text = [NSString stringWithFormat:@"%@",
-					[s t:[NSString stringWithFormat:@"完整日志共 %.1f KB（预览仅显示末尾 64 KB 防卡顿），点「分享导出」发送完整 .txt 文件。", fsz / 1024.0]
-					  en:[NSString stringWithFormat:@"Full log is %.1f KB (showing last 64 KB). Tap Share to export the complete .txt file.", fsz / 1024.0]]];
+					[s t:[NSString stringWithFormat:@"完整日志共 %.1f KB（与 boot_b 离线日志一致；预览末尾 64 KB 防卡顿），点「一键复制」或「分享导出」获取完整 .txt。", fsz / 1024.0]
+					  en:[NSString stringWithFormat:@"Full log is %.1f KB (matches boot_b; showing last 64 KB). Tap Copy or Share for the complete .txt.", fsz / 1024.0]]];
 				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
 			} else {
-				s->_hintLabel.text = [s t:@"采集时会自动同步摘要到 boot_b 离线日志（切回澎湃 OS 用工具箱 APK 也可读取）。"
-				                       en:@"Summary is also mirrored to boot_b ring log for SwitchToIos APK."];
+				s->_hintLabel.text = [s t:@"当前为精简摘要并已同步至 boot_b 离线日志；如需完整内核日志请切到「完整日志」。"
+				                       en:@"Showing summary (mirrored to boot_b). Switch to Full for the complete kernel log."];
 				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
 			}
 		});
