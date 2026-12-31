@@ -2090,6 +2090,11 @@ ramfs_pagein(struct vnop_pagein_args *ap)
 				lck_mtx_unlock(&rm->rm_lock);
 				break;
 			}
+			/*
+			 * A commit drops rm_lock while draining unlocked readers. With the UPL
+			 * mapped, use the locked single-page path below instead of waiting for
+			 * the commit or adding another reader for it to drain.
+			 */
 			if (f != NULL && !f->rf_committing && (((uintptr_t)(addr + done)) & PAGE_MASK) == 0 &&
 			    index < node->rn_nslots && node->rn_pages[index] == NULL && RAMFS_BLKS(node)[index] != 0) {
 				uint64_t file_pages = (node->rn_size - cur_off + PAGE_MASK) / PAGE_SIZE;

@@ -2954,8 +2954,21 @@ ring_yield(uint32_t data)
 	ring(0);
 }
 
+/* push only the words [from, to) just emitted into `ring` out of the CPU cache (with dsb sy before WPTR goes out) */
 static void
-ring_to_memory(const struct gpu_block *block, uint32_t from, uint32_t to);
+ring_to_memory(const struct gpu_block *ring, uint32_t from, uint32_t to)
+{
+	if (from < to) {
+		to_memory(ring->memory + (vm_offset_t)from * 4, (vm_size_t)(to - from) * 4);
+	} else if (from > to) {
+		to_memory(ring->memory + (vm_offset_t)from * 4, (vm_size_t)(RING_WORDS - from) * 4);
+		if (to != 0) {
+			to_memory(ring->memory, (vm_size_t)to * 4);
+		}
+	} else {
+		__asm__ volatile ("dsb sy");
+	}
+}
 
 /* the ring's new wptr to the core if it is the current ring and no switch is in flight (a6xx_flush), else for later */
 static void
@@ -3208,7 +3221,7 @@ preempt_setup(void)
 static uint32_t
 submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	uint32_t r = submit_ring, wanted = 96 + 4 * count, room = 0, ticket, slot, ring_from;
+	uint32_t r = submit_ring, wanted = 96 + 4 * count, room = 0, ticket, slot;
 
 	submit_ring = 0;
 	lck_mtx_lock(preempt_lock);
@@ -3246,7 +3259,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	preempt_stat.submitted[r]++;
 
 	ring_select(r);
-	ring_from = *ring_ats[r];
+	uint32_t ring_start = *ring_ats[r];
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	ring_pseudo_regs(r);
 	ring_command(CP_REG_TO_MEM, 3);
@@ -3302,7 +3315,7 @@ submit_rings(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 	ring(MARKER_IFPC_ON);
 	ring_yield(1);
 	ring_select(0);
-	ring_flush(r, ring_from);
+	ring_flush(r, ring_start);
 	preempt_trigger();
 	lck_mtx_unlock(preempt_lock);
 	thread_wakeup((event_t)&preempt_poller);
@@ -3359,32 +3372,11 @@ hakios_gpu_submission_dropped(void)
 	}
 }
 
-static void
-ring_to_memory(const struct gpu_block *block, uint32_t from, uint32_t to)
-{
-	const uint32_t words = (uint32_t)(block->size / 4);
-
-	if (words == 0 || from == to) {
-		__asm__ volatile ("dsb sy");
-		return;
-	}
-	from %= words;
-	to %= words;
-	if (from < to) {
-		to_memory(block->memory + (vm_offset_t)from * 4, (vm_size_t)(to - from) * 4);
-	} else {
-		to_memory(block->memory + (vm_offset_t)from * 4, (vm_size_t)(words - from) * 4);
-		if (to > 0) {
-			to_memory(block->memory, (vm_size_t)to * 4);
-		}
-	}
-}
-
 /* Linux's a7xx_submit (which a8xx uses), for one ring and the one address space */
 uint32_t
 gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
 {
-	uint32_t wanted = 64 + 4 * count, room = 0, ring_from;
+	uint32_t wanted = 64 + 4 * count, room = 0;
 
 	(void)hakios_gpu_stuck_ms();
 	if (preempt_on) {
@@ -3400,11 +3392,11 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	if (room < wanted) {
 		return 0;
 	}
-	ring_from = ring_at;
 	times_add();
 	if (++fence == 0) {
 		fence = 1;
 	}
+	uint32_t ring_start = ring_at;
 	ring_thread(SYNC_THREADS | THREAD_BR);
 	times_pid[fence % TIMES] = proc_selfpid();
 	ring_time(fence, 0);
@@ -3444,7 +3436,7 @@ gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count
 	ring_thread(THREAD_BOTH);
 	ring_command(CP_SET_MARKER, 1);
 	ring(0x100);                            /* IFPC on (the GMU has it off anyway) */
-	ring_to_memory(&core_ring, ring_from, ring_at);
+	ring_to_memory(&core_ring, ring_start, ring_at);
 	Gw(G8_CP_RB_WPTR, ring_at);
 	gov_submitted();
 	return fence;

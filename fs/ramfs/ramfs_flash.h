@@ -35,8 +35,8 @@
  * Mount: mount(2) data "flash=vblk" (QEMU: `mount ramfs flash=vblk /mnt`), or boot-arg var_flash=vblk
  * for the mount on /private/var. One flash mount at a time.
  *
- * Kept simple for now: the mount lock is held during device I/O (reads of blocks, and the whole commit),
- * one 16 KB request a page, and no clean cache.
+ * Batched reads can drop the mount lock. A commit drains those readers before writing
+ * and keeps the mount lock until it has finished with the old blocks.
  */
 
 #include <kern/thread.h>
@@ -185,7 +185,7 @@ struct ramfs_flash {
 	uint64_t    errors;
 	uint64_t    commits;
 	uint32_t    rf_readers;         /* concurrent flash reads holding no rm_lock (under rm_lock) */
-	bool        rf_committing;      /* commit waiting/running: blocks new flash reads (under rm_lock) */
+	bool        rf_committing;      /* commit waiting/running: blocks new unlocked reads (under rm_lock) */
 	bool        stop, stopped;
 	int         chan;
 	/* Clean block read cache (strictly COW-consistent; invalidated before any block write) */
@@ -364,8 +364,8 @@ rf_rcache_inval(struct ramfs_flash *f, uint64_t blk, uint64_t n)
 }
 
 /*
- * PR #80: charge optional flash cache & RA pools against the shared half used by file pages,
- * leaving the private data range free for code signatures and system allocations.
+ * Both pools are optional. Charge them to the shared half used by file pages
+ * and leave the private data range to allocations such as code signatures.
  */
 static kern_return_t
 rf_pool_alloc(vm_offset_t *addr, uint32_t pages)
@@ -393,7 +393,7 @@ static void
 rf_rcache_init(struct ramfs_flash *f)
 {
 	uint32_t mb = ramfs_rcache_mb;
-	uint32_t nslots = 0, nbuckets = 0;
+	uint32_t nslots = 0, nbuckets = 0, min_mb;
 	vm_offset_t pool = 0;
 	kern_return_t kr = KERN_FAILURE;
 
@@ -404,7 +404,8 @@ rf_rcache_init(struct ramfs_flash *f)
 		mb = 256u;
 	}
 	/* r85: charge against KMA_DATA_SHARED half (PR #80) and step down (128 -> 64 MB) if capped. */
-	for (; mb >= 64u; mb >>= 1) {
+	min_mb = mb >= 64u ? 64u : mb;
+	for (; mb >= min_mb; mb >>= 1) {
 		nslots = (mb << 20) / RF_BSIZE;
 		if (nslots < 64u) {
 			return;
@@ -418,7 +419,7 @@ rf_rcache_init(struct ramfs_flash *f)
 		if (kr == KERN_SUCCESS) {
 			break;
 		}
-		printf("ramfs-flash: read cache (%u MB) rf_pool_alloc failed (%d), stepping down\n", mb, kr);
+		printf("ramfs-flash: read cache (%u MB) skipped: no room in shared data (%d)%s\n", mb, kr, mb > min_mb ? ", stepping down" : "");
 	}
 	if (kr != KERN_SUCCESS) {
 		printf("ramfs-flash: read cache skipped after step-down (last kr=%d)\n", kr);
@@ -464,7 +465,7 @@ rf_rcache_init(struct ramfs_flash *f)
 			f->rcache_ra_pool = ra_pool;
 			f->rcache_ra_busy = 0;
 		} else {
-			printf("ramfs-flash: read-ahead pool (%u MB) skipped: rf_pool_alloc failed (%d)\n",
+			printf("ramfs-flash: read-ahead pool (%u MB) skipped: no room in shared data (%d)\n",
 			    (uint32_t)(((vm_size_t)ra_pages * RF_BSIZE) >> 20), rkr);
 		}
 	}
