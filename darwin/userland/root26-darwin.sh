@@ -285,11 +285,15 @@ printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\
 done >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
 printf 'd\t755\t501\t501\t/private/var/mobile/Library/Spotlight\nd\t755\t501\t501\t/private/var/mobile/Library/Spotlight/CoreSpotlight\nd\t755\t501\t501\t/private/var/mobile/Library/Spotlight/CoreSpotlight/NSFileProtectionCompleteUntilFirstUserAuthentication\n' >> "$T/etc/var.skel"
-# Stage Spotlight zh_Hans query models under /hakios/share/ so Chinese Settings/Spotlight search works without reflashing system27.apfs
-ZH_HANS_SR="$IOS/rootfs/System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_zh_Hans.bundle"
-if [ -d "$ZH_HANS_SR" ]; then
-	mkdir -p "$T/share"
-	cp -R "$ZH_HANS_SR" "$T/share/RequiredAssets_zh_Hans.bundle"
+# Stage Spotlight zh_Hans query models under /hakios/share/ unless DEDUP_ZH_HANS=1 (already present in rebuilt system27.apfs)
+if [ "${DEDUP_ZH_HANS:-0}" != 1 ]; then
+	ZH_HANS_SR="$IOS/rootfs/System/Library/PrivateFrameworks/SpotlightResources.framework/RequiredAssets_zh_Hans.bundle"
+	if [ -d "$ZH_HANS_SR" ]; then
+		mkdir -p "$T/share"
+		cp -R "$ZH_HANS_SR" "$T/share/RequiredAssets_zh_Hans.bundle"
+	fi
+else
+	echo "  DEDUP_ZH_HANS=1: omitting duplicate RequiredAssets_zh_Hans.bundle (served by system27.apfs)"
 fi
 # (2026-11-25) metal2vulkan's shader and pipeline cache (HakiosMetalCA.m: native_bridge_metal_open): the window server is the
 # user mobile and cannot make a directory in /private/var/db, so the cache went to /private/var/tmp, which launchd's
@@ -364,6 +368,14 @@ if [ -n "$BOARD" ] && [ -d "$IOS_REPO/firmware/$BOARD/fw" ]; then
 			echo "  SHARE=1: fw/network left out"
 		fi
 	fi
+	if [ "${FW_IN_SYSTEM:-0}" = 1 ]; then
+		# Keep RAM-disk-only GPU (gen80200_*), BT (gng*), and per-device wlan_mac.bin in root.apfs;
+		# Wi-Fi firmware (hakios_nw_fw_file) is served from system27.apfs:/fw/.
+		for f in amss20.bin aux_ucode20.elf bd_p2.elf bdwlan.elf phy_ucode20.elf qdss_trace_config_v2.cfg regdb_xiaomi.bin tmel_peach_20.elf; do
+			rm -f "$T/fw/$f"
+		done
+		echo "  FW_IN_SYSTEM=1: Wi-Fi firmware moved to system27.apfs:/fw/ (kept GPU/BT/wlan_mac.bin)"
+	fi
 	PLAIN=(--plain fw)
 	echo "  firmware of $BOARD: $(find "$T/fw" -type f | wc -l) files"
 else
@@ -406,7 +418,10 @@ python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dyli
 [ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
 [ -f "$T/lib/libhakios-weather-xr.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-weather-xr.dylib"
 # (2026-12-22) Fast zip.Store / extract-dir unfairplay & ipatool overrides in /hakios/bin (preferred by installerd without reflashing DSU)
-[ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ] && install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
+# Omit duplicate unfairplay when DEDUP_UNFAIRPLAY=1 (rebuilt system27.apfs already carries /usr/local/bin/unfairplay)
+if [ "${DEDUP_UNFAIRPLAY:-0}" != 1 ] && [ -f "$OBJ/system-extra/usr/local/bin/unfairplay" ]; then
+	install -m 0755 "$OBJ/system-extra/usr/local/bin/unfairplay" "$T/bin/unfairplay"
+fi
 # ipatool only when asked (BUNDLE_IPATOOL=1): it is 45 MB, the system image has it (/usr/local/bin), and with it here the kernel and
 # this root are more than the 64 MB the loader takes (issue #20)
 if [ "${BUNDLE_IPATOOL:-0}" != 0 ] && [ -f "$OBJ/system-extra/usr/local/bin/ipatool" ]; then
@@ -1308,7 +1323,9 @@ cp "$OBJ/stage0" "$F/sbin/launchd"
 # (ios-hyper) VOICE_CAL=FILE: the call's persistent voice calibration (tools/ios-hyper/audio/vcpmpack.py, from YOUR phone's
 # /odm/etc/acdbdata; arrange-phone-files.py makes it): /voice/voice-cal.bin, which the kernel reads at a call as
 # /private/preboot/voice/voice-cal.bin. Too big (17 MB) for the kernel + root payload, so here.
-if [ -n "${VOICE_CAL:-}" ]; then
+if [ "${VOICE_CAL_IN_SYSTEM:-0}" = 1 ]; then
+	echo "  VOICE_CAL_IN_SYSTEM=1: voice-cal.bin moved to system27.apfs:/fw/voice-cal.bin"
+elif [ -n "${VOICE_CAL:-}" ]; then
 	[ -s "$VOICE_CAL" ] || { echo "root26-darwin.sh: no $VOICE_CAL" >&2; exit 1; }
 	mkdir -p "$F/voice"
 	cp "$VOICE_CAL" "$F/voice/voice-cal.bin"

@@ -6593,6 +6593,7 @@ voice_session(uint32_t src_port, uint32_t state)
 #define APM_CMD_REGISTER_CFG    0x01001008u
 #define APM_CMD_DEREGISTER_CFG  0x01001009u
 #define VCAL_PATH               "/private/preboot/voice/voice-cal.bin"
+#define VCAL_SYSTEM_PATH        "/fw/voice-cal.bin"
 #define VCAL_IOVA               0x30000000ull   /* 2 MB slots 0x180.. of touch's bank (radio ends at 0x30000000, camera from 0x3c000000) */
 #define VCAL_DSP_ADDRESS        (VCAL_IOVA | 1ull << 32)
 #define VCAL_STREAM             0x1001u
@@ -6624,9 +6625,12 @@ vcal_load(void)
 		return vcal_loaded;
 	}
 	vcal_tried = true;
-	if (rootvnode == NULLVP || vnode_lookup(VCAL_PATH, 0, &vnode, context) != 0) {
-		tell("adsp: voice: cal: no %s (a flashboot image without it): the call goes on WITHOUT the persistent calibration\n",
-		    VCAL_PATH);
+	const char *vcal_path = VCAL_PATH;
+	if (rootvnode == NULLVP ||
+	    (vnode_lookup(vcal_path, 0, &vnode, context) != 0 &&
+	    (vcal_path = VCAL_SYSTEM_PATH, vnode_lookup(vcal_path, 0, &vnode, context) != 0))) {
+		tell("adsp: voice: cal: no %s or %s: the call goes on WITHOUT the persistent calibration\n",
+		    VCAL_PATH, VCAL_SYSTEM_PATH);
 		return false;
 	}
 	bzero(head, sizeof(head));
@@ -6640,7 +6644,7 @@ vcal_load(void)
 	if (error != 0 || left != 0 || head[0] != 0x4c414356u || head[1] != 1 || head[2] == 0 || head[2] > VCAL_MAX ||
 	    head[3] == 0 || head[3] > VCAL_MAX_BYTES || (head[3] & 0xfff) != 0 || attributes.va_data_size != 4096ull + head[3]) {
 		tell("adsp: voice: cal: %s is not a voice-cal file (error %d, magic %#x, version %u, %u buffers, %u bytes, file %llu)\n",
-		    VCAL_PATH, error, head[0], head[1], head[2], head[3], (unsigned long long)attributes.va_data_size);
+		    vcal_path, error, head[0], head[1], head[2], head[3], (unsigned long long)attributes.va_data_size);
 		vnode_put(vnode);
 		return false;
 	}
