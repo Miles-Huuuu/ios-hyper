@@ -153,6 +153,8 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-poster.dylib -framework Cor
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-gallerytrace.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-gallerytrace.dylib" "$RN/../components/wallpaper/inject_gallerytrace.c"
 # (2026-11-28) poster snapshots as PNG, not ATX (components/wallpaper/inject_snapformat.c): the gallery's tiles
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-snapformat.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-snapformat.dylib" "$RN/../components/wallpaper/inject_snapformat.c"
+# (r80) splashboardd LaunchScreen snapshots as JPEG/PNG, not ATX/ASTC (components/wallpaper/inject_xbsnap.c)
+$DYN -dynamiclib -install_name /hakios/lib/libhakios-xbsnap.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-xbsnap.dylib" "$RN/../components/wallpaper/inject_xbsnap.c"
 # (2026-12-27) Weather down to the astronomy card: an extended-range CAMetalLayer format (552..555) aborts the app
 # (components/weather/inject_weather_xr.c): downgrade those to BGRA8Unorm / BGRA8Unorm_sRGB
 $DYN -dynamiclib -install_name /hakios/lib/libhakios-weather-xr.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-weather-xr.dylib" "$RN/../components/weather/inject_weather_xr.c"
@@ -201,7 +203,7 @@ $DYN -dynamiclib -install_name /hakios/lib/libhakios-storage.dylib -o "$O/libhak
 # locationd's Mescal signer given up before it waits on fairplayd for good (components/location/inject_locationd.c)
 $DYN -dynamiclib -install_name /hakios/lib/liblocationd-silo.dylib -lobjc -o "$O/liblocationd-silo.dylib" "$RN/../components/location/inject_locationd.c"
 # (12-08) wifid: Wallet's Wi-Fi passes answered as none without passd, which never answers here and held auto-join (components/wifi/inject_wifid.c)
-$DYN -dynamiclib -install_name /hakios/lib/libhakios-wifid.dylib -lobjc -o "$O/libhakios-wifid.dylib" "$RN/../components/wifi/inject_wifid.c"
+$DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-wifid.dylib -lobjc -o "$O/libhakios-wifid.dylib" "$RN/../components/wifi/inject_wifid.c"
 # the brightness slider and Auto-Brightness to the kernel's hw.backlight (any device: components/brightness/inject_brightness.c)
 $DYN -fblocks -dynamiclib -install_name /hakios/lib/libhakios-brightness.dylib -framework CoreFoundation -lobjc -o "$O/libhakios-brightness.dylib" "$RN/../components/brightness/inject_brightness.c"
 # (11-26, r7-files) Files: no crash on a missing boot volume node, and why it is missing (components/files/inject_files.mm)
@@ -266,7 +268,7 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback-app.dyl
 for f in "$O"/*.dylib "$O/HakiosAudio"; do
 	# (ios-hyper) not ours to strip here: the plain arm64 fullfsync of an earlier run (made again below) and Turnip, which
 	# external/turnip/build.sh puts in $OBJ finished -- a second run of this script found them here
-	case $(basename "$f") in libhakios-fullfsync.dylib|libvulkan_freedreno.dylib) continue;; esac
+	case $(basename "$f") in libhakios-fullfsync.dylib|libvulkan_freedreno.dylib|libNativeAdrenoMetalV2.dylib) continue;; esac
 	# (the video decoder runs on the phone as linked, not stripped: kept that way, the build the phone was tested with)
 	[ "$(basename "$f")" = libhakios-videodec.dylib ] || pac_strip "$f"
 	"$LDID" -S "$f"

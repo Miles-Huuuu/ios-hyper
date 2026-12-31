@@ -414,7 +414,9 @@ fi
 # loader's max-download-size 0x3f00000 (66060288); the plug-in's arm64 slice (Metal for arm64 apps) needs a smaller image first
 # (ios-hyper) Turnip, the GPU's Vulkan driver (components/metal/tools: the Mesa build), when it has been built
 [ -f "$OBJ/libvulkan_freedreno.dylib" ] && cp "$OBJ/libvulkan_freedreno.dylib" "$T/lib/libvulkan_freedreno.dylib"
+[ -f "$OBJ/libNativeAdrenoMetalV2.dylib" ] && cp "$OBJ/libNativeAdrenoMetalV2.dylib" "$T/lib/libNativeAdrenoMetalV2.dylib"
 python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libvulkan_freedreno.dylib"
+[ -f "$T/lib/libNativeAdrenoMetalV2.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libNativeAdrenoMetalV2.dylib"
 [ -f "$T/lib/libhakios-clock.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-clock.dylib"
 [ -f "$T/lib/libhakios-edgeback-app.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-edgeback-app.dylib"
 [ -f "$T/lib/libhakios-weather-xr.dylib" ] && python3 "$RN/../components/opengl/fat-arm64.py" "$T/lib/libhakios-weather-xr.dylib"
@@ -769,6 +771,8 @@ echo "/hakios/lib/libhakios-poster.dylib PosterBoard" >> $T/etc/inject.conf
 # (2026-11-28) poster snapshots as PNG, not ATX, in every process that writes or reads them (src:
 # components/wallpaper/inject_snapformat.c; boot-arg poster_atx=1: Apple's ATX)
 echo "/hakios/lib/libhakios-snapformat.dylib PosterBoard Preferences SpringBoard CollectionsPoster EmojiPosterExtension GradientPosterExtension MercuryPosterExtension PhotosPosterProvider AegirPoster ClockPosterExtension InfographPoster AmbientPhotoFramePosterProvider AvatarPosterExtension" >> $T/etc/inject.conf
+# (r80) splashboardd LaunchScreen snapshots as JPEG/PNG (avoid ATX/ASTC format 204 black screen on app launch)
+echo "/hakios/lib/libhakios-xbsnap.dylib splashboardd" >> $T/etc/inject.conf
 # (2026-12-27) Weather: the astronomy view sets an extended-range CAMetalLayer pixel format
 echo "/hakios/lib/libhakios-weather-xr.dylib Weather" >> $T/etc/inject.conf
 # (2026-12-17) a wallpaper made from a photo is saved: its HEIC images written as PNG, there being no HEVC encoder (src:
@@ -1240,6 +1244,73 @@ done
 echo "hakios: store-lang-cache-v2: cleared App Store catalog and JetPackResourceBundles caches (accounts untouched)" > /dev/console 2>/dev/null || true
 SLRST
 chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
+cat > "$T/bin/store-conf-sync.sh" <<'SCS'
+#!/hakios/bin/sh
+export PATH=/hakios/bin:/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+if [ -f /hakios/var/hakios-store.conf ] && [ ! -f /private/var/hakios/keep-custom-store.conf ]; then
+	if command -v cp >/dev/null 2>&1; then
+		cp -f /hakios/var/hakios-store.conf /private/var/hakios-store.conf 2>/dev/null || true
+	elif command -v cat >/dev/null 2>&1; then
+		cat /hakios/var/hakios-store.conf > /private/var/hakios-store.conf 2>/dev/null || true
+	fi
+fi
+SCS
+chmod 755 "$T/bin/store-conf-sync.sh"
+cat > "$T/bin/store-repair-v3.sh" <<'SR3'
+#!/hakios/bin/sh
+export PATH=/hakios/bin:/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+# Always keep /private/var/hakios-store.conf synced with boot image defaults unless user opts out
+if [ -f /hakios/var/hakios-store.conf ] && [ ! -f /private/var/hakios/keep-custom-store.conf ]; then
+	if command -v cp >/dev/null 2>&1; then
+		cp -f /hakios/var/hakios-store.conf /private/var/hakios-store.conf 2>/dev/null || true
+	elif command -v cat >/dev/null 2>&1; then
+		cat /hakios/var/hakios-store.conf > /private/var/hakios-store.conf 2>/dev/null || true
+	fi
+fi
+# Self-heal any 0-byte truncated AppStore cache/JS/sqlite files on every boot (r72 A/B residue guard)
+if command -v rm >/dev/null 2>&1; then
+	for f in \
+		/private/var/mobile/Containers/Data/Application/*/Library/Caches/com.apple.AppStore/Cache.db \
+		/private/var/mobile/Containers/Data/Application/*/Library/Caches/com.apple.AppStore/storage.sqlitedb \
+		/private/var/mobile/Containers/Data/Application/*/Library/Caches/hakios-account-app.js \
+		/private/var/mobile/Containers/Data/Application/*/Library/Caches/hakios-app.js; do
+		if [ -f "$f" ] && [ ! -s "$f" ]; then
+			rm -f "$f" "${f}-wal" "${f}-shm" 2>/dev/null || true
+			echo "hakios: store-repair-v4: removed 0-byte corrupt file $f" > /dev/console 2>/dev/null || true
+		fi
+	done
+fi
+MARK=/private/var/hakios/store-repair-v4.done
+[ -f "$MARK" ] && exit 0
+command -v rm >/dev/null 2>&1 || exit 0
+command -v mkdir >/dev/null 2>&1 && mkdir -p /private/var/hakios
+rm -rf /private/var/mobile/Library/Caches/com.apple.AppStore \
+       /private/var/mobile/Library/Caches/com.apple.appstored \
+       /private/var/mobile/Library/Caches/com.apple.jetpackassetd \
+       /private/var/mobile/Library/Caches/com.apple.amsaccountsd \
+       /private/var/mobile/Library/Caches/com.apple.AppleMediaServices \
+       /private/var/mobile/Library/Caches/JetPackResourceBundles \
+       /private/var/tmp/hakios-store
+rm -f /private/var/mobile/Library/Preferences/com.apple.AppStore.plist
+for c in /private/var/mobile/Containers/Data/Application/*; do
+	[ -d "$c/Library/Caches" ] || continue
+	if [ -d "$c/Library/Caches/com.apple.AppStore" ] || [ -f "$c/Library/Caches/hakios-account-app.js" ] || [ -f "$c/Library/Caches/hakios-app.js" ]; then
+		rm -rf "$c/Library/Caches/com.apple.AppStore" \
+		       "$c/Library/Caches/JetPackResourceBundles" \
+		       "$c/Library/Caches/hakios-account-app.js" \
+		       "$c/Library/Caches/hakios-app.js" \
+		       "$c/Library/Cookies"
+		echo "hakios: store-repair-v4: cleaned AppStore container caches ($c)" > /dev/console 2>/dev/null || true
+	fi
+done
+# Restart any store daemons that started before repair/sapd so they reload clean caches & live sapd
+if command -v killall >/dev/null 2>&1; then
+	killall appstored amsaccountsd storekitd jetpackassetd 2>/dev/null || true
+fi
+[ -d /private/var/hakios ] && : > "$MARK"
+echo "hakios: store-repair-v4: refreshed hakios-store.conf, cleaned caches, nudged store daemons (accounts untouched)" > /dev/console 2>/dev/null || true
+SR3
+chmod 755 "$T/bin/store-repair-v3.sh"
 cat > "$T/bin/siri-plugin-list.sh" <<'SIRIPL'
 #!/hakios/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
@@ -1274,7 +1345,7 @@ if [ -c /dev/hakios_fp ] && [ -x /hakios/bin/redwood_fpdec ]; then
 fi
 FPDECSH
 chmod 755 "$T/bin/fpdec-scan.sh"
-{ echo "/hakios/bin/sh /hakios/bin/siri-plugin-list.sh"; echo "/hakios/bin/sh /hakios/bin/store-reset-once.sh"; echo "/hakios/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/hakios/bin/sh /hakios/bin/nac-bridge-init.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; [ -f "$T/bin/redwood_anisetted" ] && echo "/hakios/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/hakios/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/hakios/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
+{ echo "/hakios/bin/sh /hakios/bin/store-conf-sync.sh"; echo "/usr/local/sapd >> /var/sapd.log &"; echo "/hakios/bin/sh /hakios/bin/siri-plugin-list.sh"; echo "/hakios/bin/sh /hakios/bin/store-reset-once.sh"; echo "/hakios/bin/sh /hakios/bin/store-lang-cache-reset-once.sh"; echo "/hakios/bin/sh /hakios/bin/store-repair-v3.sh"; echo "/hakios/bin/sh /hakios/bin/nac-bridge-init.sh"; [ -f "$T/bin/redwood_anisetted" ] && echo "/hakios/bin/sh /hakios/bin/anisetted-keepalive.sh &"; [ -f "$T/bin/redwood_nacd" ] && echo "/hakios/bin/sh /hakios/bin/nacd-keepalive.sh &"; [ -f "$T/bin/redwood_fpdec" ] && echo "/hakios/bin/sh /hakios/bin/fpdec-scan.sh &"; cat $T/etc/rc.jobs; } > $T/etc/rc.jobs.new && mv $T/etc/rc.jobs.new $T/etc/rc.jobs
 # (ios-hyper) ENROLLMENT_SNAPSHOT=FILE: YOUR App Store decryption snapshot, made on your own Apple-silicon Mac (Documentation:
 # the App Store guide). It is personal: the image is then readable by you alone, and never to be passed on.
 if [ -n "${ENROLLMENT_SNAPSHOT:-}" ]; then
