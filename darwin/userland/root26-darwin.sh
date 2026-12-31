@@ -284,6 +284,7 @@ printf 'd\t755\t0\t0\t/private/var/root/Library/Preferences/ByHost\nd\t755\t501\
 	printf 'f\t644\t%s\t%s\t/private/var/%s\t/var/%s\n' $owner $owner "$f" "$f"
 done >> "$T/etc/var.skel"
 printf 'd\t700\t501\t501\t/private/var/mobile/tmp\n' >> "$T/etc/var.skel"
+printf 'd\t755\t0\t0\t/private/var/root/Library\nd\t755\t0\t0\t/private/var/root/Library/Lockdown\nd\t755\t0\t0\t/private/var/root/Library/Lockdown/pair_records\n' >> "$T/etc/var.skel"
 printf 'd\t755\t501\t501\t/private/var/mobile/Library/Spotlight\nd\t755\t501\t501\t/private/var/mobile/Library/Spotlight/CoreSpotlight\nd\t755\t501\t501\t/private/var/mobile/Library/Spotlight/CoreSpotlight/NSFileProtectionCompleteUntilFirstUserAuthentication\n' >> "$T/etc/var.skel"
 # Stage Spotlight zh_Hans query models under /hakios/share/ unless DEDUP_ZH_HANS=1 (already present in rebuilt system27.apfs)
 if [ "${DEDUP_ZH_HANS:-0}" != 1 ]; then
@@ -978,11 +979,15 @@ cp "$RN/userland/port-icon/"*.png "$T/share/port-icon/"
 cat > "$T/bin/usb-autostart.sh" <<'USBEOF'
 #!/hakios/bin/sh
 export PATH=/var/jb/usr/sbin:/var/jb/sbin:/var/jb/usr/bin:/var/jb/bin:/hakios/bin:/usr/sbin:/sbin:/usr/bin:/bin
-mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records
-touch /private/var/hakios/lockdown_loopback_selftest
+if command -v mkdir >/dev/null 2>&1; then
+	mkdir -p /private/var/hakios /private/var/root/Library/Lockdown/pair_records 2>/dev/null || true
+fi
+[ -d /private/var/hakios ] && : > /private/var/hakios/lockdown_loopback_selftest 2>/dev/null || true
 sleep 6
 # (refused: another board, or the boot-arg usb=0)
-sysctl -w kern.hakios.usb_enable=2 || exit 0
+if command -v sysctl >/dev/null 2>&1; then
+	sysctl -w kern.hakios.usb_enable=2 || exit 0
+fi
 exec /hakios/bin/hakios-usbmuxd
 USBEOF
 chmod 755 "$T/bin/usb-autostart.sh"
@@ -1180,7 +1185,8 @@ cat > "$T/bin/store-reset-once.sh" <<'SRST'
 #!/hakios/bin/sh
 MARK=/private/var/hakios/store-reset-v1.done
 [ -f "$MARK" ] && exit 0
-mkdir -p /private/var/hakios
+command -v rm >/dev/null 2>&1 || exit 0
+command -v mkdir >/dev/null 2>&1 && mkdir -p /private/var/hakios
 rm -rf /private/var/root/.ipatool /private/var/mobile/.ipatool /private/var/hakios/unfairplay /private/var/tmp/hakios-store
 rm -f /private/var/mobile/Library/Preferences/com.apple.AppStore.plist
 : > "$MARK"
@@ -1218,7 +1224,8 @@ cat > "$T/bin/store-lang-cache-reset-once.sh" <<'SLRST'
 #!/hakios/bin/sh
 MARK=/private/var/hakios/store-lang-cache-v2.done
 [ -f "$MARK" ] && exit 0
-mkdir -p /private/var/hakios
+command -v rm >/dev/null 2>&1 || exit 0
+command -v mkdir >/dev/null 2>&1 && mkdir -p /private/var/hakios
 rm -rf /private/var/mobile/Library/Caches/com.apple.AppStore \
        /private/var/mobile/Library/Caches/com.apple.appstored \
        /private/var/mobile/Library/Caches/com.apple.jetpackassetd \
@@ -1236,6 +1243,7 @@ chmod 755 "$T/bin/store-lang-cache-reset-once.sh"
 cat > "$T/bin/siri-plugin-list.sh" <<'SIRIPL'
 #!/hakios/bin/sh
 export PATH=/var/jb/usr/bin:/var/jb/bin:/usr/bin:/bin
+command -v grep >/dev/null 2>&1 && command -v rm >/dev/null 2>&1 || exit 0
 # Siri keeps lists of its plug-ins and makes them again only when iOS's version changes. Lists made while the system
 # had no plug-ins stay that way for good: Siri then answers questions but can't set a timer or open an app. A list that
 # lacks a plug-in the system has is removed here, before Siri starts, and Siri makes it again.

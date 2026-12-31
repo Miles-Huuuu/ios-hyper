@@ -1557,7 +1557,7 @@ qtee8_probe_gfus_ro_cmds_locked(struct qtee8_dyn_region *r, uint32_t app_obj, ui
 		qtee8_gf_spi_res = 0;
 		qtee8_gf_spi_err = cmd_err;
 		qtee8_gf_spi_val = qtee8_gf_spi_test_result(cmd, GF_SPI_TEST_SIZE);
-		hakios_say("qtee8: gfus spiTest(1003/3) env_err=%u cmd_err=%u r3=%#x val=%#x cb=%u\n",
+		hakios_say("qtee8: gfus spiTest(1003/3) env_err=%u cmd_err=%u r3=%#x val=%#x cb=%u (exp chip_id=0x20a, dev_id=2 960kHz)\n",
 		    env_err, cmd_err, qtee8_rd_u32(cmd + 0x0c), qtee8_gf_spi_val, qtee8_last_cb_iters);
 		hakios_say("qtee8: gfus spi_raw: +0c=%#x +10=%#x +14=%#x +18=%#x +1c=%#x +20=%#x +24=%#x\n",
 		    qtee8_rd_u32(cmd + 0x0cu), qtee8_rd_u32(cmd + 0x10u), qtee8_rd_u32(cmd + 0x14u),
@@ -2125,7 +2125,13 @@ qtee8_ctl_cmd_allowed(uint32_t target, uint32_t cmd_id, uint32_t len)
 	}
 	switch (target) {
 	case GF_TARGET_BASE:
-		return (cmd_id == 2u || cmd_id == GF_CMD_START_TAP) && len >= 0x20u && len <= 0x100u;
+		if (cmd_id == 2u) {
+			return len >= 0x20u && len <= 0x100u;
+		}
+		if (cmd_id == GF_CMD_START_TAP) {
+			return len >= 0x20u && len <= 0x120u;
+		}
+		return false;
 	case GF_TARGET_SENSOR:
 		if (cmd_id == 0u || cmd_id == GF_CMD_SENSOR_DETECT) {
 			return len >= 0x20u && len <= 0x100u;
@@ -2137,7 +2143,7 @@ qtee8_ctl_cmd_allowed(uint32_t target, uint32_t cmd_id, uint32_t len)
 	case GF_TARGET_TEST:
 		return cmd_id == GF_CMD_SPI_TEST && len >= 0x20u && len <= 0x100u;
 	case GF_TARGET_DEBUG:
-		return cmd_id == GF_CMD_GET_VERSION && len >= 0x20u && len <= 0x100u;
+		return cmd_id == GF_CMD_GET_VERSION && len >= 0x20u && len <= 0x1f0u;
 	default:
 		return false;
 	}

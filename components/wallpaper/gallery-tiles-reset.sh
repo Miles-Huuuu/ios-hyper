@@ -9,6 +9,7 @@
 # The owner's own posters (configurations/) are not touched. Bump VERSION to do it again.
 # Run from rc.jobs as root, like wallpaper-reset.sh. Lines on the console: "gallery-tiles-reset: ...".
 export PATH=/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:/usr/bin:/bin:/usr/sbin:/sbin
+command -v cut >/dev/null 2>&1 && command -v mv >/dev/null 2>&1 || exit 0
 VERSION=1128c
 STAMP=/private/var/db/hakios-gallery-tiles.stamp
 [ "$(cut -d' ' -f1 "$STAMP" 2>/dev/null)" = "$VERSION" ] && exit 0
@@ -28,7 +29,11 @@ for base in /private/var/mobile/Library/Application\ Support/PRBPosterExtensionD
 	done
 done
 echo "gallery-tiles-reset: $moved gallery tile caches moved aside (.before-$VERSION), $failed failed" > /dev/console
-echo "$VERSION $(date +%Y-%m-%dT%H:%M:%S) moved=$moved failed=$failed" > "$STAMP"
+if command -v date >/dev/null 2>&1; then
+	echo "$VERSION $(date +%Y-%m-%dT%H:%M:%S) moved=$moved failed=$failed" > "$STAMP"
+else
+	echo "$VERSION moved=$moved failed=$failed" > "$STAMP"
+fi
 if [ $moved -gt 0 ]; then
 	killall -9 PosterBoard 2>/dev/null && echo "gallery-tiles-reset: PosterBoard stopped (makes new tiles on demand)" > /dev/console
 fi
