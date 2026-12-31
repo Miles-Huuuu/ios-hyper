@@ -12,6 +12,9 @@
 - (void)freeformCornerDidSelectBundleID:(NSString *)bundleID fromRightCorner:(BOOL)fromRight;
 - (void)freeformCornerDidRequestFloatCurrentAppFromRightCorner:(BOOL)fromRight;
 - (void)freeformFireHapticSelection:(BOOL)strong;
+@optional
+/* r90: checked live at touch-down (Control Center / Lock Screen / landscape) instead of tearing down the trigger window */
+- (BOOL)freeformCornerShouldAcceptTouch;
 @end
 
 @interface HKFreeformCornerManager : NSObject

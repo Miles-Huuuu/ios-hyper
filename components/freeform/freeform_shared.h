@@ -9,6 +9,7 @@
 #pragma once
 
 #import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
 
 #define HK_FREEFORM_PREFS_PATH      @"/var/mobile/Library/Preferences/com.hakios.freeform.plist"
 #define HK_FREEFORM_STATE_PATH      @"/var/mobile/Library/Preferences/com.hakios.freeform.state.plist"
@@ -29,11 +30,18 @@ typedef NS_ENUM(NSInteger, HKFreeformTriggerMode) {
 	HKFreeformTriggerHybrid      = 2,  /* Fan Dock with quick "Current App" inner action */
 };
 
-/* Default floating window scale presets */
+/* Default floating window scale presets (content keeps a comfortable 16:9~18:9 aspect) */
 typedef NS_ENUM(NSInteger, HKFreeformScalePreset) {
-	HKFreeformScaleCompact  = 0,  /* ~62% screen width */
-	HKFreeformScaleStandard = 1,  /* ~72% screen width */
-	HKFreeformScaleLarge    = 2,  /* ~80% screen width */
+	HKFreeformScaleCompact  = 0,  /* 60% screen width */
+	HKFreeformScaleStandard = 1,  /* 68% screen width */
+	HKFreeformScaleLarge    = 2,  /* 76% screen width */
+};
+
+/* Floating window content aspect presets */
+typedef NS_ENUM(NSInteger, HKFreeformAspectPreset) {
+	HKFreeformAspect16x9  = 0,  /* content height/width = 1.78 (default, compact portrait card) */
+	HKFreeformAspect18x9  = 1,  /* 2.00 */
+	HKFreeformAspectScreen = 2, /* same aspect as the display */
 };
 
 /* Haptic feedback presets */
@@ -66,12 +74,13 @@ hk_freeform_load_prefs(void)
 	NSMutableDictionary *d = [raw isKindOfClass:[NSDictionary class]]
 	    ? [raw mutableCopy] : [NSMutableDictionary dictionary];
 
-	if (![d[@"enabled"] isKindOfClass:[NSNumber class]])            d[@"enabled"] = @NO;
+	if (![d[@"enabled"] isKindOfClass:[NSNumber class]])            d[@"enabled"] = @YES;
 	if (![d[@"bottomRightTrigger"] isKindOfClass:[NSNumber class]]) d[@"bottomRightTrigger"] = @YES;
 	if (![d[@"bottomLeftTrigger"] isKindOfClass:[NSNumber class]])  d[@"bottomLeftTrigger"] = @NO;
 	if (![d[@"triggerMode"] isKindOfClass:[NSNumber class]])        d[@"triggerMode"] = @(HKFreeformTriggerHybrid);
-	if (![d[@"cornerSizePt"] isKindOfClass:[NSNumber class]])       d[@"cornerSizePt"] = @44;
+	if (![d[@"cornerSizePt"] isKindOfClass:[NSNumber class]])       d[@"cornerSizePt"] = @52;
 	if (![d[@"defaultScale"] isKindOfClass:[NSNumber class]])       d[@"defaultScale"] = @(HKFreeformScaleStandard);
+	if (![d[@"contentAspectMode"] isKindOfClass:[NSNumber class]]) d[@"contentAspectMode"] = @(HKFreeformAspect16x9);
 	if (![d[@"edgeDockEnabled"] isKindOfClass:[NSNumber class]])    d[@"edgeDockEnabled"] = @YES;
 	if (![d[@"dimWhenUnfocused"] isKindOfClass:[NSNumber class]])   d[@"dimWhenUnfocused"] = @NO;
 	if (![d[@"avoidLandscape"] isKindOfClass:[NSNumber class]])     d[@"avoidLandscape"] = @YES;
@@ -85,9 +94,20 @@ static inline CGFloat
 hk_freeform_scale_ratio(NSInteger preset)
 {
 	switch (preset) {
-	case HKFreeformScaleCompact:  return 0.62;
-	case HKFreeformScaleLarge:    return 0.80;
+	case HKFreeformScaleCompact:  return 0.60;
+	case HKFreeformScaleLarge:    return 0.76;
 	case HKFreeformScaleStandard:
-	default:                      return 0.72;
+	default:                      return 0.68;
+	}
+}
+
+static inline CGFloat
+hk_freeform_content_aspect(NSInteger preset, CGSize scr)
+{
+	switch (preset) {
+	case HKFreeformAspect18x9:   return 2.00;
+	case HKFreeformAspectScreen: return MAX(scr.height / MAX(scr.width, 1.0), 1.30);
+	case HKFreeformAspect16x9:
+	default:                     return 1.78;
 	}
 }

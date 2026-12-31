@@ -3,15 +3,17 @@
  * freeform_corner.m -- Clean-room Flyme-style bottom-corner trigger & radial Fan Dock.
  *
  * Ergonomics:
- *   - 1/4-ellipse hit-test mask strictly anchored at bottom-right / bottom-left bezel corner,
- *     leaving the Home Bar center and app tab-bar buttons untouched.
- *   - Instant pre-threshold corner pull glow + diagonal inward-upward swipe (12 deg..78 deg).
+ *   - 1/4-ellipse hit-test mask with an L-shaped bezel strip anchored at bottom-right /
+ *     bottom-left corner, leaving the Home Bar center and app tab-bar buttons untouched.
+ *   - Instant pre-threshold corner pull glow + diagonal inward-upward swipe (28 deg..75 deg,
+ *     separated from Edge Back's near-horizontal swipe).
  *   - Frosted radial Fan Dock with staggered spring fan-out, continuous drag-select-release
  *     ("one-swipe launch"), dynamic arc span for 1..7 apps, plus tap fallback.
  *   - Zero idle timers / zero PrivateFrameworks static linkage.
  */
 #import "freeform_corner.h"
 #import "freeform_shared.h"
+#import "freeform_scene.h"
 
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
@@ -83,7 +85,10 @@ ff_installed_app_names(void)
 @end
 
 @implementation HKCornerOverlayWindow
-+ (BOOL)_isSecure { return NO; }
+/* r90: same secure-overlay contract as RedwoodEdgeBack so screenshot previews/app switchers
+ * never capture or suppress the trigger overlay. */
++ (BOOL)_isSecure { return YES; }
+- (BOOL)_shouldCreateContextAsSecure { return YES; }
 - (BOOL)canBecomeKeyWindow { return NO; }
 @end
 
@@ -115,6 +120,9 @@ ff_installed_app_names(void)
 - (void)cornerView:(HKCornerTriggerView *)view beganAtScreenPoint:(CGPoint)pt;
 - (void)cornerView:(HKCornerTriggerView *)view movedToScreenPoint:(CGPoint)pt;
 - (void)cornerView:(HKCornerTriggerView *)view endedAtScreenPoint:(CGPoint)pt cancelled:(BOOL)cancelled;
+@optional
+/* r90 (H1): evaluated inside pointInside: so a rejected touch falls through to Control Center / Lock Screen below */
+- (BOOL)cornerViewShouldAcceptTouch:(HKCornerTriggerView *)view;
 @end
 
 @interface HKCornerTriggerView : UIView
@@ -195,7 +203,18 @@ ff_installed_app_names(void)
 		return NO;
 	}
 	CGFloat norm = (dx * dx) / (_rx * _rx) + (dy * dy) / (_ry * _ry);
-	return norm <= 1.0;
+	/* r90: large display corner radii eat the extreme bottom corner of the quarter ellipse;
+	 * keep a 16 pt bottom bezel strip plus a 16x30 pt patch up the outer edge (below the Tab Bar). */
+	BOOL inside = (norm <= 1.0) || dy <= 16.0 || (dx <= 16.0 && dy <= 30.0);
+	if (!inside) {
+		return NO;
+	}
+	/* H1: reject here (not in touchesBegan) so Control Center / Lock Screen / landscape touches pass through */
+	if ([self.triggerDelegate respondsToSelector:@selector(cornerViewShouldAcceptTouch:)] &&
+	    ![self.triggerDelegate cornerViewShouldAcceptTouch:self]) {
+		return NO;
+	}
+	return YES;
 }
 
 - (CGPoint)screenPointForTouch:(UITouch *)t
@@ -296,8 +315,9 @@ ff_installed_app_names(void)
 - (HKCornerTriggerView *)attachTriggerOnRight:(BOOL)right cornerSize:(CGFloat)sz
 {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	CGFloat rx = MAX(28.0, MIN(sz * 0.88, 60.0));
-	CGFloat ry = MAX(34.0, MIN(sz * 1.18, 76.0));
+	/* r90: cornerSizePt is the horizontal reach; vertical reach is 1.25x (52 -> 52x65 pt). */
+	CGFloat rx = MIN(MAX(sz, 36.0), 64.0);
+	CGFloat ry = MIN(MAX(sz * 1.25, 48.0), 80.0);
 	CGRect frame = CGRectMake(right ? (scr.width - rx) : 0.0, scr.height - ry, rx, ry);
 	HKCornerOverlayWindow *win = [self makeWindowWithFrame:frame levelOffset:0];
 	if (win == nil) {
@@ -329,7 +349,7 @@ ff_installed_app_names(void)
 	BOOL wantRight = enabled && !hidden && [_prefs[@"bottomRightTrigger"] boolValue];
 	BOOL wantLeft  = enabled && !hidden && [_prefs[@"bottomLeftTrigger"] boolValue];
 	CGFloat sz = (CGFloat)[_prefs[@"cornerSizePt"] integerValue];
-	if (sz < 28.0) sz = 44.0;
+	if (sz < 28.0) sz = 52.0;
 
 	if (hidden || !enabled) {
 		[self dismissFanDockAnimated:NO];
@@ -355,8 +375,23 @@ ff_installed_app_names(void)
 
 /* ---------- Gesture State Machine ---------- */
 
+- (BOOL)cornerViewShouldAcceptTouch:(HKCornerTriggerView *)view
+{
+	(void)view;
+	if ([self.delegate respondsToSelector:@selector(freeformCornerShouldAcceptTouch)]) {
+		return [self.delegate freeformCornerShouldAcceptTouch];
+	}
+	return YES;
+}
+
 - (void)cornerView:(HKCornerTriggerView *)view beganAtScreenPoint:(CGPoint)pt
 {
+	/* H1: pointInside: already gates this; keep the guard for a touch that began before a state change */
+	if ([self.delegate respondsToSelector:@selector(freeformCornerShouldAcceptTouch)] &&
+	    ![self.delegate freeformCornerShouldAcceptTouch]) {
+		_tracking = NO;
+		return;
+	}
 	_tracking = YES;
 	_activeRight = view.isRightCorner;
 	_startPt = pt;
@@ -364,6 +399,8 @@ ff_installed_app_names(void)
 	_directArmed = NO;
 	_highlightedIndex = -1;
 	[view setPullGlowProgress:0.25];
+	hk_freeform_log(@"corner touch began right=%d x=%.0f y=%.0f mode=%ld",
+	    _activeRight ? 1 : 0, pt.x, pt.y, (long)[_prefs[@"triggerMode"] integerValue]);
 }
 
 - (void)cornerView:(HKCornerTriggerView *)view movedToScreenPoint:(CGPoint)pt
@@ -381,11 +418,11 @@ ff_installed_app_names(void)
 		if (inward > 3.0 && upward > 3.0) {
 			[view setPullGlowProgress:MIN(dist / 20.0, 1.0)];
 		}
-		if (inward > 6.0 && upward > 6.0 && dist >= 20.0) {
+		if (inward > 5.0 && upward > 5.0 && dist >= 18.0) {
 			double angleDeg = atan2(upward, inward) * (180.0 / M_PI);
-			if (angleDeg >= 12.0 && angleDeg <= 78.0) {
+			if (angleDeg >= 28.0 && angleDeg <= 75.0) {
 				if (mode == HKFreeformTriggerCurrentApp) {
-					if (!_directArmed && dist >= 44.0) {
+					if (!_directArmed && dist >= 40.0) {
 						_directArmed = YES;
 						[self.delegate freeformFireHapticSelection:YES];
 						[self showDirectPullFeedbackAtPoint:pt armed:YES];
@@ -396,6 +433,8 @@ ff_installed_app_names(void)
 					_fanOpen = YES;
 					[view setPullGlowProgress:0.0];
 					[self.delegate freeformFireHapticSelection:YES];
+					hk_freeform_log(@"Fan Dock opened right=%d angle=%.0f dist=%.0f",
+					    _activeRight ? 1 : 0, angleDeg, dist);
 					[self openFanDockFromRight:_activeRight includeCurrent:(mode == HKFreeformTriggerHybrid)];
 					[self updateFanHoverAtScreenPoint:pt];
 				}
@@ -444,13 +483,12 @@ ff_installed_app_names(void)
 		return;
 	}
 
+	/* r90: releasing off any slot always closes the Fan Dock (no lingering "hovering" sheet). */
 	CGSize scr = UIScreen.mainScreen.bounds.size;
 	CGPoint anchor = CGPointMake(_activeRight ? scr.width : 0.0, scr.height);
 	CGFloat anchorDist = hypot(pt.x - anchor.x, pt.y - anchor.y);
-	if (anchorDist < 62.0) {
-		[self dismissFanDockAnimated:YES];
-		return;
-	}
+	hk_freeform_log(@"Fan Dock released off-slot dist=%.0f -> closing", anchorDist);
+	[self dismissFanDockAnimated:YES];
 }
 
 /* ---------- Direct Current-App Pull Feedback ---------- */
@@ -643,7 +681,7 @@ ff_installed_app_names(void)
 	}
 
 	_hoverPill = [self makeHoverPill];
-	_hoverPill.text = ff_is_chinese() ? @"滑动至应用松手打开小窗" : @"Slide to an app & release";
+	_hoverPill.text = ff_is_chinese() ? @"滑到应用松手打开 · 空白处松手关闭" : @"Slide to an app & release (release elsewhere to close)";
 	[self layoutHoverPillForScreen:scr];
 	_hoverPill.alpha = 0.0;
 	[root addSubview:_hoverPill];
@@ -696,7 +734,7 @@ ff_installed_app_names(void)
 		[self.delegate freeformFireHapticSelection:NO];
 		_hoverPill.text = _slots[(NSUInteger)bestIdx].title;
 	} else {
-		_hoverPill.text = ff_is_chinese() ? @"滑动至应用松手打开小窗" : @"Slide to an app & release";
+		_hoverPill.text = ff_is_chinese() ? @"滑到应用松手打开 · 空白处松手关闭" : @"Slide to an app & release (release elsewhere to close)";
 	}
 	[self layoutHoverPillForScreen:UIScreen.mainScreen.bounds.size];
 

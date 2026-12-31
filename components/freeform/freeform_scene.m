@@ -18,7 +18,9 @@
 
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <QuartzCore/QuartzCore.h>
 #include <fcntl.h>
+#include <os/lock.h>
 #include <math.h>
 #include <stdarg.h>
 #include <sys/stat.h>
@@ -47,6 +49,35 @@ hk_freeform_log(NSString *fmt, ...)
 			(void)write(fd, data.bytes, data.length);
 		}
 		close(fd);
+	}
+
+	/* r90: mirror to /dev/console so full boot logs (kern.hakios.boot_log) show freeform activity.
+	 * Throttled to 6 lines per 1 s burst so a gesture-scroll cannot flood the kernel log. */
+	static os_unfair_lock console_lock = OS_UNFAIR_LOCK_INIT;
+	static CFTimeInterval last_console = 0.0;
+	static int console_burst = 0;
+	CFTimeInterval now = CACurrentMediaTime();
+	BOOL allow_console = NO;
+	os_unfair_lock_lock(&console_lock);
+	if (now - last_console > 1.0) {
+		last_console = now;
+		console_burst = 0;
+	}
+	if (console_burst < 6) {
+		console_burst++;
+		allow_console = YES;
+	}
+	os_unfair_lock_unlock(&console_lock);
+	if (allow_console) {
+		NSString *cline = [NSString stringWithFormat:@"hakios-freeform: %@\n", msg];
+		NSData *cdata = [cline dataUsingEncoding:NSUTF8StringEncoding];
+		int cfd = open("/dev/console", O_WRONLY | O_NOCTTY | O_NONBLOCK);
+		if (cfd >= 0) {
+			if (cdata.length > 0) {
+				(void)write(cfd, cdata.bytes, cdata.length);
+			}
+			close(cfd);
+		}
 	}
 }
 

@@ -9,6 +9,7 @@
  *   - Live iOS 27 runtime probe runner & monospace log viewer + one-tap defaults reset
  */
 #import "freeform_vc.h"
+#import "diag_vc.h"
 #import "freeform_shared.h"
 
 #import <objc/message.h>
@@ -29,7 +30,7 @@
 
 - (instancetype)initWithChinese:(BOOL)zh
 {
-	self = [super initWithFrame:CGRectMake(0, 0, 320, 176)];
+	self = [super initWithFrame:CGRectMake(0, 0, 320, 140)];
 	if (self) {
 		_zh = zh;
 		self.backgroundColor = UIColor.clearColor;
@@ -41,6 +42,12 @@
 {
 	CGContextRef ctx = UIGraphicsGetCurrentContext();
 	if (!ctx) return;
+
+	/* r90: compact 140 pt hero (was 176) so the master switch, corner toggles and mode bar fit on first screen */
+	CGContextSaveGState(ctx);
+	CGContextTranslateCTM(ctx, rect.size.width / 2.0, 0.0);
+	CGContextScaleCTM(ctx, 0.80, 0.80);
+	CGContextTranslateCTM(ctx, -rect.size.width / 2.0, 0.0);
 
 	BOOL dark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
 	UIColor *accent = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:1.0];
@@ -111,88 +118,8 @@
 	arrow.lineCapStyle = kCGLineCapRound;
 	[accent setStroke];
 	[arrow stroke];
-}
-@end
 
-/* ---------- Monospace Log / Probe Report Viewer ---------- */
-
-@interface HKFreeformLogViewer : UIViewController
-- (instancetype)initWithChinese:(BOOL)zh;
-@end
-
-@implementation HKFreeformLogViewer {
-	BOOL _zh;
-	UITextView *_tv;
-}
-
-- (instancetype)initWithChinese:(BOOL)zh
-{
-	self = [super init];
-	if (self) {
-		_zh = zh;
-		self.title = zh ? @"小窗探针与运行日志" : @"Freeform Probe & Logs";
-	}
-	return self;
-}
-
-- (void)viewDidLoad
-{
-	[super viewDidLoad];
-	self.view.backgroundColor = UIColor.systemBackgroundColor;
-
-	_tv = [[UITextView alloc] initWithFrame:self.view.bounds];
-	_tv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-	_tv.editable = NO;
-	_tv.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightRegular];
-	_tv.textContainerInset = UIEdgeInsetsMake(12, 12, 24, 12);
-	[self.view addSubview:_tv];
-
-	UIBarButtonItem *refresh = [[UIBarButtonItem alloc]
-	    initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(reloadText)];
-	UIBarButtonItem *copyBtn = [[UIBarButtonItem alloc]
-	    initWithTitle:_zh ? @"复制" : @"Copy" style:UIBarButtonItemStylePlain target:self action:@selector(copyText)];
-	self.navigationItem.rightBarButtonItems = @[ refresh, copyBtn ];
-
-	[self reloadText];
-}
-
-- (void)reloadText
-{
-	NSMutableString *body = [NSMutableString string];
-	NSString *probe = [NSString stringWithContentsOfFile:HK_FREEFORM_PROBE_LOG encoding:NSUTF8StringEncoding error:nil];
-	NSString *rtLog = [NSString stringWithContentsOfFile:HK_FREEFORM_RUNTIME_LOG encoding:NSUTF8StringEncoding error:nil];
-
-	if (probe.length > 0) {
-		[body appendString:probe];
-	} else {
-		[body appendString:_zh
-		    ? @"尚未生成 iOS 27 运行时探针报告。\n请返回上一页点击「运行 iOS 27 运行时探针」（需 SpringBoard 已加载 libhakios-freeform.dylib）。\n"
-		    : @"No iOS 27 runtime probe report yet.\nGo back and tap 'Run iOS 27 Runtime Probe' (requires libhakios-freeform.dylib in SpringBoard).\n"];
-	}
-
-	[body appendString:@"\n=== Runtime Log (tail) ===\n"];
-	if (rtLog.length > 0) {
-		if (rtLog.length > 8192) {
-			rtLog = [rtLog substringFromIndex:rtLog.length - 8192];
-		}
-		[body appendString:rtLog];
-	} else {
-		[body appendString:_zh ? @"（暂无运行日志）\n" : @"(no runtime logs yet)\n"];
-	}
-	_tv.text = body;
-}
-
-- (void)copyText
-{
-	UIPasteboard.generalPasteboard.string = _tv.text ?: @"";
-	UIAlertController *ac = [UIAlertController alertControllerWithTitle:_zh ? @"已复制到剪贴板" : @"Copied"
-	                                                            message:nil
-	                                                     preferredStyle:UIAlertControllerStyleAlert];
-	[self presentViewController:ac animated:YES completion:^{
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.75 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-			[ac dismissViewControllerAnimated:YES completion:nil];
-		});
-	}];
+	CGContextRestoreGState(ctx);
 }
 @end
 
@@ -440,6 +367,16 @@
 }
 @end
 
+/* ---------- Inline Preference Segmented Control ---------- */
+
+@interface HKFFPrefSeg : UISegmentedControl
+@property (nonatomic, copy) NSString *prefKey;
+@property (nonatomic, copy) NSArray<NSNumber *> *prefValues;
+@end
+
+@implementation HKFFPrefSeg
+@end
+
 /* ---------- Main Settings > Xiaomi > 小窗 Controller ---------- */
 
 typedef NS_ENUM(NSInteger, HKFFSection) {
@@ -484,51 +421,11 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 {
 	_prefs[key] = val;
 	[_prefs writeToFile:HK_FREEFORM_PREFS_PATH atomically:YES];
+	/* H2: changing the scale/aspect preset invalidates the saved card geometry so the new formula applies */
+	if ([key isEqualToString:@"defaultScale"] || [key isEqualToString:@"contentAspectMode"]) {
+		unlink(HK_FREEFORM_STATE_PATH.UTF8String);
+	}
 	notify_post(HK_FREEFORM_NOTIFY_RELOAD);
-}
-
-- (NSString *)probeStatusSummary
-{
-	NSDictionary *attrs = [NSFileManager.defaultManager attributesOfItemAtPath:HK_FREEFORM_PROBE_LOG error:nil];
-	NSDate *mtime = attrs[NSFileModificationDate];
-	if (!mtime) {
-		return _zh ? @"未运行" : @"Not Run";
-	}
-	NSDateFormatter *df = [NSDateFormatter new];
-	df.dateFormat = @"HH:mm";
-	return _zh ? [NSString stringWithFormat:@"已生成 · %@", [df stringFromDate:mtime]]
-	           : [NSString stringWithFormat:@"Ready · %@", [df stringFromDate:mtime]];
-}
-
-- (NSString *)triggerModeText:(NSInteger)mode
-{
-	switch (mode) {
-	case HKFreeformTriggerFanDock:    return _zh ? @"仅扇形菜单" : @"Fan Dock Only";
-	case HKFreeformTriggerCurrentApp: return _zh ? @"当前应用直接小窗" : @"Float Current App";
-	case HKFreeformTriggerHybrid:
-	default:                          return _zh ? @"扇形菜单 + 当前应用" : @"Fan Dock + Current App";
-	}
-}
-
-- (NSString *)scalePresetText:(NSInteger)preset
-{
-	switch (preset) {
-	case HKFreeformScaleCompact:  return _zh ? @"紧凑 (62%)" : @"Compact (62%)";
-	case HKFreeformScaleLarge:    return _zh ? @"偏大 (80%)" : @"Large (80%)";
-	case HKFreeformScaleStandard:
-	default:                      return _zh ? @"标准 (72%)" : @"Standard (72%)";
-	}
-}
-
-- (NSString *)hapticText:(NSInteger)level
-{
-	switch (level) {
-	case HKFreeformHapticOff:    return _zh ? @"关闭" : @"Off";
-	case HKFreeformHapticLight:  return _zh ? @"轻柔" : @"Light";
-	case HKFreeformHapticCrisp:  return _zh ? @"清脆" : @"Crisp";
-	case HKFreeformHapticMedium:
-	default:                     return _zh ? @"适中" : @"Medium";
-	}
 }
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView
@@ -537,14 +434,31 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	return HKFFSecCount;
 }
 
+- (BOOL)isSegRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	if (indexPath.section == HKFFSecTrigger) {
+		return indexPath.row == 2 || indexPath.row == 3;
+	}
+	if (indexPath.section == HKFFSecWindow) {
+		return indexPath.row == 0 || indexPath.row == 1 || indexPath.row == 5;
+	}
+	return NO;
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	(void)tableView;
+	return [self isSegRowAtIndexPath:indexPath] ? 76.0 : 44.0;
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
 {
 	(void)tableView;
 	switch (section) {
 	case HKFFSecMaster:  return 1;
-	case HKFFSecTrigger: return 5;
-	case HKFFSecWindow:  return 5;
-	case HKFFSecDiag:    return 5;
+	case HKFFSecTrigger: return 5;  /* right, left, trigger mode, hit-zone size, fan apps */
+	case HKFFSecWindow:  return 6;  /* size, aspect, edge dock, dim, landscape, haptics */
+	case HKFFSecDiag:    return 3;  /* demo window, diag page, reset */
 	default:             return 0;
 	}
 }
@@ -555,7 +469,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	switch (section) {
 	case HKFFSecMaster:  return _zh ? @"魅族风格自由小窗" : @"Flyme-Style Floating Window";
 	case HKFFSecTrigger: return _zh ? @"底角呼出手势" : @"Bottom-Corner Trigger";
-	case HKFFSecWindow:  return _zh ? @"小窗交互与外观" : @"Window Behavior";
+	case HKFFSecWindow:  return _zh ? @"小窗尺寸与交互" : @"Window Size & Behavior";
 	case HKFFSecDiag:    return _zh ? @"诊断与测试" : @"Diagnostics & Testing";
 	default:             return nil;
 	}
@@ -567,20 +481,20 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	switch (section) {
 	case HKFFSecMaster:
 		return _zh
-		    ? @"复刻魅族 Flyme 小窗与底角内滑扇形呼出。默认关闭；若遇异常可在 /var/jb/.freeform_disabled 放置空文件一键熔断。"
-		    : @"Flyme-style floating window and bottom-corner Fan Dock launcher. Off by default; create /var/jb/.freeform_disabled to disable safely.";
+		    ? @"复刻魅族 Flyme 小窗与底角内滑扇形呼出。默认开启；若遇异常可在 /var/jb/.freeform_disabled 放置空文件一键熔断。"
+		    : @"Flyme-style floating window and bottom-corner Fan Dock launcher. On by default; create /var/jb/.freeform_disabled to disable safely.";
 	case HKFFSecTrigger:
 		return _zh
-		    ? @"从屏幕右下角（或左下角）向屏幕中央 45° 斜滑即可拉出扇形应用栏，手指滑向图标松手直接小窗打开；热区为 1/4 椭圆，避开底部横条与侧滑返回区域。"
-		    : @"Swipe diagonally inward from the bottom-right (or bottom-left) corner to open the radial Fan Dock; 1/4-ellipse hit zone avoids Home Bar and Edge Back.";
+		    ? @"从屏幕右下角（或左下角）向屏幕中央以 28°~75° 斜滑（约 18 pt 起触发）即可拉出扇形应用栏，滑到图标松手直接打开小窗，滑到空白处松手关闭；热区为 1/4 椭圆加贴边 L 型条，避开底部横条与侧滑返回区域。"
+		    : @"Swipe diagonally inward (28°–75°, from ~18 pt) from the bottom-right/left corner to open the radial Fan Dock; release on an app to open it, release elsewhere to close. Quarter-ellipse + bezel L-strip hit zone avoids the Home Bar and Edge Back.";
 	case HKFFSecWindow:
 		return _zh
-		    ? @"拖动顶部胶囊移动位置（自动记忆），双击切回全屏，下拖到底部展开全屏，上甩关闭，拖至左右边缘贴边挂起，拖动底角自由等比缩放。"
-		    : @"Drag top pill to move (auto-saved), double-tap or drag down for fullscreen, flick up to close, drag to side edge to mini-dock, drag bottom corners to resize.";
+		    ? @"小窗内容始终锁定 16:9 / 18:9 / 同屏比之一，底角等比缩放不会拉扁；拖动顶部胶囊移动（自动记忆），双击或下拖底部全屏，上甩关闭，拖至左右边缘贴边挂起。"
+		    : @"Card content keeps a fixed 16:9 / 18:9 / screen aspect on resize; drag the top pill to move (auto-saved), double-tap or drag down for fullscreen, flick up to close, drag to a side edge for the mini-dock.";
 	case HKFFSecDiag:
 		return _zh
-		    ? @"先运行「iOS 27 运行时探针」确认 FrontBoard/UIScenePresenter 接口状态，再点「呼出测试小窗」验证浮窗容器与宿主渲染。"
-		    : @"Run the iOS 27 Runtime Probe first to verify FrontBoard/UIScenePresenter selectors, then test floating window presentation.";
+		    ? @"「测试小窗」立即呼出示例小窗；「小窗探针与日志」直达诊断页的小窗交互分类，可运行探针、查看探针/运行日志与配置。"
+		    : @"Test Floating Window launches the demo card; Freeform Probe & Logs opens Diagnostics on the Freeform category with probe runner, logs and prefs.";
 	default:
 		return nil;
 	}
@@ -603,14 +517,118 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	return sw;
 }
 
+- (HKFFPrefSeg *)makeSegWithItems:(NSArray<NSString *> *)items
+                           values:(NSArray<NSNumber *> *)values
+                              key:(NSString *)key
+                          current:(NSInteger)cur
+{
+	HKFFPrefSeg *seg = [[HKFFPrefSeg alloc] initWithItems:items];
+	seg.prefKey = key;
+	seg.prefValues = values;
+	seg.selectedSegmentIndex = 0;
+	NSInteger bestDiff = NSIntegerMax;
+	/* M2: pick the exact match, or the nearest preset for legacy values such as r89's cornerSizePt=44 */
+	for (NSUInteger i = 0; i < values.count; i++) {
+		NSInteger diff = labs(values[i].integerValue - cur);
+		if (diff < bestDiff) {
+			bestDiff = diff;
+			seg.selectedSegmentIndex = (NSInteger)i;
+		}
+	}
+	seg.apportionsSegmentWidthsByContent = NO;
+	[seg addTarget:self action:@selector(onSegChanged:) forControlEvents:UIControlEventValueChanged];
+	return seg;
+}
+
+- (void)onSegChanged:(HKFFPrefSeg *)seg
+{
+	if (![seg isKindOfClass:[HKFFPrefSeg class]]) {
+		return;
+	}
+	NSInteger idx = seg.selectedSegmentIndex;
+	if (idx < 0 || (NSUInteger)idx >= seg.prefValues.count) {
+		return;
+	}
+	NSInteger val = seg.prefValues[(NSUInteger)idx].integerValue;
+	[self setPref:seg.prefKey value:@(val)];
+}
+
+- (UITableViewCell *)segCellWithTitle:(NSString *)title seg:(UISegmentedControl *)seg
+{
+	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+	cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+	UILabel *lbl = [UILabel new];
+	lbl.text = title;
+	lbl.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+	lbl.numberOfLines = 0;
+
+	UIStackView *stack = [UIStackView new];
+	stack.axis = UILayoutConstraintAxisVertical;
+	stack.spacing = 6;
+	stack.translatesAutoresizingMaskIntoConstraints = NO;
+	[stack addArrangedSubview:lbl];
+	[stack addArrangedSubview:seg];
+	[cell.contentView addSubview:stack];
+	[NSLayoutConstraint activateConstraints:@[
+		[stack.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+		[stack.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+		[stack.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+		[stack.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+		[seg.heightAnchor constraintEqualToConstant:32],
+	]];
+	return cell;
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	(void)tableView;
-	BOOL isValue1 = (indexPath.section == HKFFSecTrigger && (indexPath.row == 2 || indexPath.row == 3 || indexPath.row == 4))
-	    || (indexPath.section == HKFFSecWindow && (indexPath.row == 0 || indexPath.row == 4))
+	if ([self isSegRowAtIndexPath:indexPath]) {
+	 if (indexPath.section == HKFFSecTrigger && indexPath.row == 2) {
+		HKFFPrefSeg *seg = [self makeSegWithItems:@[
+			_zh ? @"混合" : @"Hybrid", _zh ? @"扇形" : @"Fan", _zh ? @"当前应用" : @"Current App" ]
+		                                   values:@[ @(HKFreeformTriggerHybrid), @(HKFreeformTriggerFanDock), @(HKFreeformTriggerCurrentApp) ]
+		                                      key:@"triggerMode"
+		                                  current:[_prefs[@"triggerMode"] integerValue]];
+		return [self segCellWithTitle:_zh ? @"呼出模式" : @"Trigger Mode" seg:seg];
+	 }
+	 if (indexPath.section == HKFFSecTrigger && indexPath.row == 3) {
+		HKFFPrefSeg *seg = [self makeSegWithItems:@[
+			_zh ? @"紧凑 40pt" : @"Compact 40pt", _zh ? @"标准 52pt" : @"Standard 52pt", _zh ? @"宽松 60pt" : @"Wide 60pt" ]
+		                                   values:@[ @40, @52, @60 ]
+		                                      key:@"cornerSizePt"
+		                                  current:[_prefs[@"cornerSizePt"] integerValue]];
+		return [self segCellWithTitle:_zh ? @"角区热区大小" : @"Corner Hit-Zone Size" seg:seg];
+	 }
+	 if (indexPath.section == HKFFSecWindow && indexPath.row == 0) {
+		HKFFPrefSeg *seg = [self makeSegWithItems:@[
+			_zh ? @"紧凑 60%" : @"Compact 60%", _zh ? @"标准 68%" : @"Standard 68%", _zh ? @"偏大 76%" : @"Large 76%" ]
+		                                   values:@[ @(HKFreeformScaleCompact), @(HKFreeformScaleStandard), @(HKFreeformScaleLarge) ]
+		                                      key:@"defaultScale"
+		                                  current:[_prefs[@"defaultScale"] integerValue]];
+		return [self segCellWithTitle:_zh ? @"默认小窗尺寸（宽度）" : @"Default Window Width" seg:seg];
+	 }
+	 if (indexPath.section == HKFFSecWindow && indexPath.row == 1) {
+		HKFFPrefSeg *seg = [self makeSegWithItems:@[ @"16:9", @"18:9", (_zh ? @"同屏比" : @"Screen") ]
+		                                   values:@[ @(HKFreeformAspect16x9), @(HKFreeformAspect18x9), @(HKFreeformAspectScreen) ]
+		                                      key:@"contentAspectMode"
+		                                  current:[_prefs[@"contentAspectMode"] integerValue]];
+		return [self segCellWithTitle:_zh ? @"小窗内容高宽比" : @"Content Aspect Ratio" seg:seg];
+	 }
+	 if (indexPath.section == HKFFSecWindow && indexPath.row == 5) {
+		HKFFPrefSeg *seg = [self makeSegWithItems:@[
+			_zh ? @"关闭" : @"Off", _zh ? @"轻柔" : @"Light", _zh ? @"适中" : @"Medium", _zh ? @"清脆" : @"Crisp" ]
+		                                   values:@[ @(HKFreeformHapticOff), @(HKFreeformHapticLight), @(HKFreeformHapticMedium), @(HKFreeformHapticCrisp) ]
+		                                      key:@"hapticStrength"
+		                                  current:[_prefs[@"hapticStrength"] integerValue]];
+		return [self segCellWithTitle:_zh ? @"触感反馈" : @"Haptic Feedback" seg:seg];
+	 }
+	}
+
+	BOOL isDisclosure = (indexPath.section == HKFFSecTrigger && indexPath.row == 4)
 	    || (indexPath.section == HKFFSecDiag && indexPath.row == 1);
 	UITableViewCell *cell = [[UITableViewCell alloc]
-	    initWithStyle:isValue1 ? UITableViewCellStyleValue1 : UITableViewCellStyleDefault
+	    initWithStyle:isDisclosure ? UITableViewCellStyleValue1 : UITableViewCellStyleDefault
 	  reuseIdentifier:nil];
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
 	cell.textLabel.numberOfLines = 0;
@@ -631,18 +649,6 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 			cell.textLabel.text = _zh ? @"左下角内滑呼出" : @"Bottom-Left Corner Swipe";
 			cell.accessoryView = [self makeSwitchForKey:@"bottomLeftTrigger"];
 			break;
-		case 2:
-			cell.textLabel.text = _zh ? @"呼出模式" : @"Trigger Mode";
-			cell.detailTextLabel.text = [self triggerModeText:[_prefs[@"triggerMode"] integerValue]];
-			cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-			cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-			break;
-		case 3:
-			cell.textLabel.text = _zh ? @"角区热区大小" : @"Corner Hit-Zone Size";
-			cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld pt", (long)[_prefs[@"cornerSizePt"] integerValue]];
-			cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-			cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-			break;
 		case 4: {
 			NSArray *apps = _prefs[@"fanApps"];
 			cell.textLabel.text = _zh ? @"扇形快捷应用" : @"Fan Dock Apps";
@@ -651,35 +657,27 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 			cell.selectionStyle = UITableViewCellSelectionStyleDefault;
 			break;
 		}
+		default:
+			break;
 		}
 		return cell;
 	}
 
 	if (indexPath.section == HKFFSecWindow) {
 		switch (indexPath.row) {
-		case 0:
-			cell.textLabel.text = _zh ? @"默认小窗尺寸" : @"Default Window Size";
-			cell.detailTextLabel.text = [self scalePresetText:[_prefs[@"defaultScale"] integerValue]];
-			cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-			cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-			break;
-		case 1:
+		case 2:
 			cell.textLabel.text = _zh ? @"允许贴边迷你挂起" : @"Edge Mini-Dock";
 			cell.accessoryView = [self makeSwitchForKey:@"edgeDockEnabled"];
 			break;
-		case 2:
+		case 3:
 			cell.textLabel.text = _zh ? @"非焦点轻微半透明" : @"Dim When Unfocused";
 			cell.accessoryView = [self makeSwitchForKey:@"dimWhenUnfocused"];
 			break;
-		case 3:
+		case 4:
 			cell.textLabel.text = _zh ? @"横屏防误触" : @"Suppress In Landscape";
 			cell.accessoryView = [self makeSwitchForKey:@"avoidLandscape"];
 			break;
-		case 4:
-			cell.textLabel.text = _zh ? @"触感反馈" : @"Haptic Feedback";
-			cell.detailTextLabel.text = [self hapticText:[_prefs[@"hapticStrength"] integerValue]];
-			cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-			cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+		default:
 			break;
 		}
 		return cell;
@@ -689,130 +687,45 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	cell.selectionStyle = UITableViewCellSelectionStyleDefault;
 	switch (indexPath.row) {
 	case 0:
-		cell.textLabel.text = _zh ? @"运行 iOS 27 运行时探针" : @"Run iOS 27 Runtime Probe";
+		cell.textLabel.text = _zh ? @"测试小窗（呼出示例浮窗）" : @"Test Floating Window";
 		cell.textLabel.textColor = UIColor.systemBlueColor;
 		break;
 	case 1:
-		cell.textLabel.text = _zh ? @"查看探针与运行日志" : @"View Probe & Runtime Logs";
-		cell.detailTextLabel.text = [self probeStatusSummary];
+		cell.textLabel.text = _zh ? @"小窗探针与日志" : @"Freeform Probe & Logs";
+		cell.detailTextLabel.text = @"";
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		break;
 	case 2:
-		cell.textLabel.text = _zh ? @"呼出测试小窗" : @"Launch Demo Floating Window";
-		cell.textLabel.textColor = UIColor.systemBlueColor;
-		break;
-	case 3:
-		cell.textLabel.text = _zh ? @"关闭全部小窗并重置位置" : @"Dismiss Windows & Reset Position";
-		cell.textLabel.textColor = UIColor.systemOrangeColor;
-		break;
-	case 4:
-		cell.textLabel.text = _zh ? @"恢复默认小窗设置" : @"Restore Default Settings";
+		cell.textLabel.text = _zh ? @"恢复默认设置并重置位置" : @"Restore Defaults & Reset Position";
 		cell.textLabel.textColor = UIColor.systemRedColor;
 		break;
 	}
 	return cell;
 }
 
-- (void)presentChoice:(NSString *)title options:(NSArray<NSArray *> *)opts current:(NSInteger)cur key:(NSString *)key
-{
-	UIAlertController *ac = [UIAlertController alertControllerWithTitle:title message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-	__weak HKFreeformPrefsController *me = self;
-	for (NSArray *pair in opts) {
-		NSString *label = pair[0];
-		NSInteger val = [pair[1] integerValue];
-		NSString *shown = (val == cur) ? [NSString stringWithFormat:@"✓ %@", label] : label;
-		[ac addAction:[UIAlertAction actionWithTitle:shown style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-			(void)a;
-			HKFreeformPrefsController *s = me;
-			if (s) {
-				[s setPref:key value:@(val)];
-				[s.tableView reloadData];
-			}
-		}]];
-	}
-	[ac addAction:[UIAlertAction actionWithTitle:_zh ? @"取消" : @"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-	ac.popoverPresentationController.sourceView = self.tableView;
-	ac.popoverPresentationController.sourceRect = CGRectMake(self.tableView.bounds.size.width / 2, self.tableView.bounds.size.height / 2, 1, 1);
-	[self presentViewController:ac animated:YES completion:nil];
-}
-
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	if (indexPath.section == HKFFSecTrigger) {
-		if (indexPath.row == 2) {
-			[self presentChoice:_zh ? @"选择呼出模式" : @"Trigger Mode"
-			            options:@[
-				            @[ [self triggerModeText:HKFreeformTriggerHybrid], @(HKFreeformTriggerHybrid) ],
-				            @[ [self triggerModeText:HKFreeformTriggerFanDock], @(HKFreeformTriggerFanDock) ],
-				            @[ [self triggerModeText:HKFreeformTriggerCurrentApp], @(HKFreeformTriggerCurrentApp) ],
-			            ]
-			            current:[_prefs[@"triggerMode"] integerValue]
-			                key:@"triggerMode"];
-		} else if (indexPath.row == 3) {
-			[self presentChoice:_zh ? @"角区热区大小" : @"Corner Hit-Zone Size"
-			            options:@[
-				            @[ _zh ? @"36 pt（紧凑）" : @"36 pt (Compact)", @36 ],
-				            @[ _zh ? @"44 pt（标准）" : @"44 pt (Standard)", @44 ],
-				            @[ _zh ? @"52 pt（宽松）" : @"52 pt (Wide)", @52 ],
-			            ]
-			            current:[_prefs[@"cornerSizePt"] integerValue]
-			                key:@"cornerSizePt"];
-		} else if (indexPath.row == 4) {
-			__weak HKFreeformPrefsController *me = self;
-			HKFreeformAppsController *vc = [[HKFreeformAppsController alloc] initWithChinese:_zh onChange:^{
-				HKFreeformPrefsController *s = me;
-				if (s) {
-					s->_prefs = hk_freeform_load_prefs();
-					[s.tableView reloadData];
-				}
-			}];
-			[self.navigationController pushViewController:vc animated:YES];
-		}
-		return;
-	}
-
-	if (indexPath.section == HKFFSecWindow) {
-		if (indexPath.row == 0) {
-			[self presentChoice:_zh ? @"默认小窗尺寸" : @"Default Window Size"
-			            options:@[
-				            @[ [self scalePresetText:HKFreeformScaleCompact], @(HKFreeformScaleCompact) ],
-				            @[ [self scalePresetText:HKFreeformScaleStandard], @(HKFreeformScaleStandard) ],
-				            @[ [self scalePresetText:HKFreeformScaleLarge], @(HKFreeformScaleLarge) ],
-			            ]
-			            current:[_prefs[@"defaultScale"] integerValue]
-			                key:@"defaultScale"];
-		} else if (indexPath.row == 4) {
-			[self presentChoice:_zh ? @"触感反馈" : @"Haptic Feedback"
-			            options:@[
-				            @[ [self hapticText:HKFreeformHapticOff], @(HKFreeformHapticOff) ],
-				            @[ [self hapticText:HKFreeformHapticLight], @(HKFreeformHapticLight) ],
-				            @[ [self hapticText:HKFreeformHapticMedium], @(HKFreeformHapticMedium) ],
-				            @[ [self hapticText:HKFreeformHapticCrisp], @(HKFreeformHapticCrisp) ],
-			            ]
-			            current:[_prefs[@"hapticStrength"] integerValue]
-			                key:@"hapticStrength"];
-		}
+	if (indexPath.section == HKFFSecTrigger && indexPath.row == 4) {
+		__weak HKFreeformPrefsController *me = self;
+		HKFreeformAppsController *vc = [[HKFreeformAppsController alloc] initWithChinese:_zh onChange:^{
+			HKFreeformPrefsController *s = me;
+			if (s) {
+				s->_prefs = hk_freeform_load_prefs();
+				[s.tableView reloadData];
+			}
+		}];
+		[self.navigationController pushViewController:vc animated:YES];
 		return;
 	}
 
 	if (indexPath.section == HKFFSecDiag) {
 		if (indexPath.row == 0) {
-			notify_post(HK_FREEFORM_NOTIFY_PROBE);
-			__weak HKFreeformPrefsController *me = self;
-			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-				HKFreeformPrefsController *s = me;
-				if (s && s.navigationController) {
-					[s.navigationController pushViewController:[[HKFreeformLogViewer alloc] initWithChinese:s->_zh] animated:YES];
-				}
-			});
-		} else if (indexPath.row == 1) {
-			[self.navigationController pushViewController:[[HKFreeformLogViewer alloc] initWithChinese:_zh] animated:YES];
-		} else if (indexPath.row == 2) {
 			notify_post(HK_FREEFORM_NOTIFY_DEMO);
-		} else if (indexPath.row == 3) {
-			notify_post(HK_FREEFORM_NOTIFY_RESET);
-		} else if (indexPath.row == 4) {
+		} else if (indexPath.row == 1) {
+			HKDiagController *diag = [[HKDiagController alloc] initWithChinese:_zh initialCategory:@"freeform"];
+			[self.navigationController pushViewController:diag animated:YES];
+		} else if (indexPath.row == 2) {
 			unlink(HK_FREEFORM_PREFS_PATH.UTF8String);
 			unlink(HK_FREEFORM_STATE_PATH.UTF8String);
 			_prefs = hk_freeform_load_prefs();

@@ -528,6 +528,52 @@ dump_perf_section(FILE *out, const char *logbuf, const char *src_name)
 	fprintf(out, "\n");
 }
 
+/* r90: dump the tail of a small text log (used by the Freeform diagnostics section) */
+static void
+dump_text_file_tail(FILE *out, const char *path, size_t tail_bytes)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		fprintf(out, "-- %s: (not found) --\n", path);
+		return;
+	}
+	long sz = 0;
+	if (fseek(f, 0, SEEK_END) == 0) {
+		sz = ftell(f);
+	}
+	if (sz < 0) {
+		sz = 0;
+	}
+	long start = ((size_t)sz > tail_bytes) ? (long)((size_t)sz - tail_bytes) : 0;
+	(void)fseek(f, start, SEEK_SET);
+	fprintf(out, "-- %s (%ld bytes, showing from offset %ld) --\n", path, sz, start);
+	char buf[4096];
+	size_t n;
+	while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+		(void)fwrite(buf, 1, n, out);
+	}
+	fclose(f);
+	fputc('\n', out);
+}
+
+static void
+dump_freeform_prefs(FILE *out, const char *path)
+{
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		fprintf(out, "-- %s: (not found) --\n", path);
+		return;
+	}
+	char head[8] = {0};
+	size_t hn = fread(head, 1, sizeof(head), f);
+	fclose(f);
+	if (hn >= 6 && memcmp(head, "bplist", 6) == 0) {
+		fprintf(out, "-- %s: (binary plist; see runtime log for effective values) --\n", path);
+		return;
+	}
+	dump_text_file_tail(out, path, 4096);
+}
+
 static void
 dump_freeform_section(FILE *out, const char *logbuf, const char *src_name)
 {
@@ -550,6 +596,14 @@ dump_freeform_section(FILE *out, const char *logbuf, const char *src_name)
 	print_filtered_lines(out, logbuf, src_name,
 	    ff_pats, sizeof(ff_pats) / sizeof(ff_pats[0]),
 	    ff_excls, sizeof(ff_excls) / sizeof(ff_excls[0]), 300);
+	fprintf(out, "\n");
+	/* r90: pull the Freeform plist, probe report and runtime log (console mirror was added in freeform_scene.m) */
+	fprintf(out, "-- Freeform preferences --\n");
+	dump_freeform_prefs(out, "/var/mobile/Library/Preferences/com.hakios.freeform.plist");
+	fprintf(out, "-- Freeform runtime log (tail 8 KB) --\n");
+	dump_text_file_tail(out, "/var/mobile/tmp/hakios-freeform.log", 8192);
+	fprintf(out, "-- Freeform probe report (tail 8 KB) --\n");
+	dump_text_file_tail(out, "/var/mobile/tmp/hakios-freeform-probe.log", 8192);
 	fprintf(out, "\n");
 }
 

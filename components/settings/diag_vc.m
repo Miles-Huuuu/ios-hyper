@@ -8,8 +8,10 @@
  * Copyright (c) 2026 Hyper-IOS contributors. MIT License.
  */
 #import "diag_vc.h"
+#import "freeform_shared.h"
 
 #include <errno.h>
+#include <notify.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
@@ -20,25 +22,34 @@ extern char **environ;
 @implementation HKDiagController {
 	BOOL _zh;
 	BOOL _loadedOnce;
-	UIScrollView *_catScroll;
 	NSArray<UIButton *> *_catBtns;
 	NSArray<NSString *> *_catKeys;
 	NSInteger _selectedCat;
+	NSString *_initialCategory;
 	UILabel *_hintLabel;
 	UITextView *_textView;
 	UIButton *_refreshBtn;
 	UIButton *_reprobeFpBtn;
+	UIStackView *_ffBar;
+	NSArray<UIButton *> *_ffBtns;
 	NSString *_lastOutput;
 	NSURL *_lastExportFileURL;
 	BOOL _lastWasFull;
+	NSInteger _requestSeq;
 }
 
 - (instancetype)initWithChinese:(BOOL)zh
+{
+	return [self initWithChinese:zh initialCategory:nil];
+}
+
+- (instancetype)initWithChinese:(BOOL)zh initialCategory:(NSString *)catKey
 {
 	self = [super initWithNibName:nil bundle:nil];
 	if (self) {
 		_zh = zh;
 		_lastOutput = @"";
+		_initialCategory = [catKey copy];
 		self.title = zh ? @"诊断与日志" : @"Diagnostics & Logs";
 	}
 	return self;
@@ -81,40 +92,43 @@ extern char **environ;
 		[self t:@"2FA/商店" en:@"2FA/Store"],
 	];
 	_selectedCat = 0;
+	if (_initialCategory.length > 0) {
+		NSUInteger idx = [_catKeys indexOfObject:_initialCategory];
+		if (idx != NSNotFound) {
+			_selectedCat = (NSInteger)idx;
+		}
+	}
 
-	_catScroll = [UIScrollView new];
-	_catScroll.showsHorizontalScrollIndicator = NO;
-	_catScroll.alwaysBounceHorizontal = YES;
-	[_catScroll.heightAnchor constraintEqualToConstant:36].active = YES;
-
-	UIStackView *catStack = [UIStackView new];
-	catStack.axis = UILayoutConstraintAxisHorizontal;
-	catStack.spacing = 8;
-	catStack.translatesAutoresizingMaskIntoConstraints = NO;
-	[_catScroll addSubview:catStack];
-	[NSLayoutConstraint activateConstraints:@[
-		[catStack.topAnchor constraintEqualToAnchor:_catScroll.contentLayoutGuide.topAnchor],
-		[catStack.bottomAnchor constraintEqualToAnchor:_catScroll.contentLayoutGuide.bottomAnchor],
-		[catStack.leadingAnchor constraintEqualToAnchor:_catScroll.contentLayoutGuide.leadingAnchor],
-		[catStack.trailingAnchor constraintEqualToAnchor:_catScroll.contentLayoutGuide.trailingAnchor],
-		[catStack.heightAnchor constraintEqualToAnchor:_catScroll.frameLayoutGuide.heightAnchor],
-	]];
-
+	/* r90: 2 x 5 flat grid (no horizontal scrolling) so all 10 modules stay visible at once */
+	UIStackView *grid = [UIStackView new];
+	grid.axis = UILayoutConstraintAxisVertical;
+	grid.spacing = 6;
+	UIStackView *gridRow1 = [UIStackView new];
+	UIStackView *gridRow2 = [UIStackView new];
+	for (UIStackView *r in @[ gridRow1, gridRow2 ]) {
+		r.axis = UILayoutConstraintAxisHorizontal;
+		r.distribution = UIStackViewDistributionFillEqually;
+		r.spacing = 6;
+		[grid addArrangedSubview:r];
+	}
 	NSMutableArray<UIButton *> *btns = [NSMutableArray arrayWithCapacity:catTitles.count];
 	for (NSUInteger i = 0; i < catTitles.count; i++) {
 		UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
 		b.tag = (NSInteger)i;
 		[b setTitle:catTitles[i] forState:UIControlStateNormal];
-		b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-		b.layer.cornerRadius = 15;
-		b.contentEdgeInsets = UIEdgeInsetsMake(0, 12, 0, 12);
+		b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+		b.titleLabel.adjustsFontSizeToFitWidth = YES;
+		b.titleLabel.minimumScaleFactor = 0.78;
+		b.layer.cornerRadius = 10;
+		b.contentEdgeInsets = UIEdgeInsetsMake(0, 4, 0, 4);
+		[b.heightAnchor constraintEqualToConstant:32].active = YES;
 		[b addTarget:self action:@selector(onSelectCategory:) forControlEvents:UIControlEventTouchUpInside];
-		[catStack addArrangedSubview:b];
+		[(i < 5 ? gridRow1 : gridRow2) addArrangedSubview:b];
 		[btns addObject:b];
 	}
 	_catBtns = btns;
 	[self updateCategoryPills];
-	[root addArrangedSubview:_catScroll];
+	[root addArrangedSubview:grid];
 
 	UIStackView *btnRow = [UIStackView new];
 	btnRow.axis = UILayoutConstraintAxisHorizontal;
@@ -133,12 +147,27 @@ extern char **environ;
 	_reprobeFpBtn.hidden = YES;
 	[root addArrangedSubview:_reprobeFpBtn];
 
+	/* r90: Freeform category toolbar (same slot as Reprobe FP): probe / demo / reset */
+	_ffBar = [UIStackView new];
+	_ffBar.axis = UILayoutConstraintAxisHorizontal;
+	_ffBar.distribution = UIStackViewDistributionFillEqually;
+	_ffBar.spacing = 8;
+	UIButton *ffProbe = [self makeBtn:[self t:@"运行探针" en:@"Run Probe"] color:UIColor.systemBlueColor action:@selector(onFFProbe)];
+	UIButton *ffDemo = [self makeBtn:[self t:@"测试小窗" en:@"Test Window"] color:UIColor.systemTealColor action:@selector(onFFDemo)];
+	UIButton *ffReset = [self makeBtn:[self t:@"重置小窗" en:@"Reset"] color:UIColor.systemOrangeColor action:@selector(onFFReset)];
+	[_ffBar addArrangedSubview:ffProbe];
+	[_ffBar addArrangedSubview:ffDemo];
+	[_ffBar addArrangedSubview:ffReset];
+	_ffBtns = @[ ffProbe, ffDemo, ffReset ];
+	_ffBar.hidden = YES;
+	[root addArrangedSubview:_ffBar];
+
 	_hintLabel = [UILabel new];
 	_hintLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
 	_hintLabel.textColor = UIColor.secondaryLabelColor;
 	_hintLabel.numberOfLines = 0;
-	_hintLabel.text = [self t:@"默认直接读取完整内核日志（与 boot_b 离线日志一致）；精简摘要请切到「摘要」。"
-	                       en:@"Opens the full boot log by default (matches boot_b ring log). Tap Summary for the short overview."];
+	_hintLabel.text = [self t:@"默认直接读取完整内核日志（与 boot_b 离线日志一致）；上方 10 个模块一屏直达，「小窗交互」可运行探针、测试小窗或重置。"
+	                       en:@"Opens the full boot log by default; all 10 modules are one tap away above (Freeform adds probe / test / reset)."];
 	[root addArrangedSubview:_hintLabel];
 
 	_textView = [UITextView new];
@@ -190,13 +219,15 @@ extern char **environ;
 	for (UIButton *b in _catBtns) {
 		b.enabled = enabled;
 	}
+	for (UIButton *b in _ffBtns) {
+		b.enabled = enabled;
+	}
 }
 
 - (void)onSelectCategory:(UIButton *)sender
 {
 	_selectedCat = sender.tag;
 	[self updateCategoryPills];
-	[_catScroll scrollRectToVisible:CGRectInset(sender.frame, -16, 0) animated:YES];
 	[self onRefresh];
 }
 
@@ -213,9 +244,16 @@ extern char **environ;
 	NSString *sec = [self sectionArg];
 	BOOL isFull = [sec isEqualToString:@"full"];
 	BOOL isFP = [sec isEqualToString:@"fp"];
+	BOOL isFF = [sec isEqualToString:@"freeform"];
 	_reprobeFpBtn.hidden = !isFP;
+	_ffBar.hidden = !isFF;
 	_refreshBtn.enabled = NO;
 	_reprobeFpBtn.enabled = NO;
+	[self setCategoryButtonsEnabled:NO];
+	for (UIButton *b in _ffBtns) {
+		b.enabled = NO;
+	}
+	NSInteger seq = ++_requestSeq;
 	_textView.text = isFull
 		? [self t:@"正在读取完整内核日志 (kern.hakios.boot_log)..." en:@"Reading full boot log (kern.hakios.boot_log)..."]
 		: [self t:@"正在运行 /hakios/bin/hakios-diag..." en:@"Running /hakios/bin/hakios-diag..."];
@@ -226,9 +264,13 @@ extern char **environ;
 		NSString *out = [self runDiagWithSection:sec fullFileURL:&fullURL];
 		dispatch_async(dispatch_get_main_queue(), ^{
 			typeof(self) s = ws;
-			if (!s) return;
+			if (!s || seq != s->_requestSeq) return;
 			s->_refreshBtn.enabled = YES;
 			s->_reprobeFpBtn.enabled = YES;
+			[s setCategoryButtonsEnabled:YES];
+			for (UIButton *b in s->_ffBtns) {
+				b.enabled = YES;
+			}
 			s->_lastWasFull = isFull;
 			s->_lastExportFileURL = fullURL;
 			s->_lastOutput = out ?: @"";
@@ -241,12 +283,49 @@ extern char **environ;
 					  en:[NSString stringWithFormat:@"Full log is %.1f KB (%s; showing last 64 KB). Tap Copy or Share for the complete .txt.", fsz / 1024.0, fullURL.lastPathComponent.UTF8String ?: ""]]];
 				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
 			} else {
-				s->_hintLabel.text = [s t:@"横向滑动上方标签可按模块精准导出（Wi-Fi/蓝牙/性能/小窗/CarPlay/指纹/红外/2FA），点击「分享导出」生成对应分类 .txt。"
-				                       en:@"Swipe category pills above to export focused module logs (Wi-Fi/BT/Perf/Freeform/CarPlay/FP/IR/2FA). Tap Share for a timestamped .txt."];
+				s->_hintLabel.text = isFF
+				    ? [s t:@"小窗诊断：上方按钮可运行探针 / 测试小窗 / 重置；下方为配置、探针与运行日志汇总。"
+				          en:@"Freeform diagnostics: run probe / test window / reset above; prefs, probe report and runtime log are collected below."]
+				    : [s t:@"点上方 2×5 网格可按模块精准导出（Wi-Fi/蓝牙/性能/小窗/CarPlay/指纹/红外/2FA），点击「分享导出」生成对应分类 .txt。"
+				          en:@"Tap any of the 10 modules above to export focused logs (Wi-Fi/BT/Perf/Freeform/CarPlay/FP/IR/2FA). Tap Share for a timestamped .txt."];
 				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
 			}
 		});
 	});
+}
+
+- (void)onFFProbe
+{
+	if (_ffBar.hidden) {
+		return;
+	}
+	[self setCategoryButtonsEnabled:NO];  /* M3: prevent double taps while the probe runs */
+	notify_post(HK_FREEFORM_NOTIFY_PROBE);
+	_hintLabel.text = [self t:@"已请求运行小窗运行时探针（约 0.8 秒后自动刷新）…" en:@"Freeform runtime probe requested (auto-refresh in ~0.8 s)…"];
+	_hintLabel.textColor = UIColor.secondaryLabelColor;
+	__weak typeof(self) ws = self;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		typeof(self) s = ws;
+		if (s && [[s sectionArg] isEqualToString:@"freeform"]) {
+			[s onRefresh];
+		} else if (s) {
+			[s setCategoryButtonsEnabled:YES];
+		}
+	});
+}
+
+- (void)onFFDemo
+{
+	notify_post(HK_FREEFORM_NOTIFY_DEMO);
+	_hintLabel.text = [self t:@"已请求呼出测试小窗。" en:@"Test floating window requested."];
+	_hintLabel.textColor = UIColor.secondaryLabelColor;
+}
+
+- (void)onFFReset
+{
+	notify_post(HK_FREEFORM_NOTIFY_RESET);
+	_hintLabel.text = [self t:@"已请求关闭全部小窗并重置位置（设置可在「小窗」页恢复默认）。" en:@"Dismiss-all & reset geometry requested."];
+	_hintLabel.textColor = UIColor.secondaryLabelColor;
 }
 
 - (void)onReprobeFP
@@ -254,6 +333,7 @@ extern char **environ;
 	_refreshBtn.enabled = NO;
 	_reprobeFpBtn.enabled = NO;
 	[self setCategoryButtonsEnabled:NO];
+	NSInteger seq = ++_requestSeq;
 	_hintLabel.text = [self t:@"正在重测指纹（约 3~5 秒）…" en:@"Reprobing fingerprint (~3–5 s)..."];
 	_hintLabel.textColor = UIColor.secondaryLabelColor;
 	_textView.text = [self t:@"正在重测指纹（约 3~5 秒）…" en:@"Reprobing fingerprint (~3–5 s)..."];
@@ -273,7 +353,7 @@ extern char **environ;
 		BOOL failed = (exitCode != 0) || (out == nil) || ([out rangeOfString:@"FAILED: errno="].location != NSNotFound);
 		dispatch_async(dispatch_get_main_queue(), ^{
 			typeof(self) s = ws;
-			if (!s) return;
+			if (!s || seq != s->_requestSeq) return;
 			s->_refreshBtn.enabled = YES;
 			s->_reprobeFpBtn.enabled = YES;
 			[s setCategoryButtonsEnabled:YES];

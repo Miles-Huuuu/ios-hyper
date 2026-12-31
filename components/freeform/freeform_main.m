@@ -152,7 +152,9 @@ ffm_bool(id obj, const char *selName)
 
 - (BOOL)shouldHideTriggers
 {
-	if ([self isSystemLockedOrBlank] || [self isControlCenterVisible]) {
+	/* r90: Control Center no longer tears down the trigger windows (they were never re-added when
+	 * CC was open during a refresh). CC is checked live at touch-down through the delegate below. */
+	if ([self isSystemLockedOrBlank]) {
 		return YES;
 	}
 	if ([_prefs[@"avoidLandscape"] boolValue] && [self isLandscapeNow]) {
@@ -161,11 +163,33 @@ ffm_bool(id obj, const char *selName)
 	return NO;
 }
 
+- (BOOL)freeformCornerShouldAcceptTouch
+{
+	BOOL lockedOrBlank = [self isSystemLockedOrBlank];
+	BOOL cc = [self isControlCenterVisible];
+	BOOL landscapeBlocked = [_prefs[@"avoidLandscape"] boolValue] && [self isLandscapeNow];
+	if (lockedOrBlank || cc || landscapeBlocked) {
+		hk_freeform_log(@"corner touch ignored (locked=%d cc=%d landscape=%d)",
+		    lockedOrBlank ? 1 : 0, cc ? 1 : 0, landscapeBlocked ? 1 : 0);
+		return NO;
+	}
+	return YES;
+}
+
 - (void)refreshState
 {
 	_prefs = hk_freeform_load_prefs();
 	BOOL lockedOrBlank = [self isSystemLockedOrBlank];
 	BOOL hideTriggers = [self shouldHideTriggers];
+	hk_freeform_log(@"config reload: enabled=%d right=%d left=%d mode=%ld corner=%ld scale=%ld aspect=%ld hidden=%d",
+	    [_prefs[@"enabled"] boolValue] ? 1 : 0,
+	    [_prefs[@"bottomRightTrigger"] boolValue] ? 1 : 0,
+	    [_prefs[@"bottomLeftTrigger"] boolValue] ? 1 : 0,
+	    (long)[_prefs[@"triggerMode"] integerValue],
+	    (long)[_prefs[@"cornerSizePt"] integerValue],
+	    (long)[_prefs[@"defaultScale"] integerValue],
+	    (long)[_prefs[@"contentAspectMode"] integerValue],
+	    hideTriggers ? 1 : 0);
 	[_cornerMgr applyPrefs:_prefs hidden:hideTriggers];
 	[_winCtrl applyPrefs:_prefs];
 	[_winCtrl setTemporarilyHidden:lockedOrBlank];
@@ -193,7 +217,7 @@ ffm_bool(id obj, const char *selName)
 		(void)t;
 		hk_freeform_log(@"Running Phase 0 iOS 27 runtime probe...");
 		(void)hk_freeform_run_runtime_probe();
-		hk_freeform_log(@"Runtime probe written to %@", HK_FREEFORM_PROBE_LOG);
+		hk_freeform_log(@"probe finished -> %@", HK_FREEFORM_PROBE_LOG);
 	});
 
 	notify_register_dispatch(HK_FREEFORM_NOTIFY_DEMO, &_demoToken, dispatch_get_main_queue(), ^(int t) {

@@ -194,24 +194,41 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 - (CGRect)initialCardFrameForScreen:(CGSize)scr
 {
 	CGFloat barH = 28.0;
+	/* H2: only reuse saved geometry when it was written by the r90 schema AND still matches the
+	 * selected scale/aspect presets; r89 squashed frames or stale preset frames fall through. */
 	NSDictionary *st = [NSDictionary dictionaryWithContentsOfFile:HK_FREEFORM_STATE_PATH];
-	if ([st isKindOfClass:[NSDictionary class]] &&
+	NSInteger scalePreset = [_prefs[@"defaultScale"] integerValue];
+	NSInteger aspectPreset = [_prefs[@"contentAspectMode"] integerValue];
+	BOOL stateValid = [st isKindOfClass:[NSDictionary class]] &&
+	    [st[@"schemaVer"] integerValue] == 2 &&
+	    [st[@"scalePreset"] integerValue] == scalePreset &&
+	    [st[@"aspectPreset"] integerValue] == aspectPreset;
+	if (stateValid &&
 	    [st[@"w"] isKindOfClass:[NSNumber class]] &&
 	    [st[@"h"] isKindOfClass:[NSNumber class]] &&
 	    [st[@"cx"] isKindOfClass:[NSNumber class]] &&
 	    [st[@"cy"] isKindOfClass:[NSNumber class]]) {
-		CGFloat w = MIN(MAX([st[@"w"] doubleValue], scr.width * 0.48), scr.width * 0.88);
-		CGFloat h = MIN(MAX([st[@"h"] doubleValue], 280.0), scr.height * 0.78);
+		CGFloat w = MIN(MAX([st[@"w"] doubleValue], scr.width * 0.48), scr.width * 0.92);
+		CGFloat h = MIN(MAX([st[@"h"] doubleValue], 280.0), scr.height * 0.86);
 		CGFloat cx = MIN(MAX([st[@"cx"] doubleValue], w / 2.0 + 8.0), scr.width - w / 2.0 - 8.0);
 		CGFloat cy = MIN(MAX([st[@"cy"] doubleValue], h / 2.0 + 56.0), scr.height - h / 2.0 - 36.0);
 		return CGRectMake(round(cx - w / 2.0), round(cy - h / 2.0), round(w), round(h));
 	}
 
+	/* r90: fixed comfortable content aspect (16:9 default / 18:9 / screen) and 60/68/76% widths,
+	 * capped at 80% of screen height with the width back-calculated so the card is never squashed. */
 	CGFloat ratio = hk_freeform_scale_ratio([_prefs[@"defaultScale"] integerValue]);
+	CGFloat aspect = hk_freeform_content_aspect([_prefs[@"contentAspectMode"] integerValue], scr);
 	CGFloat cardW = round(scr.width * ratio);
-	CGFloat contentH = round(cardW * (scr.height / MAX(scr.width, 1.0)));
-	CGFloat maxCardH = round(scr.height * 0.72);
-	CGFloat cardH = MIN(contentH + barH, maxCardH);
+	CGFloat contentH = round(cardW * aspect);
+	CGFloat maxCardH = round(scr.height * 0.80);
+	CGFloat cardH = contentH + barH;
+	if (cardH > maxCardH) {
+		cardH = maxCardH;
+		cardW = round((cardH - barH) / MAX(aspect, 0.5));
+	}
+	hk_freeform_log(@"initial card %.0fx%.0f (ratio=%.2f aspect=%.2f bar=%.0f) on %.0fx%.0f",
+	    cardW, cardH, ratio, aspect, barH, scr.width, scr.height);
 	return CGRectMake(round((scr.width - cardW) / 2.0),
 	    round(MAX(72.0, (scr.height - cardH) * 0.36)), cardW, cardH);
 }
@@ -219,6 +236,9 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 - (void)persistCardFrame:(CGRect)fr
 {
 	NSDictionary *st = @{
+		@"schemaVer": @2,
+		@"scalePreset": @([_prefs[@"defaultScale"] integerValue]),
+		@"aspectPreset": @([_prefs[@"contentAspectMode"] integerValue]),
 		@"w": @(fr.size.width),
 		@"h": @(fr.size.height),
 		@"cx": @(CGRectGetMidX(fr)),
@@ -438,9 +458,12 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 - (CGSize)logicalSceneSizeForViewport:(CGSize)vp
 {
+	/* r90: every app is laid out on a standard 390 pt logical width (capped by the physical
+	 * width) and uniformly scaled into the viewport, so layouts and bottom bars are never squeezed. */
 	CGSize scr = UIScreen.mainScreen.bounds.size;
 	CGFloat aspect = vp.height / MAX(vp.width, 1.0);
-	CGFloat logicalW = MIN(MAX(scr.width * 0.86, 320.0), 430.0);
+	CGFloat logicalW = MIN(390.0, scr.width);
+	logicalW = MAX(logicalW, 320.0);
 	CGFloat logicalH = round(logicalW * aspect);
 	return CGSizeMake(round(logicalW), MAX(logicalH, 420.0));
 }
@@ -570,13 +593,35 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		return;
 	}
 	if (gr.state == UIGestureRecognizerStateChanged) {
+		/* r90: lock the CONTENT aspect (card minus the 28 pt bar) and back-calculate width when
+		 * the height cap is hit, so the card can never be stretched out of proportion. */
+		CGFloat barH = 28.0;
 		CGPoint t = [gr translationInView:_hostWin.rootViewController.view];
 		CGFloat dx = right ? t.x : -t.x;
+		CGFloat startW = MAX(_resizeStartFrame.size.width, 1.0);
+		CGFloat startContentH = MAX(_resizeStartFrame.size.height - barH, 100.0);
+		CGFloat contentAspect = startContentH / startW;
 		CGFloat minW = scr.width * 0.48;
-		CGFloat maxW = scr.width * 0.88;
-		CGFloat newW = MIN(MAX(_resizeStartFrame.size.width + dx, minW), maxW);
-		CGFloat aspect = _resizeStartFrame.size.height / MAX(_resizeStartFrame.size.width, 1.0);
-		CGFloat newH = MIN(MAX(newW * aspect, 280.0), scr.height * 0.78);
+		CGFloat maxW = scr.width * 0.92;
+		CGFloat maxCardH = scr.height * 0.86;
+		CGFloat newW = MIN(MAX(startW + dx, minW), maxW);
+		CGFloat newH = newW * contentAspect + barH;
+		if (newH > maxCardH) {
+			newH = maxCardH;
+			newW = MIN(MAX((newH - barH) / contentAspect, minW), maxW);
+			newH = MIN(newW * contentAspect + barH, maxCardH);
+		}
+		/* L2: never push the card's bottom past the screen while dragging down */
+		CGFloat maxBottomH = scr.height - _resizeStartFrame.origin.y - 8.0;
+		if (newH > maxBottomH) {
+			newH = MAX(maxBottomH, 280.0);
+			newW = MIN(MAX((newH - barH) / contentAspect, minW), maxW);
+			newH = MIN(newW * contentAspect + barH, MAX(maxBottomH, 280.0));
+		}
+		if (newH < 280.0) {
+			newH = 280.0;
+			newW = MIN(MAX((newH - barH) / contentAspect, minW), maxW);
+		}
 		CGFloat newX = right ? _resizeStartFrame.origin.x : (CGRectGetMaxX(_resizeStartFrame) - newW);
 		newX = MIN(MAX(newX, 8.0), scr.width - newW - 8.0);
 		_cardShadow.frame = CGRectMake(newX, _resizeStartFrame.origin.y, newW, newH);

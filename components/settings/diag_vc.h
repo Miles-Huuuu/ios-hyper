@@ -8,4 +8,6 @@
 
 @interface HKDiagController : UIViewController
 - (instancetype)initWithChinese:(BOOL)zh;
+/* r90: open directly on a category key ("full", "freeform", "fp", ...) */
+- (instancetype)initWithChinese:(BOOL)zh initialCategory:(NSString *)catKey;
 @end
