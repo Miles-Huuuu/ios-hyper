@@ -341,7 +341,8 @@ class Volume:
         forks = iter(())
         if self.compress:
             # ThreadPoolExecutor avoids WSL1 multiprocessing pipe deadlocks while zlib releases the GIL
-            pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4))
+            workers = max(1, int(os.environ.get('APFS_WORKERS', min(8, os.cpu_count() or 4))))
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
             forks = pool.map(compressed_fork, [n.source for n in files if n.size > 0 and not self.is_plain(n)])
         for node in files:
             if node.size == 0:
@@ -490,12 +491,15 @@ class Volume:
         return recs
 
 
+ZLEVEL = max(1, min(9, int(os.environ.get('APFS_ZLEVEL', '9'))))
+
+
 def compressed_fork(path):
     """How a file is best kept: ('inline', its zlib stream) when that fits the decmpfs attribute,
     ('rsrc', its resource fork) when that takes fewer blocks, else (None, None)."""
     content = open(path, 'rb').read()
     if len(content) <= PIECE:
-        z = zlib.compress(content, 9)
+        z = zlib.compress(content, ZLEVEL)
         if 16 + len(z) <= XATTR_MAX_EMBEDDED:
             return 'inline', z
     rsrc = zlib_rsrc(content)
@@ -508,7 +512,7 @@ def zlib_rsrc(content):
     pieces = []
     for at in range(0, len(content), PIECE):
         chunk = content[at:at + PIECE]
-        z = zlib.compress(chunk, 9)
+        z = zlib.compress(chunk, ZLEVEL)
         pieces.append(z if len(z) < len(chunk) else b'\xff' + chunk)
     count = len(pieces)
     table_len = 4 + 8 * count

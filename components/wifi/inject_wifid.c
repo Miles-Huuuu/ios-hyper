@@ -11,6 +11,7 @@
  * Here, in wifid only: -[PKPassLibrary passesOfType:] answers an empty list at once ("no Wi-Fi passes in Wallet"), without
  * asking passd. Nothing else of PassKit is touched. If PassKitCore is not loaded when this starts, the hook is put in when it is.
  */
+#include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
@@ -350,6 +351,71 @@ hook_allow(void)
 	hook_one(manager, "__calloutToAllowAutoJoinWithTrigger:error:reason:", 5, (IMP)callout_allow, &original_callout);
 }
 
+static _Atomic int routine_hooked;
+
+static void
+dispatch_empty_loi(id handler)
+{
+	if (handler == nil) {
+		return;
+	}
+	id copied = ((id (*)(id, SEL))objc_msgSend)(handler, sel_registerName("copy"));
+	if (copied == nil) {
+		return;
+	}
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+		id empty = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("NSArray"), sel_registerName("array"));
+		((void (^)(id, id))copied)(empty, nil);
+		((void (*)(id, SEL))objc_msgSend)(copied, sel_registerName("release"));
+	});
+}
+
+static void
+no_routine_loi_dist(id self, SEL sel, double distance, id location, id handler)
+{
+	static _Atomic unsigned told;
+
+	(void)self;
+	(void)sel;
+	(void)distance;
+	(void)location;
+	if (atomic_fetch_add(&told, 1) < 2) {
+		say("wifid: RTRoutineManager LOI query answered empty async (routined not present here; silences RTErrorDomain 8 storm)\n");
+	}
+	dispatch_empty_loi(handler);
+}
+
+static void
+no_routine_loi_type(id self, SEL sel, long long type, id handler)
+{
+	(void)self;
+	(void)sel;
+	(void)type;
+	dispatch_empty_loi(handler);
+}
+
+static void
+hook_routine(void)
+{
+	Class mgr = objc_getClass("RTRoutineManager");
+
+	if (atomic_load(&routine_hooked) || mgr == Nil || atomic_exchange(&routine_hooked, 1)) {
+		return;
+	}
+	Method m1 = class_getInstanceMethod(mgr, sel_registerName("fetchLocationsOfInterestWithinDistance:ofLocation:withHandler:"));
+	const char *t1 = m1 != NULL ? method_getTypeEncoding(m1) : NULL;
+	if (m1 != NULL && t1 != NULL && t1[0] == 'v' && method_getNumberOfArguments(m1) == 5) {
+		method_setImplementation(m1, (IMP)no_routine_loi_dist);
+		say("wifid: RTRoutineManager fetchLocationsOfInterestWithinDistance: short-circuited (%s)\n", t1);
+	}
+	Method m2 = class_getInstanceMethod(mgr, sel_registerName("fetchLocationsOfInterestOfType:withHandler:"));
+	const char *t2 = m2 != NULL ? method_getTypeEncoding(m2) : NULL;
+	if (m2 != NULL && t2 != NULL && t2[0] == 'v' && method_getNumberOfArguments(m2) == 4) {
+		method_setImplementation(m2, (IMP)no_routine_loi_type);
+		say("wifid: RTRoutineManager fetchLocationsOfInterestOfType: short-circuited (%s)\n", t2);
+	}
+}
+
 static void
 added(const struct mach_header *header, intptr_t slide)
 {
@@ -363,6 +429,9 @@ added(const struct mach_header *header, intptr_t slide)
 	}
 	if (!atomic_load(&allow_hooked)) {
 		hook_allow();
+	}
+	if (!atomic_load(&routine_hooked)) {
+		hook_routine();
 	}
 }
 
@@ -379,7 +448,8 @@ wifid_init(void)
 	hook();
 	hook_associated();
 	hook_allow();
-	if (!atomic_load(&hooked) || !atomic_load(&assoc_hooked) || !atomic_load(&allow_hooked)) {
+	hook_routine();
+	if (!atomic_load(&hooked) || !atomic_load(&assoc_hooked) || !atomic_load(&allow_hooked) || !atomic_load(&routine_hooked)) {
 		_dyld_register_func_for_add_image(added);
 	}
 }

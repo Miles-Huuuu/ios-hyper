@@ -1005,6 +1005,7 @@ static struct awdl_joining pk_awdl_join;
 static unsigned pk_awdl_packets, pk_awdl_frames, pk_awdl_full;  /* since the last speed line: acknowledged, and times the firmware had no room */
 static struct awdl_rate pk_awdl_rate;
 static uint64_t pk_awdl_data_until_us;  /* cooldown window while large AWDL/AirDrop frames are active */
+static bool pk_awdl_data_busy(uint64_t now);
 static unsigned pk_awdl_depth = 4;      /* frames with the firmware at once (awdl_depth=1..8); 1 after crash restart */
 static unsigned pk_awdl_again, pk_awdl_late, pk_awdl_lost, pk_awdl_silent, pk_awdl_reclaimed, pk_awdl_most;
 static unsigned pk_awdl_bytes;          /* data acknowledged since the last speed line */
@@ -1060,7 +1061,7 @@ pk_awdl_tx(const uint8_t *frame, size_t length, int token, uint64_t for_us)
 		q->token = token;
 		q->until = wifi_now(NULL) + for_us;
 		pk_awdl_count++;
-		if (length > 500) {
+		if (length > 64) {
 			__atomic_store_n(&pk_awdl_data_until_us, wifi_now(NULL) + 10000000ULL, __ATOMIC_RELAXED);
 		}
 		r = 0;
@@ -1574,6 +1575,9 @@ wifi_awdl(void)
 			last_stamp = stamp;
 		}
 		pk_awdl_heard++;
+		if (wifi_rx.awdl_raw[k].bytes > 64u) {
+			__atomic_store_n(&pk_awdl_data_until_us, t + 10000000ULL, __ATOMIC_RELAXED);
+		}
 		board_awdl_rx(d, awdl_air_length(d, wifi_rx.awdl_raw[k].bytes), high + stamp, stamp != 0, 0, 0);
 	}
 	/* what the engine sends: the answers first, they make room in the engine and here */
@@ -3327,6 +3331,17 @@ hakios_pk_start(void)
 						    wifi_wmi.peer_rx_kbps, wifi_wmi.peer_tx_kbps, rssi, wifi_wmi.peer_stats,
 						    weak_rssi_beats, collapse_beats, dead_rx_beats, peer_stall_beats, fast_poll ? " fast" : "",
 						    (unsigned long long)wifi_tx.acked, (unsigned long long)wifi_tx.dropped);
+						/* (2026-12-31, r76 AirDrop fix) While bidirectional AWDL traffic is active (TX/RX cooldown window),
+						 * the radio time-shares between STA and AWDL ch 149 in MCC mode; suppress transient tx_dead/dead_rx/peer_stall
+						 * triggers so MCC switching never fires pk_silent_restart_vdev() + hakios_sta_cycle_power() mid-AirDrop,
+						 * while keeping normal STA self-healing intact when AWDL is idle. */
+						if (pk_awdl_data_busy(now_us)) {
+							tx_dead_since_us = 0;
+							dead_rx_since_us = 0;
+							stall_since_us = 0;
+							dead_rx_beats = 0;
+							peer_stall_beats = 0;
+						}
 						if (loss_beats != 0) {
 							if (deep_since_us != 0 && now_us >= deep_since_us &&
 							    (now_us - deep_since_us) >= deep_ms * 1000ULL) {
@@ -3460,13 +3475,13 @@ hakios_pk_start(void)
 				if (pk_idle_polls < 1000u) {
 					pk_idle_polls++;
 				}
-				if (pk_idle_polls <= 10u) {
+				if (pk_idle_polls <= 4u) {
 					sleep_us_val = 100;
-				} else if (pk_idle_polls <= 30u) {
-					sleep_us_val = 400;
-				} else if (!pk_power_save || pk_idle_polls <= 80u) {
-					sleep_us_val = 1000;
-				} else if (screen_off && pk_idle_polls >= 120u) {
+				} else if (pk_idle_polls <= 12u) {
+					sleep_us_val = 500;
+				} else if (!pk_power_save || pk_idle_polls <= 30u) {
+					sleep_us_val = 2000;
+				} else if (screen_off && pk_idle_polls >= 60u) {
 					sleep_us_val = 8000;
 				} else {
 					sleep_us_val = 4000;

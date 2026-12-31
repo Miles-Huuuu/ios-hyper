@@ -242,6 +242,7 @@ hakios_drivers_init(void)
 		hakios_soccp_init(); /* boot-arg soccp=1: popsicle's SoCCP GLINK/battmgr probe (opt-in) */
 		hakios_smci_probe(); /* boot-arg smci_probe=1: read-only SM8850 SMCInvoke availability probe (opt-in) */
 		hakios_qtee_sm8850_init(); /* boot-arg gfus_probe=1|2|3: read-only SM8850 QTEE/gfus_v1 probe (opt-in) */
+		hakios_iris_sm8850_init(); /* boot-arg iris_probe=1: read-only SM8850 Iris4/VPU4.0 Phase 1 probe (opt-in) */
 		hakios_ir_init(); /* SM8850 QUP1 SE0 /dev/hakios-ir (lazy; disable via ir=0): popsicle's pins */
 	}
 	if (CONFIG_CAMERA_SM7325) {

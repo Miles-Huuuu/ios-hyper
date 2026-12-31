@@ -47,6 +47,7 @@
 #include <IOSurface/IOSurfaceRef.h>
 #include <dispatch/dispatch.h>
 #include <pthread.h>
+#include <pthread/qos.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -610,6 +611,7 @@ worker_main(void *argument)
 	struct session *s = argument;
 
 	pthread_setname_np("vtpv decoder");
+	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 	for (;;) {
 		pthread_mutex_lock(&s->lock);
 		while (s->head == NULL && !s->stopping) {
@@ -1852,9 +1854,17 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 	s->ctx->width = (int)width;
 	s->ctx->height = (int)height;
 	s->ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE | AV_CODEC_FLAG_LOW_DELAY;   /* (our FFmpeg's decode order: videodec.c) */
-	s->ctx->thread_count = (width >= 1920 || height >= 1080) ? 6 : 4;
+	/* r79: cap to 4/3 threads at UTILITY QoS so 4K SW decode does not starve Aweme UI / backboardd / touch */
+	s->ctx->thread_count = (width >= 1920 || height >= 1080) ? 4 : 3;
 	s->ctx->thread_type = FF_THREAD_SLICE;
+	qos_class_t saved_qos = QOS_CLASS_DEFAULT;
+	int saved_rel = 0;
+	bool got_qos = pthread_get_qos_class_np(pthread_self(), &saved_qos, &saved_rel) == 0;
+	pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
 	int r = avcodec_open2(s->ctx, decoder, NULL);
+	if (got_qos) {
+		pthread_set_qos_class_self_np(saved_qos == QOS_CLASS_UNSPECIFIED ? QOS_CLASS_DEFAULT : saved_qos, saved_rel);
+	}
 	if (r < 0) {
 		vtpv_say("paravirtual: %ux%u: FFmpeg would not open (%d)", width, height, r);
 		teardown(s);

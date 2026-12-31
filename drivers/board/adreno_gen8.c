@@ -2582,10 +2582,10 @@ gpu_irq_arm(void)
 static void
 gpu_irq_start(void)
 {
-	uint32_t wanted = 0;
+	uint32_t wanted = 1;
 	kern_return_t kr;
 
-	/* boot-arg gpu_irq=1: the GPU's interrupt ends the waits for it (0, the default: they look every 200 us) */
+	/* r79: default gpu_irq=1 (opt-out gpu_irq=0; auto-falls back after GPU_IRQS_EMPTY_MOST empty IRQs) */
 	(void)PE_parse_boot_argn("gpu_irq", &wanted, sizeof(wanted));
 	if (wanted == 0) {
 		return;
@@ -3178,10 +3178,16 @@ preempt_setup(void)
 		return;
 	}
 	preempt_stat.since = mach_absolute_time();
-	if (kernel_thread_start(preempt_thread, NULL, &thread) != KERN_SUCCESS) {
-		say("preemption: no thread to look after it: one ring, as before\n");
-		return;
+	{
+		extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
+		    integer_t priority, thread_t *new_thread);
+
+		if (kernel_thread_start_priority(preempt_thread, NULL, 55, &thread) != KERN_SUCCESS) {
+			say("preemption: no thread to look after it: one ring, as before\n");
+			return;
+		}
 	}
+	thread_set_thread_name(thread, "gpu8 preempt");
 	thread_deallocate(thread);
 	preempt_on = true;
 	say("TWO RINGS, PREEMPTION ON: ring 0 for backboardd, ring 1 for everybody else (on ring %u; ring 0 rptr %u, its "
@@ -4144,8 +4150,9 @@ static TUNABLE(uint32_t, gpu_gov_on, "gpu8_gov", 1);
  * waits below are times now, whatever the look: resting after 300 ms of nothing, down after 200 ms, stuck after 5 s.
  * gpu8_look_ms=50 gpu8_wake_mhz=646: as before.
  */
-static TUNABLE(uint32_t, gov_look_ms, "gpu8_look_ms", 16);
-static TUNABLE(uint32_t, gov_wake_mhz, "gpu8_wake_mhz", 902);
+/* (2026-12-31, r76 thermal) 646 MHz wake / 32 ms look / 6 ms frame target cuts GPU heat while keeping UI fluid; boot-args override. */
+static TUNABLE(uint32_t, gov_look_ms, "gpu8_look_ms", 32);
+static TUNABLE(uint32_t, gov_wake_mhz, "gpu8_wake_mhz", 646);
 #define GOV_LOOK_MS             (gov_look_ms >= 4 && gov_look_ms <= 200 ? gov_look_ms : 16)
 #define GOV_IDLE_LOOKS          ((300 + GOV_LOOK_MS - 1) / GOV_LOOK_MS)
 #define GOV_REST                2               /* 222 MHz, the memory at 5.3 GB/s */
@@ -4173,7 +4180,7 @@ gov_wake_index(void)
  * frame. Now also: the speed at which the longest submission since the last look would have taken gpu8_frame_us
  * (default 4 ms; 0 = by load alone, as before) -- up at once, down as before (after GOV_DOWN_LOOKS).
  */
-static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 4000);
+static TUNABLE(uint32_t, gpu_frame_us, "gpu8_frame_us", 6000);
 static uint32_t frame_raised;           /* looks that went higher for a frame's time than load would have (the 30 s line) */
 
 static bool

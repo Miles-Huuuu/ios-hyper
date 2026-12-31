@@ -2611,7 +2611,7 @@ IOMobileFramebuffer::presenter(void)
 				MiniIOSurfaceDrop(surfaces[layer]);
 			}
 		}
-		MiniIOSurfaceClearKept();               /* (the next frame is some milliseconds away) */
+		MiniIOSurfacePokeClear();               /* r79: async clear off the 120 Hz presenter loop (8.33 ms budget) */
 	}
 }
 

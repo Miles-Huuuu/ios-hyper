@@ -97,9 +97,51 @@ static CGFloat prominent_scale_cap = 2.00; /* ~251 pt width (compact yet keeps t
 static UIView *pill_view;
 static UIWindow *pill_window;
 static NSHashTable *busy_islands;
+static NSHashTable *all_containers;
+static unsigned pill_unhide_gen;
+static BOOL pill_recheck_pending;
+static char lock_state_key, lock_again_key;
 
 static BOOL not_hidden(UIView *v);
 static CGFloat seen_alpha(UIView *v);
+static UIColor *island_color(void);
+
+static BOOL
+subtree_has_visible_padlock(UIView *v, int depth)
+{
+	if (v == nil || v.hidden || v.alpha <= 0.05) {
+		return NO;
+	}
+	const char *cn = object_getClassName(v);
+	if (cn != NULL && strcmp(cn, "SBUIProudLockIconContentView") == 0) {
+		NSNumber *st = objc_getAssociatedObject(v, &lock_state_key);
+		if (st != nil && st.longLongValue <= 0) {
+			return NO;
+		}
+		return YES;
+	}
+	if (cn != NULL && strcmp(cn, "SBUIProudLockIconView") == 0) {
+		BOOL has_content = NO;
+		for (UIView *sub in v.subviews) {
+			const char *scn = object_getClassName(sub);
+			if (scn != NULL && strcmp(scn, "SBUIProudLockIconContentView") == 0) {
+				has_content = YES;
+				if (subtree_has_visible_padlock(sub, depth + 1)) {
+					return YES;
+				}
+			}
+		}
+		return has_content ? NO : YES;
+	}
+	if (depth < 8) {
+		for (UIView *sub in v.subviews) {
+			if (subtree_has_visible_padlock(sub, depth + 1)) {
+				return YES;
+			}
+		}
+	}
+	return NO;
+}
 
 static BOOL
 container_has_active_elem(UIView *v)
@@ -119,6 +161,108 @@ container_has_active_elem(UIView *v)
 	return NO;
 }
 
+static BOOL
+container_is_ghost_lower(UIView *v)
+{
+	if (v == nil || v.window == nil) {
+		return NO;
+	}
+	CGSize sz = v.bounds.size;
+	if (sz.width <= 0 || sz.height <= 0 || sz.width > 135.0 || sz.height > 42.0) {
+		return NO;
+	}
+	if (container_has_active_elem(v) || subtree_has_visible_padlock(v, 0)) {
+		return NO;
+	}
+	CGRect sr = [v convertRect:v.bounds toCoordinateSpace:v.window.screen.coordinateSpace];
+	return sr.origin.y > 35.0;
+}
+
+static void
+set_content_views_paint(UIView *v, UIColor *color, int depth)
+{
+	if (v == nil || depth > 4) {
+		return;
+	}
+	for (UIView *sub in v.subviews) {
+		const char *cn = object_getClassName(sub);
+		if (cn != NULL && strcmp(cn, "_SBSystemApertureContainerViewContentView") == 0) {
+			sub.backgroundColor = color;
+		}
+		if (depth < 4) {
+			set_content_views_paint(sub, color, depth + 1);
+		}
+	}
+}
+
+static void
+set_container_paint(UIView *v, UIColor *color)
+{
+	if (v == nil) {
+		return;
+	}
+	v.backgroundColor = color;
+	set_content_views_paint(v, color, 0);
+}
+
+static BOOL
+container_hides_pill(UIView *v)
+{
+	if (v == nil || v.window == nil || !not_hidden(v) || seen_alpha(v) <= 0.1) {
+		return NO;
+	}
+	if (container_is_ghost_lower(v)) {
+		return NO;
+	}
+	CGSize sz = v.bounds.size;
+	if (sz.width < 30.0 || sz.height < 18.0) {
+		return NO;
+	}
+	CGRect r = [v convertRect:v.bounds toCoordinateSpace:v.window.screen.coordinateSpace];
+	CGFloat W = v.window.screen.bounds.size.width;
+	BOOL centered = fabs(CGRectGetMidX(r) - W / 2.0) < 90.0;
+	BOOL in_band = r.origin.y > -40.0 && r.origin.y < 160.0 && centered;
+	if (!in_band) {
+		return NO;
+	}
+	if (sz.width > 127.0 || sz.height > 38.5 || container_has_active_elem(v)) {
+		return YES;
+	}
+	/* r79: Lock Screen / unlock padlock and slight transition shifts already draw a solid native island. */
+	if (subtree_has_visible_padlock(v, 0) || r.origin.y > 22.0) {
+		return YES;
+	}
+	return NO;
+}
+
+static BOOL
+any_island_wants_pill_hidden(void)
+{
+	if (siri_active) {
+		return YES;
+	}
+	if (busy_islands != nil) {
+		for (UIView *v in busy_islands.allObjects) {
+			if (container_hides_pill(v)) {
+				return YES;
+			}
+			[busy_islands removeObject:v];
+		}
+	}
+	if (all_containers != nil) {
+		for (UIView *v in all_containers.allObjects) {
+			if (container_is_ghost_lower(v)) {
+				set_container_paint(v, [UIColor clearColor]);
+				continue;
+			}
+			if (container_hides_pill(v)) {
+				return YES;
+			}
+		}
+	}
+	return NO;
+}
+
 static void
 update_pill_visibility(const char *why, CGSize size)
 {
@@ -126,24 +270,41 @@ update_pill_visibility(const char *why, CGSize size)
 	if (pill_view == nil) {
 		return;
 	}
-	BOOL any = siri_active;
-	if (!any && busy_islands != nil) {
-		for (UIView *v in busy_islands.allObjects) {
-			BOOL live = v.window != nil && not_hidden(v) && seen_alpha(v) > 0.1 &&
-			    (v.bounds.size.width > 127 || v.bounds.size.height > 38.5 || container_has_active_elem(v));
-			if (live) {
-				any = YES;
-			} else {
-				[busy_islands removeObject:v];
+	BOOL any = any_island_wants_pill_hidden();
+	if (any) {
+		pill_unhide_gen++;
+		if (!pill_view.hidden) {
+			pill_view.hidden = YES;
+			if (told < 20) {
+				told++;
+				say("pill hidden (%s, %.1f x %.1f)", why, size.width, size.height);
 			}
 		}
-	}
-	if (pill_view.hidden != any) {
-		pill_view.hidden = any;
-		if (told < 20) {
-			told++;
-			say("pill %s (%s, %.1f x %.1f)", any ? "hidden" : "back", why, size.width, size.height);
+		if (!siri_active && !pill_recheck_pending) {
+			pill_recheck_pending = YES;
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+				pill_recheck_pending = NO;
+				if (pill_view != nil && pill_view.hidden && !any_island_wants_pill_hidden()) {
+					update_pill_visibility("settled recheck", CGSizeZero);
+				}
+			});
 		}
+	} else if (pill_view.hidden) {
+		/* r79: debounce unhide by 350 ms so unlock spring transitions never flash a second island */
+		unsigned gen = ++pill_unhide_gen;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 350 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			if (gen != pill_unhide_gen || pill_view == nil || !pill_view.hidden) {
+				return;
+			}
+			if (any_island_wants_pill_hidden()) {
+				return;
+			}
+			pill_view.hidden = NO;
+			if (told < 20) {
+				told++;
+				say("pill back (%s, %.1f x %.1f)", why, size.width, size.height);
+			}
+		});
 	}
 }
 
@@ -316,10 +477,23 @@ my_gain_layout(UIView *self, SEL cmd)
 static void
 my_content_layout(UIView *self, SEL cmd)
 {
-	if (self.backgroundColor == nil) {
+	BOOL ghost = NO;
+	for (UIView *u = self.superview; u != nil; u = u.superview) {
+		const char *cn = object_getClassName(u);
+		if (cn != NULL && strcmp(cn, "SBSystemApertureContainerView") == 0) {
+			ghost = container_is_ghost_lower(u);
+			break;
+		}
+	}
+	if (ghost) {
+		self.backgroundColor = [UIColor clearColor];
+	} else if (self.backgroundColor == nil || [self.backgroundColor isEqual:[UIColor clearColor]]) {
 		self.backgroundColor = island_color();
 	}
 	((void (*)(id, SEL))orig_content_layout)(self, cmd);
+	if (ghost) {
+		self.backgroundColor = [UIColor clearColor];
+	}
 }
 
 static void
@@ -450,14 +624,11 @@ pill_while_busy(UIView *self, CGSize size)
 	if (busy_islands == nil) {
 		busy_islands = [NSHashTable weakObjectsHashTable];
 	}
-	CGRect r = [self convertRect:self.bounds toCoordinateSpace:self.window.screen.coordinateSpace];
-	CGFloat W = self.window.screen.bounds.size.width;
-	/* Widened vertical/horizontal tolerance so shifted islands (e.g. Siri / Apple Intelligence) also hide the static pill. */
-	BOOL at_top = r.origin.y > -32 && r.origin.y < 80 && fabs(CGRectGetMidX(r) - W / 2) < 80;
-	BOOL has_active_elem = container_has_active_elem(self);
-
-	if (not_hidden(self) && seen_alpha(self) > 0.1 && at_top &&
-	    (size.width > 127 || size.height > 38.5 || has_active_elem)) {
+	if (all_containers == nil) {
+		all_containers = [NSHashTable weakObjectsHashTable];
+	}
+	[all_containers addObject:self];
+	if (container_hides_pill(self)) {
 		[busy_islands addObject:self];
 	} else {
 		[busy_islands removeObject:self];
@@ -646,9 +817,9 @@ my_container_layout(UIView *self, SEL cmd)
 	if (size.width <= 0 || size.height <= 0) {
 		return;
 	}
-	if (self.backgroundColor == nil) {
-		self.backgroundColor = island_color();
-	}
+	/* r79: never paint a lower-down idle-sized lock-transition phantom container (or its content view) solid black */
+	BOOL ghost_lower = container_is_ghost_lower(self);
+	set_container_paint(self, ghost_lower ? [UIColor clearColor] : island_color());
 	self.layer.cornerCurve = kCACornerCurveContinuous;
 	self.layer.cornerRadius = MIN(size.width, size.height) / 2;
 	self.layer.masksToBounds = NO;
@@ -658,7 +829,6 @@ my_container_layout(UIView *self, SEL cmd)
 
 static IMP orig_lock_name, orig_lock_update, orig_lock_state, orig_lock_move;
 static __strong NSString *lock_asked, *lock_used;
-static char lock_state_key, lock_again_key;
 
 static id
 my_lock_name(id self, SEL cmd)
@@ -733,6 +903,14 @@ my_lock_state(UIView *self, SEL cmd, long long state, BOOL animated, double spee
 	    completion);
 
 	objc_setAssociatedObject(self, &lock_state_key, @(state), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+	if (state == 0 || state == 2) {
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 400 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			update_pill_visibility("padlock settled", CGSizeZero);
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+			update_pill_visibility("padlock settled late", CGSizeZero);
+		});
+	}
 
 	if (told < 8 && state > 0) {
 		told++;

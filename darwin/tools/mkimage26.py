@@ -392,12 +392,23 @@ def package_prefix():
     there as root, which iOS's /bin (df and ps) has not: without them every package Sileo downloaded stopped
     short of apt's archives ("Unable to fetch some archives"), as on 16.5.
     """
-    if os.environ.get('JB') == '0' or not os.path.isdir(JB):
+    if os.environ.get('JB') == '0':
         return
+    if not os.path.isdir(JB):
+        if os.environ.get('ALLOW_NO_JB') == '1':
+            print(f'mkimage26: ALLOW_NO_JB=1: skipping missing {JB}')
+            return
+        raise SystemExit(
+            f'mkimage26: missing package manager prefix at {JB} '
+            '(libsubstrate.dylib / Sileo.app / /bin/{chmod,cp,mkdir,mv,rm} would be silently omitted!). '
+            'Run components/tweaks/tools/mk-jb.sh first, or set JB=0 / ALLOW_NO_JB=1 explicitly.')
     import glob
 
     dst = os.path.join(WORK, 'jb')
     shutil.copytree(JB, dst, symlinks=True)
+    sub = os.path.join(dst, 'usr', 'lib', 'libsubstrate.dylib')
+    if not os.path.lexists(sub):
+        raise SystemExit(f'mkimage26: {sub} missing after copying /jb (ElleKit required by AppStore/redwood hooks)')
     apps = []
     for app in sorted(glob.glob(os.path.join(dst, 'Applications', '*.app'))):
         shutil.copytree(app, os.path.join(WORK, 'Applications', os.path.basename(app)), symlinks=True)

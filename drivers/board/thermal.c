@@ -269,7 +269,7 @@ static int poke;
 /* (2026-12-11, owner for the calls default kernel: "back to 80/70" -- 85/77 gave no gain in the bench; th_gtrip=850 th_gclear=770
  * still picks the 12-10 values) */
 /* (2026-12-18, local tuning) 82/74 C balanced guard: cooler than 85/77 while recovering cleanly without sticky 422 MHz lock; 100 C critical and hardware LMh intact. */
-static struct th_policy guard_policy = { 860, 790, 980 }; /* 2026-12-28: prevent 69-75C lock at guard 3-8 while wireless charging; 98C critical & LMh intact */
+static struct th_policy guard_policy = { 800, 730, 980 }; /* 2026-12-31 r76: step 1-2 gentle ramp at 80/73C to avoid 90.7C overshoot & prime-core lock; th_gtrip=/th_gclear= overrides */
 static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
 static bool guard_may_park, guard_parked;

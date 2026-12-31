@@ -184,8 +184,8 @@ OSDefineMetaClassAndStructors(MiniIOSurface, OSObject);
  */
 #define SURFACE_KEEP_FROM       (4u << 20)      /* bytes: smaller ones are not worth it */
 #define SURFACE_PAGEABLE_FROM   (256u << 10)    /* bytes: keep large pixel buffers out of KMA_DATA_SHARED */
-#define SURFACE_KEPT            8
-#define SURFACE_KEPT_MAX        (112u << 20)    /* cap kept pool byte budget so 120 Hz + camera coexist cleanly */
+#define SURFACE_KEPT            16
+#define SURFACE_KEPT_MAX        (224u << 20)    /* r79: 16 slots / 224 MiB so 4K video switches do not thrash allocator */
 #define SURFACE_CLEAR_MS        40              /* kept memory is cleared this long after, if the display's driver has not done it */
 #define SURFACE_CLEAR_CHUNK     (1u << 20)      /* 1 MiB L2-friendly zero+writeback slices */
 
@@ -199,6 +199,7 @@ static struct {
 static uint32_t         gSurfacesNotKept[2];    /* memory not kept: somebody else had it too; it put out a piece kept longer */
 static IOLock *         gSurfaceKeptLock;
 static thread_call_t    gSurfaceClearing;
+static volatile bool    gSurfacesNeedClear;     /* r79: lockless flag for non-blocking presenter poke */
 static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 /* boot-arg surf_clear=0: kept memory is given out as it is (to see what the clearing costs; a surface is then not all zeroes) */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
@@ -360,7 +361,26 @@ MiniIOSurfaceClearKept(void)
 		gSurfaceKept[i].busy = false;
 		gSurfaceKept[i].clear = cleared;
 	}
+	bool anyDirty = false;
+	for (unsigned i = 0; i < SURFACE_KEPT; i++) {
+		if (gSurfaceKept[i].memory != NULL && !gSurfaceKept[i].clear) {
+			anyDirty = true;
+			break;
+		}
+	}
+	__atomic_store_n(&gSurfacesNeedClear, anyDirty, __ATOMIC_RELEASE);
 	IOLockUnlock(gSurfaceKeptLock);
+}
+
+void
+MiniIOSurfacePokeClear(void)
+{
+	if (!gSurfaceClear || gSurfaceClearing == NULL) {
+		return;
+	}
+	if (__atomic_load_n(&gSurfacesNeedClear, __ATOMIC_ACQUIRE)) {
+		thread_call_enter(gSurfaceClearing);
+	}
 }
 
 extern "C" uint64_t
@@ -515,9 +535,9 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 			}
 		}
 		int pick = -1;
-		if (slot >= 0 && total + memory->getCapacity() <= SURFACE_KEPT_MAX && sameCount < 4u) {
+		if (slot >= 0 && total + memory->getCapacity() <= SURFACE_KEPT_MAX && sameCount < 10u) {
 			pick = slot;
-		} else if (oldestSame >= 0 && (sameCount >= 3u || total + memory->getCapacity() > SURFACE_KEPT_MAX)) {
+		} else if (oldestSame >= 0 && (sameCount >= 9u || total + memory->getCapacity() > SURFACE_KEPT_MAX)) {
 			pick = oldestSame;
 		} else if (oldest >= 0) {
 			pick = oldest;
@@ -533,6 +553,7 @@ surfaceMemoryBack(IOBufferMemoryDescriptor * memory, bool pageable)
 			gSurfaceKept[pick].pageable = pageable;
 			gSurfaceKept[pick].clear = gSurfaceKept[pick].busy = false;
 			gSurfaceKept[pick].since = mach_absolute_time();
+			__atomic_store_n(&gSurfacesNeedClear, true, __ATOMIC_RELEASE);
 			memory = NULL;
 		}
 		for (;;) {

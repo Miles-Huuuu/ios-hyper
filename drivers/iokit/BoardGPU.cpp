@@ -71,6 +71,9 @@ void hakios_gpu_submission_dropped(void);
 extern uint32_t gpu_log;
 bool hakios_gpu_done(uint32_t fence);
 uint32_t hakios_gpu_last(void);
+uint32_t hakios_gpu_last_on(uint32_t ring);
+bool hakios_gpu_rings(void);
+void hakios_gpu_next_ring(uint32_t ring);
 void hakios_gpu_worked(uint64_t * microseconds, uint32_t * submissions, uint32_t by[7]);
 void hakios_gpu_report(const char * why);
 bool hakios_gpu_recover(void);
@@ -481,12 +484,14 @@ gpuWaitList(const uint32_t * fences, unsigned count, uint64_t milliseconds)
 bool
 MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 {
-	uint32_t fence = surface->drawn;
 	bool done = true;
 
-	if (fence != 0 && gGPULock != NULL) {
+	if (gGPULock != NULL) {
 		IOLockLock(gGPULock);
-		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
+		uint32_t fence = surface->drawn;
+		if (fence != 0) {
+			done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
+		}
 		IOLockUnlock(gGPULock);
 	}
 	return done;
@@ -2088,6 +2093,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 		IOLockUnlock(gGPULock);
 		goto out;
 	}
+	hakios_gpu_next_ring(fYields ? 1 : 0);
 	request->fence = hakios_gpu_submit(addresses, words, count);
 	/*
 	 * The ring is full and the core is not reading it: it has stopped. With gpu_recover=1 it is
@@ -2098,6 +2104,7 @@ HakiosGPUUserClient::submit(struct msm_gem_submit * request)
 	if (request->fence == 0 && !gGPUReported) {
 		gpuStopped("the ring is full");
 		if (!gGPUReported) {
+			hakios_gpu_next_ring(fYields ? 1 : 0);
 			request->fence = hakios_gpu_submit(addresses, words, count);
 		}
 	}
@@ -2373,17 +2380,21 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		patience = (r.cpuPrep.op & MSM_PREP_NOSYNC) ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
 		{
 			struct gpu_buffer * b = buffer(r.cpuPrep.handle);
-			uint32_t fence = b != NULL ? b->fence : hakios_gpu_last();
+			uint32_t fences[2];
 			bool done;
 
-			if (b != NULL && b->surface != NULL && (int32_t)(b->surface->drawn - fence) > 0) {
-				fence = b->surface->drawn;
+			if (b == NULL) {
+				fences[0] = hakios_gpu_last_on(0);
+				fences[1] = hakios_gpu_last_on(1);
+			} else {
+				fences[0] = b->fence;
+				fences[1] = (b->surface != NULL && b->surface->drawn != b->fence) ? b->surface->drawn : 0;
 			}
-			done = gpuWait(fence, patience);
+			done = gpuWaitList(fences, 2, patience);
 			if (!done) {
 				ret = kIOReturnBusy;
 				if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
-					waitOver(&r.cpuPrep.timeout, fence);
+					waitOver(&r.cpuPrep.timeout, fences[1] != 0 ? fences[1] : fences[0]);
 				}
 			}
 		}
@@ -2397,7 +2408,14 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 		waitBegan = mach_absolute_time();
 		IOLockLock(gGPULock);
 		/* a fence that was never issued is never done: refuse it, so that waiting for it cannot make gpuWait() declare the GPU dead for every client */
-		if ((int32_t)(r.waitFence.fence - hakios_gpu_last()) > 0) {
+		if (hakios_gpu_rings()) {
+			uint32_t rlast = hakios_gpu_last_on(r.waitFence.fence & 1);
+			if (r.waitFence.fence != 0 && (rlast == 0 || (int32_t)(r.waitFence.fence - rlast) > 0)) {
+				IOLockUnlock(gGPULock);
+				ret = kIOReturnBadArgument;
+				break;
+			}
+		} else if ((int32_t)(r.waitFence.fence - hakios_gpu_last()) > 0) {
 			IOLockUnlock(gGPULock);
 			ret = kIOReturnBadArgument;
 			break;

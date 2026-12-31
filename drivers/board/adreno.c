@@ -287,6 +287,9 @@ void gen8_gpu_unmap(uint64_t address, uint64_t size);
 void gen8_gpu_to_memory(void *start, uint64_t size);
 bool gen8_gpu_done(uint32_t fence);
 uint32_t gen8_gpu_last(void);
+uint32_t gen8_gpu_last_on(uint32_t ring);
+bool gen8_gpu_rings(void);
+void gen8_gpu_next_ring(uint32_t ring);
 void gen8_gpu_worked(uint64_t *microseconds, uint32_t *submissions, uint32_t by[7]);
 uint32_t gen8_gpu_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
 void gen8_gpu_report(const char *why);
@@ -3672,6 +3675,32 @@ hakios_gpu_last(void)
 		return gen8_gpu_last();
 	}
 	return gpu_fence;
+}
+
+uint32_t
+hakios_gpu_last_on(uint32_t ring)
+{
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_last_on(ring);
+	}
+	return ring == 0 ? gpu_fence : 0;
+}
+
+bool
+hakios_gpu_rings(void)
+{
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		return gen8_gpu_rings();
+	}
+	return false;
+}
+
+void
+hakios_gpu_next_ring(uint32_t ring)
+{
+	if (hakios_board_has(HAKIOS_HAS_GPU_GEN8)) {
+		gen8_gpu_next_ring(ring);
+	}
 }
 
 /* The core is to write down what time it is: at one end of submission `fence`. */

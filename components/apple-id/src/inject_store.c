@@ -327,6 +327,43 @@ sink_send(const char *buf, int n)
 }
 
 static void
+appstore_diag_mirror(const char *msg, size_t n)
+{
+	static int dfd = -2;
+	static size_t written;
+	static pthread_mutex_t dlock = PTHREAD_MUTEX_INITIALIZER;
+
+	if (strcmp(who, "AppStore") != 0 || msg == NULL || n == 0) {
+		return;
+	}
+	pthread_mutex_lock(&dlock);
+	if (dfd == -2) {
+		dfd = open("/private/var/tmp/hakios-appstore-diag.log",
+		    O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+		if (dfd < 0) {
+			const char *home = getenv("HOME");
+			if (home != NULL && home[0] != '\0') {
+				char alt[512];
+				snprintf(alt, sizeof(alt), "%s/Library/Caches/hakios-appstore-diag.log", home);
+				dfd = open(alt, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+			}
+		}
+		written = 0;
+	}
+	if (dfd >= 0 && written < 65536u) {
+		size_t take = n;
+		if (written + take > 65536u) {
+			take = 65536u - written;
+		}
+		ssize_t w = write(dfd, msg, take);
+		if (w > 0) {
+			written += (size_t)w;
+		}
+	}
+	pthread_mutex_unlock(&dlock);
+}
+
+static void
 say(const char *format, ...)
 {
 	static int console = -2;
@@ -362,12 +399,14 @@ say(const char *format, ...)
 			n = sizeof(named) - 1;
 		}
 		write(console >= 0 ? console : 2, named, (size_t)n);
+		appstore_diag_mirror(named, (size_t)n);
 		if (strstr(named, "error") || strstr(named, "COMPLETED") || strstr(named, "ccount")) {
 			sink_send(named, n);
 		}
 		return;
 	}
 	write(console >= 0 ? console : 2, line, (size_t)n);
+	appstore_diag_mirror(line, (size_t)n);
 	if (strstr(line, "error") || strstr(line, "COMPLETED") || strstr(line, "ccount")) {
 		sink_send(line, n);
 	}
@@ -5137,32 +5176,36 @@ static IMP old_restricted_region;
  * still works. /var is kept across runs (var_store=1) and is writable over SSH, so a question now costs
  * writing a line, killing the application and opening it again -- seconds, inside one boot.
  */
+static char knob_text[2048];
+static size_t knob_length;
+static pthread_once_t knob_once = PTHREAD_ONCE_INIT;
+
+static void
+knob_load_once(void)
+{
+	int fd = open("/var/hakios-store.conf", O_RDONLY);
+	ssize_t got = fd >= 0 ? read(fd, knob_text, sizeof(knob_text) - 1) : -1;
+
+	if (fd >= 0) {
+		close(fd);
+	}
+	knob_length = got > 0 ? (size_t)got : 0;
+	knob_text[knob_length] = 0;
+	for (size_t i = 0; i < knob_length; i++) {
+		if (knob_text[i] == '\n' || knob_text[i] == '\r' || knob_text[i] == '#') {
+			knob_text[i] = 0;
+		}
+	}
+}
+
 static const char *
 knob(const char *name)
 {
-	static char text[2048];
-	static size_t length;
-	static bool read_already;
 	size_t want = strlen(name);
 
-	if (!read_already) {
-		int fd = open("/var/hakios-store.conf", O_RDONLY);
-		ssize_t got = fd >= 0 ? read(fd, text, sizeof(text) - 1) : -1;
-
-		read_already = true;
-		if (fd >= 0) {
-			close(fd);
-		}
-		length = got > 0 ? (size_t)got : 0;
-		text[length] = 0;
-		for (size_t i = 0; i < length; i++) {
-			if (text[i] == '\n' || text[i] == '\r' || text[i] == '#') {
-				text[i] = 0;
-			}
-		}
-	}
-	for (size_t i = 0; i < length;) {
-		const char *line = text + i;
+	pthread_once(&knob_once, knob_load_once);
+	for (size_t i = 0; i < knob_length;) {
+		const char *line = knob_text + i;
 		size_t n = strlen(line);
 
 		if (n > want && strncmp(line, name, want) == 0 && line[want] == '=') {
@@ -7121,56 +7164,31 @@ new_look_up3(mach_port_t bp, const char *name, mach_port_t *sp, pid_t pid, const
 	return old_look_up3(bp, name, sp, pid, instance, flags);
 }
 
-extern kern_return_t bootstrap_look_up3(mach_port_t bp, const char *name, mach_port_t *sp, pid_t pid,
-    const unsigned char *instance, uint64_t flags);
-
-static kern_return_t
-ip_look_up3(mach_port_t bp, const char *name, mach_port_t *sp, pid_t pid, const unsigned char *instance,
-    uint64_t flags)
-{
-	static int told;
-	const char *on = knob("HAKIOS_NO_FAIRPLAYD");
-
-	if (!in_look_up3 && on != NULL && *on != '0' && is_fairplayd_service(name)) {
-		in_look_up3 = true;
-		if (told < 30) {
-			told++;
-			say("hakios: store(%s): interpose lookup of %s REFUSED (fairplayd never answers here)\n",
-			    who_i_am(), name);
-		}
-		in_look_up3 = false;
-		if (sp != NULL) {
-			*sp = MACH_PORT_NULL;
-		}
-		return 1102;    /* BOOTSTRAP_UNKNOWN_SERVICE */
-	}
-	return bootstrap_look_up3(bp, name, sp, pid, instance, flags);
-}
-
-__attribute__((used)) static const struct {
-	const void *replacement;
-	const void *replacee;
-} _interpose_look_up3 __attribute__((section("__DATA,__interpose"))) = {
-	(const void *)(uintptr_t)ip_look_up3, (const void *)(uintptr_t)bootstrap_look_up3
-};
-
 static void
 hook_no_fairplayd(void)
 {
 	const char *on = knob("HAKIOS_NO_FAIRPLAYD");
 	MSHookFunction_t hook = substrate_hook();
-	void *target = dlsym(RTLD_DEFAULT, "bootstrap_look_up3");
+	/* Resolve libxpc's real bootstrap_look_up3 (RTLD_NEXT first, fallback RTLD_DEFAULT).
+	 * NEVER attach __DATA,__interpose on bootstrap_look_up3 here: on dyld4, dlsym(RTLD_DEFAULT)
+	 * returns our own interposer instead of libxpc.dylib, causing MSHookFunction to miss internal
+	 * libxpc bl calls from bootstrap_look_up()/bootstrap_look_up2() -> permanent fairplayd hang. */
+	void *target = dlsym(RTLD_NEXT, "bootstrap_look_up3");
+	if (target == NULL) {
+		target = dlsym(RTLD_DEFAULT, "bootstrap_look_up3");
+	}
 
 	if (on == NULL || *on == '0') {
 		return;
 	}
 	if (hook == NULL || target == NULL) {
-		say("hakios: store: NO_FAIRPLAYD: interpose active (%s)\n", hook == NULL ? "no substrate" : "no bootstrap_look_up3");
+		say("hakios: store(%s): NO_FAIRPLAYD skipped (%s)\n", who_i_am(),
+		    hook == NULL ? "no substrate" : "no bootstrap_look_up3");
 		return;
 	}
 	hook(target, (void *)new_look_up3, (void **)&old_look_up3);
-	say("hakios: store(%s): fairplayd's services will be refused (bootstrap_look_up3 at %p)\n", who_i_am(),
-	    target);
+	say("hakios: store(%s): fairplayd's services will be refused (libxpc bootstrap_look_up3 at %p)\n",
+	    who_i_am(), target);
 }
 
 static void
@@ -10136,8 +10154,10 @@ hakios_store_init(void)
 		    kCFStringEncodingUTF8);
 		who = name;
 		ssv_anisette = (ssv_anisette_fn)dlsym(RTLD_DEFAULT, "SSVAnisetteAddHeadersToURLRequest");
-		say("hakios: store(%s): ours is in, storefront to answer with is %s, anisette primitive %s%s\n",
+		say("hakios: store(%s): ours is in, storefront to answer with is %s, anisette primitive %s, kill_jpd=%s no_fpd=%s%s\n",
 		    name, wanted != NULL ? wanted : STOREFRONT, ssv_anisette != NULL ? "found" : "NOT found",
+		    knob("HAKIOS_KILL_JETPACKD") ? knob("HAKIOS_KILL_JETPACKD") : "unset",
+		    knob("HAKIOS_NO_FAIRPLAYD") ? knob("HAKIOS_NO_FAIRPLAYD") : "unset",
 		    watch_only ? ", AND NOTHING IS REPLACED (HAKIOS_NO_HOOKS)" : "");
 		if (!watch_only && storefront != NULL && CFStringHasPrefix(storefront, CFSTR("143465-19,")) &&
 		    strcmp(name, "AppStore") == 0) {

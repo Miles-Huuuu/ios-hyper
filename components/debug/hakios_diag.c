@@ -495,6 +495,16 @@ dump_fp_sysctls(FILE *out, char *last_gfus, size_t last_cap)
 			snprintf(last_gfus, last_cap, "%s", summary);
 		}
 	}
+	char stages[512] = {0};
+	sz = sizeof(stages) - 1;
+	if (sysctlbyname("kern.hakios.gfus_stages", stages, &sz, NULL, 0) == 0 && stages[0]) {
+		fprintf(out, "  gfus_stages: %s\n", stages);
+	}
+	char stage_cb[512] = {0};
+	sz = sizeof(stage_cb) - 1;
+	if (sysctlbyname("kern.hakios.gfus_stage_cb", stage_cb, &sz, NULL, 0) == 0 && stage_cb[0]) {
+		fprintf(out, "  gfus_stage_cb: %s\n", stage_cb);
+	}
 
 	sz = 0;
 	if (sysctlbyname("kern.hakios.gfus_log", NULL, &sz, NULL, 0) == 0 && sz > 1) {
@@ -516,6 +526,141 @@ dump_fp_sysctls(FILE *out, char *last_gfus, size_t last_cap)
 	} else {
 		fprintf(out, "  (kern.hakios.gfus_log unavailable or empty)\n");
 	}
+}
+
+static void
+dump_file_tail(FILE *out, const char *label, const char *path, size_t max_lines)
+{
+	FILE *fp = fopen(path, "r");
+	if (!fp) {
+		fprintf(out, "  %s (%s): not present\n", label, path);
+		return;
+	}
+	fseek(fp, 0, SEEK_END);
+	long flen = ftell(fp);
+	if (flen <= 0) {
+		fclose(fp);
+		fprintf(out, "  %s (%s): empty (0 bytes)\n", label, path);
+		return;
+	}
+	size_t read_sz = (size_t)(flen > 65536 ? 65536 : flen);
+	fseek(fp, flen - (long)read_sz, SEEK_SET);
+	char *buf = malloc(read_sz + 1);
+	if (!buf) {
+		fclose(fp);
+		return;
+	}
+	size_t got = fread(buf, 1, read_sz, fp);
+	fclose(fp);
+	buf[got] = '\0';
+
+	/* Count lines and locate tail start */
+	size_t total = 0;
+	for (size_t i = 0; i < got; i++) {
+		if (buf[i] == '\n') total++;
+	}
+	const char *start = buf;
+	if (total > max_lines) {
+		size_t skip = total - max_lines;
+		for (size_t i = 0; i < got && skip > 0; i++) {
+			if (buf[i] == '\n') {
+				skip--;
+				start = buf + i + 1;
+			}
+		}
+	}
+	fprintf(out, "-- %s (%s, %ld bytes, last <=%zu lines) --\n", label, path, flen, max_lines);
+	fprintf(out, "%s", start);
+	if (got > 0 && buf[got - 1] != '\n') {
+		fputc('\n', out);
+	}
+	free(buf);
+}
+
+static void
+dump_store_and_hw_summary(FILE *out)
+{
+	char sbuf[512];
+	size_t sz;
+
+	fprintf(out, "[4. App Store / sapd / Cache / Iris4]\n");
+	memset(sbuf, 0, sizeof(sbuf));
+	sz = sizeof(sbuf) - 1;
+	if (sysctlbyname("kern.hakios.iris_summary", sbuf, &sz, NULL, 0) == 0 && sbuf[0]) {
+		fprintf(out, "  iris_summary: %s\n", sbuf);
+	}
+	memset(sbuf, 0, sizeof(sbuf));
+	sz = sizeof(sbuf) - 1;
+	if (sysctlbyname("kern.ramfs_rcache_stats", sbuf, &sz, NULL, 0) == 0 && sbuf[0]) {
+		fprintf(out, "  ramfs_rcache: %s\n", sbuf);
+	}
+	dump_file_tail(out, "appstore-diag", "/private/var/tmp/hakios-appstore-diag.log", 80);
+	dump_file_tail(out, "sapd.log", "/var/sapd.log", 60);
+	fprintf(out, "\n");
+}
+
+static void
+dump_full_telemetry_header(FILE *out)
+{
+	char sbuf[512];
+	size_t sz;
+	uint64_t u64 = 0;
+	uint32_t u32 = 0;
+
+	fprintf(out, "-- Persistent Kernel Telemetry Snapshot (survives boot_log ring wrap) --\n");
+	static const char *const str_keys[] = {
+		"kern.hakios.iris_summary",
+		"kern.hakios.gfus_summary",
+		"kern.hakios.gfus_stages",
+		"kern.hakios.gfus_stage_cb",
+		"kern.ramfs_rcache_stats",
+	};
+	for (size_t i = 0; i < sizeof(str_keys) / sizeof(str_keys[0]); i++) {
+		memset(sbuf, 0, sizeof(sbuf));
+		sz = sizeof(sbuf) - 1u;
+		if (sysctlbyname(str_keys[i], sbuf, &sz, NULL, 0) == 0 && sbuf[0]) {
+			fprintf(out, "  %s: %s\n", str_keys[i], sbuf);
+		} else {
+			fprintf(out, "  %s: (unavailable)\n", str_keys[i]);
+		}
+	}
+	uint64_t reqs = 0, bytes = 0, wait_us = 0, inflight = 0, errs = 0;
+	sz = sizeof(u64); if (sysctlbyname("kern.hakios.ufs_native_requests", &u64, &sz, NULL, 0) == 0) reqs = u64;
+	sz = sizeof(u64); if (sysctlbyname("kern.hakios.ufs_native_bytes", &u64, &sz, NULL, 0) == 0) bytes = u64;
+	sz = sizeof(u64); if (sysctlbyname("kern.hakios.ufs_native_wait_us", &u64, &sz, NULL, 0) == 0) wait_us = u64;
+	sz = sizeof(u64); if (sysctlbyname("kern.hakios.ufs_native_most_in_flight", &u64, &sz, NULL, 0) == 0) inflight = u64;
+	sz = sizeof(u64); if (sysctlbyname("kern.hakios.ufs_native_errors", &u64, &sz, NULL, 0) == 0) errs = u64;
+	sz = sizeof(u32); (void)sysctlbyname("kern.hakios.gpu_dropped", &u32, &sz, NULL, 0);
+	fprintf(out, "  ufs_native: reqs=%llu bytes=%llu (%.1f MB) wait_us=%llu (avg %llu us) max_inflight=%llu errs=%llu | gpu_dropped=%u\n",
+	    (unsigned long long)reqs, (unsigned long long)bytes, (double)bytes / (1024.0 * 1024.0),
+	    (unsigned long long)wait_us, reqs > 0 ? (unsigned long long)(wait_us / reqs) : 0ULL,
+	    (unsigned long long)inflight, (unsigned long long)errs, u32);
+	/* Append tail of persistent kern.hakios.gfus_log (<=40 lines) so early FP probe details survive long uptimes */
+	sz = 0;
+	if (sysctlbyname("kern.hakios.gfus_log", NULL, &sz, NULL, 0) == 0 && sz > 1u) {
+		char *gbuf = calloc(1, sz + 16u);
+		if (gbuf != NULL) {
+			size_t got = sz + 15u;
+			if (sysctlbyname("kern.hakios.gfus_log", gbuf, &got, NULL, 0) == 0 && gbuf[0]) {
+				size_t len = strlen(gbuf);
+				size_t lines = 0;
+				const char *p = gbuf + len;
+				while (p > gbuf) {
+					p--;
+					if (*p == '\n' && ++lines > 40u) {
+						p++;
+						break;
+					}
+				}
+				fprintf(out, "-- persistent kern.hakios.gfus_log (tail <=40 lines of %zu B) --\n%s", len, p);
+				if (len > 0 && gbuf[len - 1u] != '\n') {
+					fputc('\n', out);
+				}
+			}
+			free(gbuf);
+		}
+	}
+	fprintf(out, "-- end telemetry snapshot --\n");
 }
 
 static void
@@ -615,6 +760,7 @@ main(int argc, char **argv)
 			char ts[64];
 			strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_now);
 			printf("=== Hyper-IOS Full Boot Log (%s) ===\n", ts);
+			dump_full_telemetry_header(stdout);
 		}
 		dump_full_boot_log(stdout, raw);
 		return 0;
@@ -686,6 +832,7 @@ main(int argc, char **argv)
 		printf("-- dmesg --\n");
 		print_matching_lines(stdout, dmesg, net_pats, 6, 25, NULL, 0);
 		printf("\n");
+		dump_store_and_hw_summary(stdout);
 	}
 
 	if (to_console) {

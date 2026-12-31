@@ -449,6 +449,18 @@ static int32_t qtee8_scb_res;
 static uint32_t qtee8_gf_ver_err = 0xffffffffu;
 static uint32_t qtee8_gf_spi_err = 0xffffffffu;
 static uint32_t qtee8_gf_spi_val;
+static int32_t qtee8_gf_bi2_r = -9999, qtee8_gf_sdi_r = -9999, qtee8_gf_det_r = -9999;
+static int32_t qtee8_gf_usi_r = -9999, qtee8_gf_detp_r = -9999;
+static uint32_t qtee8_gf_bi2_e = 0xffffffffu, qtee8_gf_sdi_e = 0xffffffffu, qtee8_gf_det_e = 0xffffffffu;
+static uint32_t qtee8_gf_usi_e = 0xffffffffu, qtee8_gf_detp_e = 0xffffffffu;
+static uint32_t qtee8_gf_det_w28, qtee8_gf_usi_w28, qtee8_gf_detp_w28, qtee8_gf_usi_w90;
+static uint32_t qtee8_gf_sdi_cb, qtee8_gf_det_cb, qtee8_gf_usi_cb, qtee8_gf_detp_cb, qtee8_gf_spi_cb;
+static uint32_t qtee8_gf_sdi_ee, qtee8_gf_usi_ee, qtee8_gf_spi_ee;
+static uint32_t qtee8_gf_sdi_r3, qtee8_gf_usi_r3, qtee8_gf_spi_r3;
+static uint32_t qtee8_gf_sdi_fsd, qtee8_gf_usi_fsd, qtee8_gf_spi_fsd;
+static uint32_t qtee8_gf_sdi_gpd, qtee8_gf_usi_gpd, qtee8_gf_spi_gpd;
+static char qtee8_gfus_stages[320] = "pending";
+static char qtee8_gfus_stage_cb[320] = "pending";
 static struct qtee8_dyn_region qtee8_gf_cmd_rgn;
 
 SYSCTL_DECL(_kern_hakios);
@@ -476,6 +488,10 @@ SYSCTL_QUAD(_kern_hakios, OID_AUTO, qtee_gpfs_blocked, CTLFLAG_RD | CTLFLAG_LOCK
     &qtee8_stats.gpfs_blocked, "QTEE GPFS listener calls hard-blocked (Stage 2b)");
 SYSCTL_STRING(_kern_hakios, OID_AUTO, gfus_summary, CTLFLAG_RD | CTLFLAG_LOCKED,
     qtee8_gfus_summary, sizeof(qtee8_gfus_summary), "Latest gfus_v1 probe summary");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, gfus_stages, CTLFLAG_RD | CTLFLAG_LOCKED,
+    qtee8_gfus_stages, sizeof(qtee8_gfus_stages), "Latest gfus_v1 multi-stage command telemetry");
+SYSCTL_STRING(_kern_hakios, OID_AUTO, gfus_stage_cb, CTLFLAG_RD | CTLFLAG_LOCKED,
+    qtee8_gfus_stage_cb, sizeof(qtee8_gfus_stage_cb), "Per-stage gfus_v1 callback and blocked-listener telemetry");
 
 static int
 sysctl_gfus_log SYSCTL_HANDLER_ARGS
@@ -1437,6 +1453,8 @@ qtee8_probe_gfus_ro_cmds_locked(struct qtee8_dyn_region *r, uint32_t app_obj, ui
 		const uint32_t ilen = 0x100u;
 		qtee8_gf_cmd_encode(cmd, ilen, GF_TARGET_BASE, 2u);
 		int ir = qtee8_send_gf_cmd_locked(app_obj, arch_type, cmd, ilen, &env_err, &cmd_err);
+		qtee8_gf_bi2_r = ir;
+		qtee8_gf_bi2_e = cmd_err;
 		hakios_say("qtee8: gfus baseInit(1000/2 len=%#x) res=%d env_err=%u cmd_err=%u r3=%#x cb=%u\n",
 		    ilen, ir, env_err, cmd_err, qtee8_rd_u32(cmd + 0x0c), qtee8_last_cb_iters);
 		if (ir == 0) {
@@ -1466,7 +1484,15 @@ qtee8_probe_gfus_ro_cmds_locked(struct qtee8_dyn_region *r, uint32_t app_obj, ui
 		}
 		qtee8_gf_cmd_encode(cmd, GF_SENSOR_INIT_SIZE, GF_TARGET_SENSOR, GF_CMD_SENSOR_INIT);
 		qtee8_wr_u64(cmd + 0x20u, (uint64_t)sec);
+		uint64_t fs0 = qtee8_stats.fs_blocked, gp0 = qtee8_stats.gpfs_blocked;
 		int di_r = qtee8_send_gf_cmd_locked(app_obj, arch_type, cmd, GF_SENSOR_INIT_SIZE, &env_err, &cmd_err);
+		qtee8_gf_sdi_r = di_r;
+		qtee8_gf_sdi_e = cmd_err;
+		qtee8_gf_sdi_cb = qtee8_last_cb_iters;
+		qtee8_gf_sdi_ee = env_err;
+		qtee8_gf_sdi_r3 = qtee8_rd_u32(cmd + 0x0cu);
+		qtee8_gf_sdi_fsd = (uint32_t)(qtee8_stats.fs_blocked - fs0);
+		qtee8_gf_sdi_gpd = (uint32_t)(qtee8_stats.gpfs_blocked - gp0);
 		hakios_say("qtee8: gfus sensorDetInit(1002/0 len=%#x sec=%llu) res=%d env_err=%u cmd_err=%u r3=%#x cb=%u\n",
 		    GF_SENSOR_INIT_SIZE, (unsigned long long)sec, di_r, env_err, cmd_err,
 		    qtee8_rd_u32(cmd + 0x0cu), qtee8_last_cb_iters);
@@ -1487,6 +1513,10 @@ qtee8_probe_gfus_ro_cmds_locked(struct qtee8_dyn_region *r, uint32_t app_obj, ui
 	{
 		qtee8_gf_cmd_encode(cmd, GF_SENSOR_DETECT_SIZE, GF_TARGET_SENSOR, GF_CMD_SENSOR_DETECT);
 		int det_r = qtee8_send_gf_cmd_locked(app_obj, arch_type, cmd, GF_SENSOR_DETECT_SIZE, &env_err, &cmd_err);
+		qtee8_gf_det_r = det_r;
+		qtee8_gf_det_e = cmd_err;
+		qtee8_gf_det_cb = qtee8_last_cb_iters;
+		qtee8_gf_det_w28 = det_r == 0 ? qtee8_rd_u32(cmd + 0x28u) : 0u;
 		hakios_say("qtee8: gfus sensorDetect(1002/1 len=%#x) res=%d env_err=%u cmd_err=%u r3=%#x cb=%u\n",
 		    GF_SENSOR_DETECT_SIZE, det_r, env_err, cmd_err, qtee8_rd_u32(cmd + 0x0cu), qtee8_last_cb_iters);
 		if (det_r == 0) {
@@ -1504,11 +1534,21 @@ qtee8_probe_gfus_ro_cmds_locked(struct qtee8_dyn_region *r, uint32_t app_obj, ui
 	}
 	{
 		qtee8_gf_cmd_encode(cmd, GF_US_SENSOR_INIT_SIZE, GF_TARGET_SENSOR, GF_CMD_US_SENSOR_INIT);
-		/* Verified from libgf_hal.so CustomizedSensor::CustomizedSensor (0x3db00 -> 0x1aafc)
-		 * + setInitCmd (0x3dca4) + UsSensor::init (0x60a5c): board name at +0xc0, flag 1 at +0x100. */
+		/* r79: gfus_v1.b01 static disassembly (0x1b6dc -> 0x1ed64 -> 0x1eddc: cbz w19, 0x1ede8; 1ede0: mov w21, #0x3ec)
+		 * proved +0x100 is screen_id and popsicle ultrasonic sensor requires screen_id=0 (passing 1 directly returned 0x3ec). */
 		memcpy(cmd + 0xc0u, "popsicle", 8u);
-		cmd[0x100u] = 1u;
+		cmd[0x100u] = 0u;
+		uint64_t fs0 = qtee8_stats.fs_blocked, gp0 = qtee8_stats.gpfs_blocked;
 		int usi_r = qtee8_send_gf_cmd_locked(app_obj, arch_type, cmd, GF_US_SENSOR_INIT_SIZE, &env_err, &cmd_err);
+		qtee8_gf_usi_r = usi_r;
+		qtee8_gf_usi_e = cmd_err;
+		qtee8_gf_usi_cb = qtee8_last_cb_iters;
+		qtee8_gf_usi_ee = env_err;
+		qtee8_gf_usi_r3 = qtee8_rd_u32(cmd + 0x0cu);
+		qtee8_gf_usi_fsd = (uint32_t)(qtee8_stats.fs_blocked - fs0);
+		qtee8_gf_usi_gpd = (uint32_t)(qtee8_stats.gpfs_blocked - gp0);
+		qtee8_gf_usi_w28 = usi_r == 0 ? qtee8_rd_u32(cmd + 0x28u) : 0u;
+		qtee8_gf_usi_w90 = usi_r == 0 ? qtee8_rd_u32(cmd + 0x90u) : 0u;
 		hakios_say("qtee8: gfus usSensorInit(1002/2 len=%#x) res=%d env_err=%u cmd_err=%u r3=%#x cb=%u\n",
 		    GF_US_SENSOR_INIT_SIZE, usi_r, env_err, cmd_err, qtee8_rd_u32(cmd + 0x0cu), qtee8_last_cb_iters);
 		if (usi_r == 0) {
@@ -1535,6 +1575,10 @@ qtee8_probe_gfus_ro_cmds_locked(struct qtee8_dyn_region *r, uint32_t app_obj, ui
 		{
 			qtee8_gf_cmd_encode(cmd, GF_SENSOR_DETECT_SIZE, GF_TARGET_SENSOR, GF_CMD_SENSOR_DETECT);
 			int dp_r = qtee8_send_gf_cmd_locked(app_obj, arch_type, cmd, GF_SENSOR_DETECT_SIZE, &env_err, &cmd_err);
+			qtee8_gf_detp_r = dp_r;
+			qtee8_gf_detp_e = cmd_err;
+			qtee8_gf_detp_cb = qtee8_last_cb_iters;
+			qtee8_gf_detp_w28 = dp_r == 0 ? qtee8_rd_u32(cmd + 0x28u) : 0u;
 			hakios_say("qtee8: gfus sensorDetect_post(1002/1) res=%d env_err=%u cmd_err=%u r3=%#x cb=%u\n",
 			    dp_r, env_err, cmd_err, qtee8_rd_u32(cmd + 0x0cu), qtee8_last_cb_iters);
 			if (dp_r == 0) {
@@ -1553,26 +1597,35 @@ qtee8_probe_gfus_ro_cmds_locked(struct qtee8_dyn_region *r, uint32_t app_obj, ui
 		}
 	}
 	qtee8_gf_cmd_encode(cmd, GF_SPI_TEST_SIZE, GF_TARGET_TEST, GF_CMD_SPI_TEST);
-	if (qtee8_send_gf_cmd_locked(app_obj, arch_type, cmd, GF_SPI_TEST_SIZE, &env_err, &cmd_err) == 0) {
-		qtee8_gf_spi_res = 0;
-		qtee8_gf_spi_err = cmd_err;
-		qtee8_gf_spi_val = qtee8_gf_spi_test_result(cmd, GF_SPI_TEST_SIZE);
-		hakios_say("qtee8: gfus spiTest(1003/3) env_err=%u cmd_err=%u r3=%#x val=%#x cb=%u (exp chip_id=0x20a, dev_id=2 960kHz)\n",
-		    env_err, cmd_err, qtee8_rd_u32(cmd + 0x0c), qtee8_gf_spi_val, qtee8_last_cb_iters);
-		hakios_say("qtee8: gfus spi_raw: +0c=%#x +10=%#x +14=%#x +18=%#x +1c=%#x +20=%#x +24=%#x\n",
-		    qtee8_rd_u32(cmd + 0x0cu), qtee8_rd_u32(cmd + 0x10u), qtee8_rd_u32(cmd + 0x14u),
-		    qtee8_rd_u32(cmd + 0x18u), qtee8_rd_u32(cmd + 0x1cu), qtee8_rd_u32(cmd + 0x20u),
-		    qtee8_rd_u32(cmd + 0x24u));
-		for (size_t off = 0, nz = 0; off + 4u <= GF_SPI_TEST_SIZE && nz < 12; off += 4u) {
-			uint32_t v = qtee8_rd_u32(cmd + off);
-			if (v != 0 && off != 0x04u && off != 0x08u) {
-				hakios_say("qtee8: gfus spi_nz[+%#zx]=%#x\n", off, v);
-				nz++;
+	{
+		uint64_t fs0 = qtee8_stats.fs_blocked, gp0 = qtee8_stats.gpfs_blocked;
+		int spi_r = qtee8_send_gf_cmd_locked(app_obj, arch_type, cmd, GF_SPI_TEST_SIZE, &env_err, &cmd_err);
+		qtee8_gf_spi_cb = qtee8_last_cb_iters;
+		qtee8_gf_spi_ee = env_err;
+		qtee8_gf_spi_r3 = qtee8_rd_u32(cmd + 0x0cu);
+		qtee8_gf_spi_fsd = (uint32_t)(qtee8_stats.fs_blocked - fs0);
+		qtee8_gf_spi_gpd = (uint32_t)(qtee8_stats.gpfs_blocked - gp0);
+		if (spi_r == 0) {
+			qtee8_gf_spi_res = 0;
+			qtee8_gf_spi_err = cmd_err;
+			qtee8_gf_spi_val = qtee8_gf_spi_test_result(cmd, GF_SPI_TEST_SIZE);
+			hakios_say("qtee8: gfus spiTest(1003/3) env_err=%u cmd_err=%u r3=%#x val=%#x cb=%u (exp chip_id=0x20a, dev_id=2 960kHz)\n",
+			    env_err, cmd_err, qtee8_rd_u32(cmd + 0x0c), qtee8_gf_spi_val, qtee8_last_cb_iters);
+			hakios_say("qtee8: gfus spi_raw: +0c=%#x +10=%#x +14=%#x +18=%#x +1c=%#x +20=%#x +24=%#x\n",
+			    qtee8_rd_u32(cmd + 0x0cu), qtee8_rd_u32(cmd + 0x10u), qtee8_rd_u32(cmd + 0x14u),
+			    qtee8_rd_u32(cmd + 0x18u), qtee8_rd_u32(cmd + 0x1cu), qtee8_rd_u32(cmd + 0x20u),
+			    qtee8_rd_u32(cmd + 0x24u));
+			for (size_t off = 0, nz = 0; off + 4u <= GF_SPI_TEST_SIZE && nz < 12; off += 4u) {
+				uint32_t v = qtee8_rd_u32(cmd + off);
+				if (v != 0 && off != 0x04u && off != 0x08u) {
+					hakios_say("qtee8: gfus spi_nz[+%#zx]=%#x\n", off, v);
+					nz++;
+				}
 			}
+		} else {
+			qtee8_gf_spi_res = -1;
+			qtee8_gf_spi_err = cmd_err;
 		}
-	} else {
-		qtee8_gf_spi_res = -1;
-		qtee8_gf_spi_err = cmd_err;
 	}
 
 	if (qtee8_gf_spi_res != 0) {
@@ -2476,11 +2529,31 @@ qtee8_probe_thread(void *arg __unused, wait_result_t wr __unused)
 	    qtee8_fa_r0, qtee8_fa_r1, qtee8_fal_load, qtee8_fal_get,
 	    qtee8_ucb_h, qtee8_ucb_op, qtee8_last_cb_h, qtee8_last_cb_op, qtee8_last_cb_res,
 	    qtee8_gf_ld_mask, qtee8_gf_sk_mask, qtee8_l1_open, qtee8_l1_get, qtee8_l1_buf);
+	snprintf(qtee8_gfus_stages, sizeof(qtee8_gfus_stages),
+	    "ver=%d/%#x bi2=%d/%#x sdi=%d/%#x det=%d/%#x/w28=%#x usi=%d/%#x/w28=%#x/w90=%#x detp=%d/%#x/w28=%#x spi=%d/%#x/val=%#x tap=%d/%#x",
+	    qtee8_gf_ver_res, qtee8_gf_ver_err,
+	    qtee8_gf_bi2_r, qtee8_gf_bi2_e,
+	    qtee8_gf_sdi_r, qtee8_gf_sdi_e,
+	    qtee8_gf_det_r, qtee8_gf_det_e, qtee8_gf_det_w28,
+	    qtee8_gf_usi_r, qtee8_gf_usi_e, qtee8_gf_usi_w28, qtee8_gf_usi_w90,
+	    qtee8_gf_detp_r, qtee8_gf_detp_e, qtee8_gf_detp_w28,
+	    qtee8_gf_spi_res, qtee8_gf_spi_err, qtee8_gf_spi_val,
+	    qtee8_gf_start_res, qtee8_gf_start_err);
+	snprintf(qtee8_gfus_stage_cb, sizeof(qtee8_gfus_stage_cb),
+	    "sdi=cb%u/ee%u/r3=%#x/fs%u/gp%u det=cb%u usi=cb%u/ee%u/r3=%#x/fs%u/gp%u detp=cb%u spi=cb%u/ee%u/r3=%#x/fs%u/gp%u tap=cb%u vdd=%d/%d",
+	    qtee8_gf_sdi_cb, qtee8_gf_sdi_ee, qtee8_gf_sdi_r3, qtee8_gf_sdi_fsd, qtee8_gf_sdi_gpd,
+	    qtee8_gf_det_cb,
+	    qtee8_gf_usi_cb, qtee8_gf_usi_ee, qtee8_gf_usi_r3, qtee8_gf_usi_fsd, qtee8_gf_usi_gpd,
+	    qtee8_gf_detp_cb,
+	    qtee8_gf_spi_cb, qtee8_gf_spi_ee, qtee8_gf_spi_r3, qtee8_gf_spi_fsd, qtee8_gf_spi_gpd,
+	    qtee8_gf_start_cb, qtee8_fp_vdd33_opt, qtee8_fp_vdd18_opt);
 	lck_mtx_unlock(&qtee8_lock);
-	/* Repeat short summary + detail every 30 s so both survive 3 MB console ring and syslog line limits. */
+	/* Repeat short summary + detail + stages + stage_cb every 30 s so all survive 3 MB console ring and syslog line limits. */
 	for (unsigned i = 0; i < 16u; i++) {
 		hakios_say("qtee8: gfus_summary[%u]: %s\n", i, qtee8_gfus_summary);
 		hakios_say("qtee8: gfus_detail[%u]: %s\n", i, qtee8_gfus_detail);
+		hakios_say("qtee8: gfus_stages[%u]: %s\n", i, qtee8_gfus_stages);
+		hakios_say("qtee8: gfus_stage_cb[%u]: %s\n", i, qtee8_gfus_stage_cb);
 		IOSleep(30000);
 	}
 	thread_terminate(current_thread());

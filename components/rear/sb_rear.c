@@ -14,6 +14,7 @@
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <objc/message.h>
@@ -40,10 +41,11 @@
 #define RESPRING_CC_BNDL "/hakios/lib/ControlCenter/Bundles/RespringModule.bundle"
 #define SHOT_NOTIFY_NAME "com.hakios.action.screenshot"
 #define REAR_STYLE_FILE  "/var/mobile/Library/Preferences/com.ioshyper.rear.style"
-#define REAR_FRONTAPP_FILE "/var/mobile/Library/Caches/com.ioshyper.rear.frontapp"
+#define REAR_FRONTAPP_FILE "/var/mobile/Library/Preferences/com.ioshyper.rear.frontapp"
+#define REAR_FRONTAPP_TMP  "/var/mobile/Library/Preferences/com.ioshyper.rear.frontapp.tmp"
 #define REAR_FRONTAPP_NOTE "com.ioshyper.rear.frontapp"
 #define REAR_OPTIONS    "/var/mobile/Library/Preferences/com.ioshyper.rear.options.plist"
-#define REAR_NOTE       "/var/mobile/Library/Caches/com.ioshyper.rear.note.plist"
+#define REAR_NOTE       "/var/mobile/Library/Preferences/com.ioshyper.rear.note.plist"
 #define MSG(ret, ...)   ((ret (*)(__VA_ARGS__))objc_msgSend)
 
 static void
@@ -354,40 +356,111 @@ sync_ui_style(void)
 	}
 }
 
+static BOOL is_locked(void);
+
 static void
 sync_front_app(void)
 {
 	static char last_bundle[128] = { 0 };
 	static BOOL initialized = NO;
+	static unsigned err_count = 0;
 	SEL resp = sel_registerName("respondsToSelector:");
 	SEL frontSel = sel_registerName("_accessibilityFrontMostApplication");
 	SEL bidSel = sel_registerName("bundleIdentifier");
+	SEL utf8Sel = sel_registerName("UTF8String");
 	const char *cur = "";
+	const char *src = "lock";
 
-	Class appCls = objc_getClass("UIApplication");
-	id app = appCls ? MSG(id, Class, SEL)(appCls, sel_registerName("sharedApplication")) : nil;
-	if (app != nil && MSG(BOOL, id, SEL, SEL)(app, resp, frontSel)) {
-		id front = MSG(id, id, SEL)(app, frontSel);
-		if (front != nil && MSG(BOOL, id, SEL, SEL)(front, resp, bidSel)) {
-			id bid = MSG(id, id, SEL)(front, bidSel);
-			if (bid != nil && MSG(BOOL, id, SEL, SEL)(bid, resp, sel_registerName("UTF8String"))) {
-				const char *s = MSG(const char *, id, SEL)(bid, sel_registerName("UTF8String"));
-				if (s != NULL) {
-					cur = s;
+	if (!is_locked()) {
+		src = "none";
+		Class appCls = objc_getClass("UIApplication");
+		id app = appCls ? MSG(id, Class, SEL)(appCls, sel_registerName("sharedApplication")) : nil;
+		if (app != nil && MSG(BOOL, id, SEL, SEL)(app, resp, frontSel)) {
+			id front = MSG(id, id, SEL)(app, frontSel);
+			if (front != nil && MSG(BOOL, id, SEL, SEL)(front, resp, bidSel)) {
+				id bid = MSG(id, id, SEL)(front, bidSel);
+				if (bid != nil && MSG(BOOL, id, SEL, SEL)(bid, resp, utf8Sel)) {
+					const char *s = MSG(const char *, id, SEL)(bid, utf8Sel);
+					if (s != NULL && s[0] != '\0') {
+						cur = s;
+						src = "ax";
+					}
+				}
+			}
+		}
+		if (cur[0] == '\0') {
+			Class monCls = objc_getClass("FBSDisplayLayoutMonitor");
+			SEL sharedSel = sel_registerName("sharedMonitorForDisplayType:");
+			if (monCls != Nil && MSG(BOOL, Class, SEL, SEL)(monCls, resp, sharedSel)) {
+				id mon = MSG(id, Class, SEL, long)(monCls, sharedSel, 0);
+				id layout = (mon != nil && MSG(BOOL, id, SEL, SEL)(mon, resp, sel_registerName("currentLayout")))
+				    ? MSG(id, id, SEL)(mon, sel_registerName("currentLayout")) : nil;
+				id elems = (layout != nil && MSG(BOOL, id, SEL, SEL)(layout, resp, sel_registerName("elements")))
+				    ? MSG(id, id, SEL)(layout, sel_registerName("elements")) : nil;
+				unsigned long n = (elems != nil && MSG(BOOL, id, SEL, SEL)(elems, resp, sel_registerName("count")))
+				    ? MSG(unsigned long, id, SEL)(elems, sel_registerName("count")) : 0;
+				SEL isAppSel = sel_registerName("isUIApplicationElement");
+				SEL lvlSel = sel_registerName("level");
+				const char *fallback = "";
+				for (unsigned long i = 0; i < n; i++) {
+					id el = MSG(id, id, SEL, unsigned long)(elems, sel_registerName("objectAtIndex:"), i);
+					if (el == nil || !MSG(BOOL, id, SEL, SEL)(el, resp, isAppSel) ||
+					    !MSG(BOOL, id, SEL)(el, isAppSel)) {
+						continue;
+					}
+					if (!MSG(BOOL, id, SEL, SEL)(el, resp, bidSel)) {
+						continue;
+					}
+					id bid = MSG(id, id, SEL)(el, bidSel);
+					if (bid == nil || !MSG(BOOL, id, SEL, SEL)(bid, resp, utf8Sel)) {
+						continue;
+					}
+					const char *s = MSG(const char *, id, SEL)(bid, utf8Sel);
+					if (s == NULL || s[0] == '\0') {
+						continue;
+					}
+					long lvl = MSG(BOOL, id, SEL, SEL)(el, resp, lvlSel) ? MSG(long, id, SEL)(el, lvlSel) : 1;
+					if (lvl == 1) {
+						cur = s;
+						src = "fbs";
+						break;
+					}
+					if (fallback[0] == '\0') {
+						fallback = s;
+					}
+				}
+				if (cur[0] == '\0' && fallback[0] != '\0') {
+					cur = fallback;
+					src = "fbs-any";
 				}
 			}
 		}
 	}
 	if (!initialized || strcmp(cur, last_bundle) != 0) {
-		initialized = YES;
-		strlcpy(last_bundle, cur, sizeof(last_bundle));
-		int fd = open(REAR_FRONTAPP_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+		int fd = open(REAR_FRONTAPP_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 		if (fd >= 0) {
-			write(fd, last_bundle, strlen(last_bundle));
-			write(fd, "\n", 1);
+			size_t len = strlen(cur);
+			ssize_t w1 = len > 0 ? write(fd, cur, len) : 0;
+			ssize_t w2 = write(fd, "\n", 1);
 			close(fd);
-			notify_post(REAR_FRONTAPP_NOTE);
-			rc_say("front app -> %s", last_bundle[0] ? last_bundle : "(none)");
+			if (w1 == (ssize_t)len && w2 == 1 && rename(REAR_FRONTAPP_TMP, REAR_FRONTAPP_FILE) == 0) {
+				initialized = YES;
+				err_count = 0;
+				strlcpy(last_bundle, cur, sizeof(last_bundle));
+				notify_post(REAR_FRONTAPP_NOTE);
+				rc_say("front app -> %s (src=%s)", last_bundle[0] ? last_bundle : "(none)", src);
+			} else {
+				int e = errno;
+				unlink(REAR_FRONTAPP_TMP);
+				if (++err_count <= 5) {
+					rc_say("front app write/rename failed: errno=%d (%s)", e, strerror(e));
+				}
+			}
+		} else {
+			int e = errno;
+			if (++err_count <= 5) {
+				rc_say("front app open(%s) failed: errno=%d (%s)", REAR_FRONTAPP_TMP, e, strerror(e));
+			}
 		}
 	}
 }

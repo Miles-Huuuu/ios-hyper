@@ -1552,7 +1552,11 @@ touch_thread(__unused void *arg, __unused wait_result_t wr)
 			}
 		}
 		if (gpio_get(PIN_INT)) {
-			sleep_ms(2);
+			if (any_down) {
+				sleep_us(500);          /* r79: lower active-touch phase jitter on 120 Hz panel */
+			} else {
+				sleep_ms(2);
+			}
 			continue;
 		}
 		code = tcm_read(&len);
@@ -1599,8 +1603,14 @@ touch_start(void)
 		hakios_say("syna: touch: touch reports not turned on; no touches\n");
 		return;
 	}
-	if (kernel_thread_start(touch_thread, NULL, &thread) == KERN_SUCCESS) {
-		thread_deallocate(thread);
+	{
+		extern kern_return_t kernel_thread_start_priority(thread_continue_t continuation, void *parameter,
+		    integer_t priority, thread_t *new_thread);
+
+		if (kernel_thread_start_priority(touch_thread, NULL, 55, &thread) == KERN_SUCCESS) {
+			thread_set_thread_name(thread, "syna-touch");
+			thread_deallocate(thread);
+		}
 	}
 }
 

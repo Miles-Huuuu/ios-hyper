@@ -1458,29 +1458,11 @@ push_ours(UIViewController *from, UIViewController *page)
 			push_ours(s, [[HKRecordingsController alloc] initWithChinese:s->_zh]);
 		}
 	};
-	int commentY = rear_option_int(@"douyinCommentY", 68);
-	NSArray<NSNumber *> *commentYs = @[ @60, @64, @68, @72, @76 ];
-	if (![commentYs containsObject:@(commentY)]) {
-		commentY = 68;
-	}
 	return @[ [self group:@[
 		[self row:_zh ? @"返回手势" : @"Back gesture" on:edge_back_on() changed:^(BOOL on) { edge_back_set(on); }],
 		[self row:_zh ? @"悬浮球" : @"Quick ball" on:edge_tool_on(@"quickBall") changed:^(BOOL on) { edge_tool_set(@"quickBall", on); }],
 		[self row:_zh ? @"侧边工具箱" : @"Side toolbox" on:edge_tool_on(@"sideToolbox") changed:^(BOOL on) { edge_tool_set(@"sideToolbox", on); }],
 	] header:nil footer:nil], [self group:@[
-		[self row:_zh ? @"背屏控制抖音" : @"Rear display Douyin controls" on:rear_option(@"douyinRear", NO) changed:^(BOOL on) { rear_option_set(@"douyinRear", on); }],
-		[self row:_zh ? @"评论按钮位置" : @"Comment button position" value:commentY of:commentYs text:^NSString *(int v) {
-			if (v == 60) { return _zh ? @"偏上 (60%)" : @"Top (60%)"; }
-			if (v == 64) { return _zh ? @"较高 (64%)" : @"Upper (64%)"; }
-			if (v == 68) { return _zh ? @"标准 (68%)" : @"Standard (68%)"; }
-			if (v == 72) { return _zh ? @"较低 (72%)" : @"Lower (72%)"; }
-			return _zh ? @"偏下 (76%)" : @"Bottom (76%)";
-		} chosen:^(int v) {
-			rear_option_set_val(@"douyinCommentY", @(v));
-		}],
-	] header:_zh ? @"背屏交互" : @"Rear Display Gestures"
-	   footer:_zh ? @"仅在正屏亮屏且前台为抖音时生效：背屏上滑下一条视频、下滑上一条视频、双击打开评论区（保留左右滑切换背屏页面与三指截屏）。若双击未点中评论图标，可微调位置。"
-	              : @"Active only while screen is on and Douyin is in the foreground: swipe up for next video, down for previous, double-tap to open comments. Adjust position if the tap misses."], [self group:@[
 		[self row:_zh ? @"锁屏时双击熄灭屏幕" : @"Double tap to turn off screen when device is locked" on:edge_tool_on(@"doubleTapSleep") changed:^(BOOL on) { edge_tool_set(@"doubleTapSleep", on); }],
 		[self row:_zh ? @"音量减 + 电源键截屏" : @"Volume Down + Power screenshot" on:edge_tool_on(@"volDownPowerShot") changed:^(BOOL on) { edge_tool_set(@"volDownPowerShot", on); }],
 	] header:nil footer:nil], [self group:@[
@@ -1524,6 +1506,7 @@ push_ours(UIViewController *from, UIViewController *page)
 {
 	BOOL zh = _zh;
 	BOOL nativeOn = rear_option(@"nativeFrontAod", YES);
+	int aodTimeout = rear_option_int(@"frontAodTimeout", 30);
 	/* Ensure legacy mock AOD overlay stays disabled and cleared. */
 	if (rear_option(@"legacyFrontAod", NO)) {
 		rear_option_set(@"legacyFrontAod", NO);
@@ -1536,11 +1519,23 @@ push_ours(UIViewController *from, UIViewController *page)
 		rear_sysctl_set("hw.backlight.native_aod", v ? 1 : 0);
 		notify_post("com.ioshyper.front_aod.changed");
 	}];
+	__weak HKRearController *me = self;
+	HKRow *after = [self row:zh ? @"定时自动黑屏" : @"Auto turn off" value:aodTimeout of:@[ @10, @15, @30, @60, @180, @300, @0 ]
+	    text:^NSString *(int secs) {
+		if (secs == 0) {
+			return zh ? @"永不（全天候）" : @"Never (All-day)";
+		}
+		return [me secondsText:secs];
+	} chosen:^(int secs) {
+		rear_option_set_val(@"frontAodTimeout", @(secs));
+		rear_sysctl_set("hw.backlight.aod_timeout", secs);
+		notify_post("com.ioshyper.front_aod.changed");
+	}];
 	return @[
-		[self drawing:HKDrawFrontAod text:zh ? @"控制原生 iOS 锁屏息屏显示。关闭后，锁屏进入微亮/息屏状态时将直接完全灭屏以节省电量。"
-		                                      : @"Controls native iOS Always-On Display. When off, the dimmed lock state turns the screen fully off to save power."],
-		[self group:@[ on ] header:nil footer:zh ? @"旧版自绘息屏已移除，默认使用原生 iOS 息屏显示。"
-		                                          : @"Legacy mock AOD has been removed; native iOS AOD is used when enabled."],
+		[self drawing:HKDrawFrontAod text:zh ? @"控制原生 iOS 锁屏息屏显示。可设置定时自动黑屏以兼顾看时间与省电，无需全天候常亮。"
+		                                      : @"Controls native iOS Always-On Display. Set an auto-off timer to turn the panel fully dark instead of staying on all day."],
+		[self group:@[ on, after ] header:nil footer:zh ? @"息屏后按设定时间自动完全灭屏；轻点屏幕或按电源键即可再次唤醒。选择“永不”则保持全天候息屏显示。"
+		                                                 : @"Automatically turns the OLED panel fully off after the chosen duration in AOD; tap or press the side button to wake."],
 	];
 }
 

@@ -21,6 +21,7 @@
  */
 #include <kern/clock.h>
 #include <kern/locks.h>
+#include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include <libkern/libkern.h>
 #include <machine/machine_routines.h>
@@ -54,8 +55,9 @@
  * SCMI_MAIN_KHZ by their busiest core's load (at SCMI_MAIN_JUMP percent busy straight to the top), less 200 MHz a step of
  * the thermal guard. Boot-arg scmi_main=0: left at the level found, as before; scmi_main=KHZ: another most.
  */
-#define SCMI_MAIN_KHZ     3033600
-#define SCMI_MAIN_JUMP    60
+/* (2026-12-31, r78 smooth+cool) 2.50 GHz cap (123k power) with 75% jump & 1.75x headroom (eliminates <80% deadzone). */
+#define SCMI_MAIN_KHZ     2496000
+#define SCMI_MAIN_JUMP    75
 static uint32_t scmi_limit_top[SCMI_DOMAINS_MAX];       /* each domain's limits' top, as found */
 static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
 /*
@@ -67,8 +69,9 @@ static uint32_t scmi_main_khz = SCMI_MAIN_KHZ;
  * (2026-12-30) Through the fast channel, where the firmware does take a level, the ceiling is the highest level asked for,
  * SCMI_PRIME_FC_MAX_KHZ: 3.65 GHz costs half the power of the top's 4.61 GHz. 0: the top.
  */
-#define SCMI_PRIME_LIMIT_KHZ    3800000
-#define SCMI_PRIME_FC_MAX_KHZ   3648000
+/* (2026-12-31, r76 thermal) 2.88 GHz FC cap (229k power vs 3.65G's 371k = -38% heat) keeps prime cores from 90.7C parking; scmi_prime_max= overrides. */
+#define SCMI_PRIME_LIMIT_KHZ    3129600
+#define SCMI_PRIME_FC_MAX_KHZ   2880000
 static uint32_t scmi_prime_limit_khz = SCMI_PRIME_LIMIT_KHZ;
 static uint32_t scmi_limit_now[SCMI_DOMAINS_MAX];       /* the range's top as we last set it (0: never set) */
 static uint32_t scmi_limit_floor[SCMI_DOMAINS_MAX];     /* the range's bottom, as found */
@@ -544,8 +547,20 @@ static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = 
 #define GOV_IDLE_BUSY           20
 #define GOV_IDLE_AFTER_S        30
 #define GOV_IDLE_UPTIME_S       120
+#define GOV_TOUCH_MAIN_KHZ      1790000         /* level 12 (1.79 GHz, 68k power) temporary floor during finger touch */
+#define GOV_TOUCH_MS            300             /* hold 300 ms after last finger DOWN/MOVE/UP (+100 ms down hysteresis) */
 static uint32_t gov_prime_idle_khz = GOV_PRIME_IDLE_KHZ;
+static uint32_t gov_touch_khz = GOV_TOUCH_MAIN_KHZ, gov_touch_ms = GOV_TOUCH_MS;
 extern uint32_t hakios_backlight_power(void) __attribute__((weak));     /* (backlight.c: 0 off, 1 on, 2 dimmed) */
+extern uint64_t hakios_touch_last_mach(void) __attribute__((weak));     /* (input.c: last finger touch mach time) */
+static int scmi_touch_event;
+
+void hakios_scmi_touch_poke(void);
+void
+hakios_scmi_touch_poke(void)
+{
+	thread_wakeup((event_t)&scmi_touch_event);
+}
 
 /* whether the display has been off for long enough, well after the start; asked by the prime cores' governor alone */
 static bool
@@ -622,10 +637,10 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 {
 	const unsigned d = (unsigned)(uintptr_t)argument;
 	const bool prime = d == scmi_domains - 1;
-	/* the prime cores: 1 GHz..SCMI_PRIME_KHZ, to the top at 90 % busy; the others (12-07): the level found..scmi_main_khz, at 60 % */
+	/* the prime cores: 1 GHz..SCMI_PRIME_KHZ, to the top at 85 % busy; the others: floor..scmi_main_khz, at 75 % */
 	const bool fc = scmi_fc_level[d] != NULL && (scmi_fc_mode == 2 || prime);
 	const uint32_t most_khz = prime ? (fc ? scmi_khz[d][scmi_top[d]] : SCMI_PRIME_KHZ) : scmi_main_khz;
-	const uint32_t jump = prime ? 90 : SCMI_MAIN_JUMP;
+	const uint32_t jump = prime ? 85 : SCMI_MAIN_JUMP;
 	const uint32_t least_khz = prime ? (fc && gov_prime_least_khz ? gov_prime_least_khz : GOV_LEAST_KHZ) :
 	    scmi_khz[d][scmi_floor[d]];
 	const ml_topology_info_t *topology = ml_get_topology_info();
@@ -634,12 +649,20 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 	uint32_t limit_failures = 0, idle_looks = 0;
 
 	for (;;) {
-		uint64_t now;
+		uint64_t now, dt, dt_ns = 0;
 		uint32_t busiest = 0, guard, cap, least, want, need;
-		bool ours = false;
+		bool ours = false, early_poke = false;
 
-		delay_for_interval(GOV_LOOK_MS, NSEC_PER_MSEC);
+		if (!prime) {
+			assert_wait_timeout((event_t)&scmi_touch_event, THREAD_UNINT, GOV_LOOK_MS, NSEC_PER_MSEC);
+			thread_block(THREAD_CONTINUE_NULL);
+		} else {
+			delay_for_interval(GOV_LOOK_MS, NSEC_PER_MSEC);
+		}
 		now = mach_absolute_time();
+		dt = now > then ? now - then : 1;
+		absolutetime_to_nanoseconds(dt, &dt_ns);
+		early_poke = !prime && dt_ns < (uint64_t)(GOV_LOOK_MS / 2) * NSEC_PER_MSEC;
 		for (unsigned i = 0; i < topology->num_cpus && i < MAX_CPUS; i++) {
 			uint64_t idle, busy;
 
@@ -648,9 +671,9 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			}
 			ours = true;
 			idle = hakios_cpu_idle_mach((int)i);
-			busy = (now - then) > (idle - idle_was[i]) ? (now - then) - (idle - idle_was[i]) : 0;
+			busy = dt > (idle - idle_was[i]) ? dt - (idle - idle_was[i]) : 0;
 			idle_was[i] = idle;
-			busiest = MAX(busiest, (uint32_t)(100 * busy / (now - then)));
+			busiest = MAX(busiest, (uint32_t)(100 * busy / dt));
 		}
 		then = now;
 		if (!ours) {
@@ -665,6 +688,23 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 			idle_looks++;
 		}
 		cap = MAX(least, govern_level_under(d, most_khz - 200000 * MIN(guard, 9)));
+		/* r78: temporary main-cluster floor during active finger touch/scroll (strictly clamped to cap & guard==0) */
+		if (!prime && guard == 0 && gov_touch_khz != 0 && gov_touch_ms != 0 && hakios_touch_last_mach != NULL) {
+			uint64_t last_touch = hakios_touch_last_mach();
+			if (last_touch != 0 && now >= last_touch) {
+				uint64_t touch_ns = 0;
+				absolutetime_to_nanoseconds(now - last_touch, &touch_ns);
+				if (touch_ns < (uint64_t)gov_touch_ms * NSEC_PER_MSEC) {
+					uint32_t boost = govern_level_under(d, gov_touch_khz);
+					if (boost > cap) {
+						boost = cap;
+					}
+					if (boost > least) {
+						least = boost;
+					}
+				}
+			}
+		}
 		/* (12-07) the prime cores' ceiling as a limit, the one thing their firmware is known to be asked for and maybe take */
 		if (prime && scmi_prime_limit_khz != 0) {
 			uint32_t top = scmi_limit_top[d], khz = scmi_prime_limit_khz - 300000 * MIN(guard, 9), limit = scmi_limit_floor[d];
@@ -683,7 +723,8 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		if (at >= SCMI_LEVELS_MAX || scmi_khz[d][at] == 0) {
 			want = cap;             /* (where it was found, its speed not known) */
 		} else {
-			need = (uint32_t)((uint64_t)scmi_khz[d][at] * busiest * 125 / 10000);
+			/* 1.75x headroom scales up smoothly starting ~58% busy (1.25x had a <80% deadzone) */
+			need = (uint32_t)((uint64_t)scmi_khz[d][at] * busiest * 175 / 10000);
 			for (want = least; want < cap && scmi_khz[d][want] < need; want++) {
 			}
 			if (busiest >= jump) {
@@ -693,6 +734,9 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 		if (want >= at || at > cap) {
 			want = MIN(want, cap);
 			down = down_most = 0;
+		} else if (early_poke) {
+			/* woken early by TOUCH_DOWN: never count toward down-hysteresis */
+			want = at;
 		} else {
 			down_most = MAX(down_most, want);
 			if (++down < GOV_DOWN_LOOKS) {
@@ -757,6 +801,8 @@ scmi_govern_start(void)
 	(void)PE_parse_boot_argn("scmi_prime_least", &gov_prime_least_khz, sizeof(gov_prime_least_khz));
 	(void)PE_parse_boot_argn("scmi_prime_idle", &gov_prime_idle_khz, sizeof(gov_prime_idle_khz));
 	(void)PE_parse_boot_argn("scmi_main_least", &gov_main_least_khz, sizeof(gov_main_least_khz));
+	(void)PE_parse_boot_argn("scmi_touch_khz", &gov_touch_khz, sizeof(gov_touch_khz));
+	(void)PE_parse_boot_argn("scmi_touch_ms", &gov_touch_ms, sizeof(gov_touch_ms));
 	{
 		extern uint64_t hakios_fast_cores(void);
 		extern uint32_t hakios_fast_cores_pri(void);
@@ -806,9 +852,11 @@ scmi_govern_start(void)
 			}
 			scmi_prime_limit_khz = 0;
 		}
-		hakios_say("scmi-perf: domain %u by its cores' load (scmi_perf=2): found at level %u (%u kHz), now %u kHz..level %u\n", d,
-		    scmi_found[d], scmi_khz[d][scmi_found[d]], prime ? GOV_LEAST_KHZ : scmi_khz[d][scmi_floor[d]],
-		    govern_level_under(d, prime ? SCMI_PRIME_KHZ : scmi_main_khz));
+		hakios_say("scmi-perf: domain %u by its cores' load (scmi_perf=2): found at level %u (%u kHz), now %u kHz..level %u (touch=%u kHz/%u ms)\n", d,
+		    scmi_found[d], scmi_khz[d][scmi_found[d]],
+		    prime ? ((scmi_fc_level[d] != NULL && gov_prime_least_khz) ? gov_prime_least_khz : GOV_LEAST_KHZ) : scmi_khz[d][scmi_floor[d]],
+		    prime ? (scmi_fc_level[d] != NULL ? scmi_top[d] : govern_level_under(d, SCMI_PRIME_KHZ)) : govern_level_under(d, scmi_main_khz),
+		    prime ? 0u : gov_touch_khz, prime ? 0u : gov_touch_ms);
 		if (kernel_thread_start(scmi_govern_thread, (void *)(uintptr_t)d, &thread) == KERN_SUCCESS) {
 			thread_set_thread_name(thread, prime ? "scmi-perf governor" : "scmi-perf governor (main)");
 			thread_deallocate(thread);

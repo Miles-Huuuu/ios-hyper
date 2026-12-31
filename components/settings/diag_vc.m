@@ -25,7 +25,7 @@ extern char **environ;
 	UITextView *_textView;
 	UIButton *_refreshBtn;
 	NSString *_lastOutput;
-	NSURL *_lastFullFileURL;
+	NSURL *_lastExportFileURL;
 	BOOL _lastWasFull;
 }
 
@@ -159,19 +159,19 @@ extern char **environ;
 			if (!s) return;
 			s->_refreshBtn.enabled = YES;
 			s->_lastWasFull = isFull;
-			s->_lastFullFileURL = fullURL;
+			s->_lastExportFileURL = fullURL;
 			s->_lastOutput = out ?: @"";
 			s->_textView.text = s->_lastOutput;
 			if (isFull && fullURL) {
 				NSDictionary *attr = [[NSFileManager defaultManager] attributesOfItemAtPath:fullURL.path error:nil];
 				unsigned long long fsz = [attr fileSize];
 				s->_hintLabel.text = [NSString stringWithFormat:@"%@",
-					[s t:[NSString stringWithFormat:@"完整日志共 %.1f KB（与 boot_b 离线日志一致；预览末尾 64 KB 防卡顿），点「一键复制」或「分享导出」获取完整 .txt。", fsz / 1024.0]
-					  en:[NSString stringWithFormat:@"Full log is %.1f KB (matches boot_b; showing last 64 KB). Tap Copy or Share for the complete .txt.", fsz / 1024.0]]];
+					[s t:[NSString stringWithFormat:@"完整日志共 %.1f KB（%s；预览末尾 64 KB 防卡顿），点「一键复制」或「分享导出」获取完整 .txt。", fsz / 1024.0, fullURL.lastPathComponent.UTF8String ?: ""]
+					  en:[NSString stringWithFormat:@"Full log is %.1f KB (%s; showing last 64 KB). Tap Copy or Share for the complete .txt.", fsz / 1024.0, fullURL.lastPathComponent.UTF8String ?: ""]]];
 				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
 			} else {
-				s->_hintLabel.text = [s t:@"当前为精简摘要并已同步至 boot_b 离线日志；如需完整内核日志请切到「完整日志」。"
-				                       en:@"Showing summary (mirrored to boot_b). Switch to Full for the complete kernel log."];
+				s->_hintLabel.text = [s t:@"当前为精简摘要并已同步至 boot_b 离线日志（含 App Store/指纹/Iris4 诊断）；点「分享导出」生成带时间戳的 .txt。"
+				                       en:@"Showing summary (mirrored to boot_b, incl. App Store/FP/Iris4). Tap Share to export a timestamped .txt."];
 				s->_hintLabel.textColor = UIColor.secondaryLabelColor;
 			}
 		});
@@ -226,17 +226,56 @@ extern char **environ;
 	int st = 0;
 	(void)waitpid(pid, &st, 0);
 
-	if (isFull && data.length > 0) {
-		NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"hyper-ios-full-boot.txt"];
+	if (data.length > 0) {
+		/* Thread-safe local NSDateFormatter (runDiagWithSection: runs on a global concurrent queue). */
+		NSDateFormatter *df = [NSDateFormatter new];
+		df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+		df.timeZone = [NSTimeZone localTimeZone];
+		df.dateFormat = @"yyyyMMdd-HHmmss";
+		NSString *ts = [df stringFromDate:[NSDate date]] ?: @"00000000-000000";
+		NSString *fname = isFull
+			? [NSString stringWithFormat:@"hyper-ios-full-boot-%@.txt", ts]
+			: [NSString stringWithFormat:@"hyper-ios-diag-%@-%@.txt", sec ?: @"all", ts];
+		NSString *tmpDir = NSTemporaryDirectory();
+		NSString *path = [tmpDir stringByAppendingPathComponent:fname];
 		if ([data writeToFile:path atomically:YES] && fullURLOut) {
 			*fullURLOut = [NSURL fileURLWithPath:path];
 		}
+		/* Prune stale temporary exports (>300 s old and beyond newest 3) so in-flight Share Sheet / AirDrop transfers stay safe. */
+		NSFileManager *fm = [NSFileManager defaultManager];
+		NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:tmpDir error:nil];
+		NSMutableArray<NSDictionary *> *oldFiles = [NSMutableArray array];
+		NSDate *nowDate = [NSDate date];
+		for (NSString *name in entries) {
+			if (!([name hasPrefix:@"hyper-ios-full-boot"] || [name hasPrefix:@"hyper-ios-diag-"]) || ![name hasSuffix:@".txt"]) {
+				continue;
+			}
+			NSString *fp = [tmpDir stringByAppendingPathComponent:name];
+			if ([fp isEqualToString:path]) {
+				continue;
+			}
+			NSDictionary *attrs = [fm attributesOfItemAtPath:fp error:nil];
+			NSDate *mt = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+			[oldFiles addObject:@{ @"path": fp, @"mtime": mt }];
+		}
+		[oldFiles sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+			return [b[@"mtime"] compare:a[@"mtime"]];
+		}];
+		for (NSUInteger idx = 3; idx < oldFiles.count; idx++) {
+			NSDate *mt = oldFiles[idx][@"mtime"];
+			if ([nowDate timeIntervalSinceDate:mt] > 300.0) {
+				[fm removeItemAtPath:oldFiles[idx][@"path"] error:nil];
+			}
+		}
+	}
+
+	if (isFull && data.length > 0) {
 		NSUInteger previewLen = 64 * 1024;
 		if (data.length > previewLen) {
 			NSData *tail = [data subdataWithRange:NSMakeRange(data.length - previewLen, previewLen)];
 			NSString *tailStr = [[NSString alloc] initWithData:tail encoding:NSUTF8StringEncoding]
 				?: [[NSString alloc] initWithData:tail encoding:NSISOLatin1StringEncoding];
-			return [NSString stringWithFormat:@"[... 共 %lu 字节，以下显示末尾 64 KB；点「分享导出」导出完整 .txt ...]\n%@",
+			return [NSString stringWithFormat:@"[... 共 %lu 字节，以下显示末尾 64 KB；点「分享导出」导出完整带时间戳 .txt ...]\n%@",
 				(unsigned long)data.length, tailStr ?: @""];
 		}
 	}
@@ -250,8 +289,8 @@ extern char **environ;
 
 - (void)onCopy
 {
-	if (_lastWasFull && _lastFullFileURL) {
-		NSData *d = [NSData dataWithContentsOfURL:_lastFullFileURL];
+	if (_lastWasFull && _lastExportFileURL) {
+		NSData *d = [NSData dataWithContentsOfURL:_lastExportFileURL];
 		if (d.length > 0) {
 			NSString *full = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding]
 				?: [[NSString alloc] initWithData:d encoding:NSISOLatin1StringEncoding];
@@ -280,8 +319,8 @@ extern char **environ;
 - (void)onShare
 {
 	NSArray *items = nil;
-	if (_lastWasFull && _lastFullFileURL && [[NSFileManager defaultManager] fileExistsAtPath:_lastFullFileURL.path]) {
-		items = @[ _lastFullFileURL ];
+	if (_lastExportFileURL && [[NSFileManager defaultManager] fileExistsAtPath:_lastExportFileURL.path]) {
+		items = @[ _lastExportFileURL ];
 	} else if (_lastOutput.length > 0) {
 		items = @[ _lastOutput ];
 	} else {
