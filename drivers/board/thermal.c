@@ -392,8 +392,8 @@ guard_look(int32_t t, unsigned silent)
 			next = guard - 2;
 		}
 	}
-	if (next == 0 && guard == 0) {
-		guard_unpark_when_due(t);       /* (parked, the guard back at 0 earlier than TH_GUARD_PARK_S after) */
+	if (next <= 1 && guard_parked && t != TH_NONE && t <= guard_policy.trip - 30) {
+		guard_unpark_when_due(t);       /* r95: allow unpark at guard<=1 after cooldown to break 78-84C 90s prime-core lock */
 	}
 	if (next == guard || (silent != 0 && next < guard)) {
 		return;
@@ -405,7 +405,7 @@ guard_look(int32_t t, unsigned silent)
 			guard_parked_at = mach_absolute_time();
 		}
 		guard_park(true);
-	} else if (next == 0) {
+	} else if (next <= 1 && t != TH_NONE && t <= guard_policy.trip - 30) {
 		guard_unpark_when_due(t);
 	}
 }

@@ -178,11 +178,27 @@ ffm_bool(id obj, const char *selName)
 	return YES;
 }
 
+- (NSString *)frontmostBundleID
+{
+	UIApplication *app = [UIApplication sharedApplication];
+	SEL frontSel = sel_registerName("_accessibilityFrontMostApplication");
+	id frontApp = (app && [app respondsToSelector:frontSel])
+	    ? ((id (*)(id, SEL))objc_msgSend)(app, frontSel) : nil;
+	NSString *bid = (frontApp && [frontApp respondsToSelector:sel_registerName("bundleIdentifier")])
+	    ? ((id (*)(id, SEL))objc_msgSend)(frontApp, sel_registerName("bundleIdentifier")) : nil;
+	return [bid isKindOfClass:[NSString class]] ? bid : nil;
+}
+
 - (void)refreshState
 {
 	_prefs = hk_freeform_load_prefs();
 	BOOL lockedOrBlank = [self isSystemLockedOrBlank];
 	BOOL hideTriggers = [self shouldHideTriggers];
+	/* r95: never let corner preview stay stuck on after leaving Settings > 小窗. */
+	NSString *frontBid = [self frontmostBundleID];
+	if (lockedOrBlank || (frontBid != nil && ![frontBid isEqualToString:@"com.apple.Preferences"])) {
+		[_cornerMgr setPreviewVisible:NO];
+	}
 	hk_freeform_log(@"config reload: enabled=%d right=%d left=%d mode=%ld corner=%ld scale=%ld aspect=%ld hidden=%d",
 	    [_prefs[@"enabled"] boolValue] ? 1 : 0,
 	    [_prefs[@"bottomRightTrigger"] boolValue] ? 1 : 0,
@@ -230,6 +246,7 @@ ffm_bool(id obj, const char *selName)
 		NSString *demoBid = ([apps isKindOfClass:[NSArray class]] && apps.count > 0)
 		    ? apps.firstObject : @"com.apple.mobilenotes";
 		hk_freeform_log(@"Demo floating window requested -> %@", demoBid);
+		[s->_cornerMgr setPreviewVisible:NO];
 		[s->_winCtrl openBundleID:demoBid fromRightCorner:YES];
 	});
 
@@ -353,6 +370,7 @@ ffm_bool(id obj, const char *selName)
 
 - (void)freeformCornerDidSelectBundleID:(NSString *)bundleID fromRightCorner:(BOOL)fromRight
 {
+	[_cornerMgr setPreviewVisible:NO];
 	hk_freeform_log(@"Corner Fan Dock selected %@ (right=%d)", bundleID, fromRight ? 1 : 0);
 	[_winCtrl openBundleID:bundleID fromRightCorner:fromRight];
 }

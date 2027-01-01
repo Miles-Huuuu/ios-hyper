@@ -1038,6 +1038,7 @@ push_ours(UIViewController *from, UIViewController *page)
 		return;
 	}
 	page.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+	use_default_coordinators(page);
 	hook_stack();
 	push_direct(nav, page, YES);
 	dispatch_async(dispatch_get_main_queue(), ^{
@@ -1999,6 +2000,7 @@ jit_set(NSString *name, BOOL on)
 	UIViewController *list = [[HKXiaomiController alloc] init];
 	list.title = xiaomi_title();
 	list.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+	use_default_coordinators(list);
 	if (nav != nil && hook_stack()) {
 		push_direct(nav, list, YES);
 		if ([nav.viewControllers containsObject:list]) {

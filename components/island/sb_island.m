@@ -232,6 +232,28 @@ container_hides_pill(UIView *v)
 	if (subtree_has_visible_padlock(v, 0) || r.origin.y > 22.0) {
 		return YES;
 	}
+	/* r95: AMapiPhone mic/location privacy indicators can keep the native island at <=127x38.5;
+	 * detect any visible compact-indicator element/sensor dot so our pill never draws a second island. */
+	for (UIView *sub in v.subviews) {
+		if (!not_hidden(sub) || seen_alpha(sub) <= 0.15) continue;
+		const char *cn = object_getClassName(sub);
+		if (cn != NULL && (strstr(cn, "Sensor") != NULL || strstr(cn, "Indicator") != NULL ||
+		    strstr(cn, "Element") != NULL || strstr(cn, "Activity") != NULL)) {
+			return YES;
+		}
+		for (UIView *s2 in sub.subviews) {
+			if (!not_hidden(s2) || seen_alpha(s2) <= 0.15) continue;
+			const char *c2 = object_getClassName(s2);
+			if (c2 != NULL && (strstr(c2, "Sensor") != NULL || strstr(c2, "Indicator") != NULL ||
+			    strstr(c2, "Privacy") != NULL || strstr(c2, "Recording") != NULL)) {
+				return YES;
+			}
+			if ([s2 isKindOfClass:[UIImageView class]] && ((UIImageView *)s2).image != nil) {
+				CGSize isz = s2.bounds.size;
+				if (isz.width >= 4.0 && isz.height >= 4.0) return YES;
+			}
+		}
+	}
 	return NO;
 }
 

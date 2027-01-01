@@ -35,4 +35,6 @@ void hk_freeform_log(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 
 /* Tears down presenter, observer, assertion, and keyboard deferring rule cleanly. */
 - (void)invalidate;
+- (void)invalidateBackgrounding:(BOOL)shouldBackground;
+- (void)prepareFullscreenHandoff;
 @end

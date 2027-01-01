@@ -408,6 +408,29 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	[super viewDidLoad];
 	HKFreeformHeroView *hero = [[HKFreeformHeroView alloc] initWithChinese:_zh];
 	self.tableView.tableHeaderView = hero;
+	NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+	[nc addObserver:self selector:@selector(onAppInactive) name:UIApplicationWillResignActiveNotification object:nil];
+	[nc addObserver:self selector:@selector(onAppInactive) name:UIApplicationDidEnterBackgroundNotification object:nil];
+	[nc addObserver:self selector:@selector(onAppActive) name:UIApplicationDidBecomeActiveNotification object:nil];
+}
+
+- (void)dealloc
+{
+	[NSNotificationCenter.defaultCenter removeObserver:self];
+	notify_post(HK_FREEFORM_NOTIFY_PREVIEW_OFF);
+}
+
+- (void)onAppInactive
+{
+	notify_post(HK_FREEFORM_NOTIFY_PREVIEW_OFF);
+}
+
+- (void)onAppActive
+{
+	if (self.isViewLoaded && self.view.window != nil &&
+	    self.navigationController.topViewController == self) {
+		notify_post(HK_FREEFORM_NOTIFY_PREVIEW_ON);
+	}
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -426,6 +449,12 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 - (void)viewWillDisappear:(BOOL)animated
 {
 	[super viewWillDisappear:animated];
+	notify_post(HK_FREEFORM_NOTIFY_PREVIEW_OFF);
+}
+
+- (void)viewDidDisappear:(BOOL)animated
+{
+	[super viewDidDisappear:animated];
 	notify_post(HK_FREEFORM_NOTIFY_PREVIEW_OFF);
 }
 

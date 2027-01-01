@@ -181,9 +181,9 @@ ff_installed_app_names(void)
 		_isRightCorner = right;
 		_rx = rx;
 		_ry = ry;
-		/* r94: visually invisible trigger (~1/255 alpha avoids 0-alpha compositor culling
-		 * without showing a dark corner box like r92/r93's 0.03 gray tint). */
-		self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.004];
+		/* r95: r94's alpha 0.004 fell below cross-process compositor culling (~0.01) so preview=0
+		 * got 0 touches. Use 0.02 + hitTestsAsOpaque:YES (barely perceptible, reliably routed). */
+		self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.02];
 		SEL hitSel = sel_registerName("setHitTestsAsOpaque:");
 		if ([self.layer respondsToSelector:hitSel]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(self.layer, hitSel, YES);
@@ -332,6 +332,7 @@ ff_installed_app_names(void)
 	(void)event;
 	UITouch *t = touches.anyObject;
 	CGPoint pt = t ? [self screenPointForTouch:t] : CGPointZero;
+	hk_freeform_log(@"corner touch cancelled right=%d x=%.0f y=%.0f", _isRightCorner ? 1 : 0, pt.x, pt.y);
 	[self.triggerDelegate cornerView:self endedAtScreenPoint:pt cancelled:YES];
 }
 @end
@@ -401,10 +402,9 @@ ff_installed_app_names(void)
 - (HKCornerTriggerView *)attachTriggerOnRight:(BOOL)right cornerSize:(CGFloat)sz inWindow:(HKCornerOverlayWindow *)win
 {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	/* r94: compact symmetric R-corner quarter-circle only (no 150 pt vertical side strip),
-	 * single touches* input channel (no duplicate UIPanGestureRecognizer). */
-	CGFloat rx = MIN(MAX(sz, 44.0), 72.0);
-	CGFloat ry = rx + 6.0;
+	/* r95: generous R-corner radius (58..84 pt) so blind corner pulls reliably land inside arc. */
+	CGFloat rx = MIN(MAX(sz + 8.0, 58.0), 84.0);
+	CGFloat ry = rx + 10.0;
 	HKCornerTriggerView *v = [[HKCornerTriggerView alloc] initWithRightCorner:right rx:rx ry:ry];
 	CGRect vf = CGRectMake(right ? (scr.width - rx) : 0.0, scr.height - ry, rx, ry);
 	v.frame = vf;

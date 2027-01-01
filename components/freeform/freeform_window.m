@@ -186,6 +186,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	CGRect _bottomStartFrame;
 	int _kbMissTicks;
 	BOOL _isInteracting;
+	BOOL _kbFromNotification;
 }
 
 - (instancetype)init
@@ -325,7 +326,9 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	if (bundleID.length == 0) {
 		return;
 	}
-	[self dismissAnimated:NO];
+	if (_hostWin != nil || _session != nil) {
+		[self dismissAnimated:NO];
+	}
 
 	UIWindowScene *scene = [self.delegate freeformActiveWindowScene];
 	if (scene == nil) {
@@ -418,10 +421,14 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_contentHost.clipsToBounds = YES;
 	[_cardClip addSubview:_contentHost];
 
-	/* Minimal transparent top drag strip overlaid inside the top edge (no buttons, no solid bar) */
-	_topBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, kFFTopDragH)];
+	/* r95: non-zero alpha + hitTestsAsOpaque:YES so backboardd routes touches to SpringBoard
+	 * instead of falling straight through clearColor into the cross-process CALayerHost. */
+	_topBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, 28.0)];
 	_topBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-	_topBar.backgroundColor = UIColor.clearColor;
+	_topBar.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.015];
+	if ([_topBar.layer respondsToSelector:hitSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(_topBar.layer, hitSel, YES);
+	}
 	[_cardClip addSubview:_topBar];
 
 	UIView *pill = [[UIView alloc] initWithFrame:CGRectMake((cardW - 32) / 2, 7.0, 32, 3.5)];
@@ -460,7 +467,10 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	CGFloat homeW = MIN(MAX(cardW * 0.60, 96.0), 156.0);
 	_bottomBar = [[UIView alloc] initWithFrame:CGRectMake((cardW - homeW) / 2.0, cardH - kFFBottomHomeH, homeW, kFFBottomHomeH)];
 	_bottomBar.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin;
-	_bottomBar.backgroundColor = UIColor.clearColor;
+	_bottomBar.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.015];
+	if ([_bottomBar.layer respondsToSelector:hitSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(_bottomBar.layer, hitSel, YES);
+	}
 	[_cardClip addSubview:_bottomBar];
 	CGFloat gw = MIN(MAX(cardW * 0.34, 80.0), 116.0);
 	_bottomGrabber = [[UIView alloc] initWithFrame:CGRectMake((homeW - gw) / 2.0, kFFBottomHomeH - 11.0, gw, 4.0)];
@@ -492,11 +502,11 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	};
 	[self buildPlaceholderForSession:_session];
 
-	/* Bottom-left & bottom-right corner resize handles, placed at the content corners above the bottom bar */
+	/* r95: attach 52x52 resize handles directly to _cardShadow so rounded-corner clip never cuts hit zone. */
 	_resizeBL = [self makeResizeCornerOnRight:NO inCardSize:cardFrame.size];
 	_resizeBR = [self makeResizeCornerOnRight:YES inCardSize:cardFrame.size];
-	[_cardClip addSubview:_resizeBL];
-	[_cardClip addSubview:_resizeBR];
+	[_cardShadow addSubview:_resizeBL];
+	[_cardShadow addSubview:_resizeBR];
 
 	_hostWin.activeHitView = _cardShadow;
 	_isDocked = NO;
@@ -560,8 +570,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	[self layoutPresentationView];
 	[_cardClip bringSubviewToFront:_topBar];
 	[_cardClip bringSubviewToFront:_bottomBar];
-	[_cardClip bringSubviewToFront:_resizeBL];
-	[_cardClip bringSubviewToFront:_resizeBR];
+	[_cardShadow bringSubviewToFront:_resizeBL];
+	[_cardShadow bringSubviewToFront:_resizeBR];
 }
 
 - (void)layoutPresentationView
@@ -645,30 +655,35 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 - (UIView *)makeResizeCornerOnRight:(BOOL)right inCardSize:(CGSize)sz
 {
-	/* r93: keep handles cleanly inside the 26 pt rounded corner with generous 38x38 hit zone. */
-	CGFloat hit = 38.0;
-	CGFloat inset = 2.0;
-	UIView *v = [[UIView alloc] initWithFrame:CGRectMake(right ? (sz.width - hit - inset) : inset,
-	    sz.height - hit - inset, hit, hit)];
+	/* r95: 52x52 hit zone mounted on _cardShadow (protruding 6pt outside _cardClip corner)
+	 * with alpha 0.015 + hitTestsAsOpaque:YES so touches reliably grab the handle over CALayerHost. */
+	CGFloat hit = 52.0;
+	CGFloat out = 6.0;
+	UIView *v = [[UIView alloc] initWithFrame:CGRectMake(right ? (sz.width - hit + out) : -out,
+	    sz.height - hit + out, hit, hit)];
 	v.autoresizingMask = (right ? UIViewAutoresizingFlexibleLeftMargin : UIViewAutoresizingFlexibleRightMargin)
 	    | UIViewAutoresizingFlexibleTopMargin;
-	v.backgroundColor = UIColor.clearColor;
+	v.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.015];
+	SEL hitSel = sel_registerName("setHitTestsAsOpaque:");
+	if ([v.layer respondsToSelector:hitSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(v.layer, hitSel, YES);
+	}
 	v.tag = right ? 1 : 0;
 
 	CAShapeLayer *arc = [CAShapeLayer layer];
 	arc.fillColor = UIColor.clearColor.CGColor;
-	arc.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.78].CGColor;
-	arc.lineWidth = 3.0;
+	arc.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.82].CGColor;
+	arc.lineWidth = 3.2;
 	arc.lineCap = kCALineCapRound;
 	arc.shadowColor = UIColor.blackColor.CGColor;
-	arc.shadowOpacity = 0.45f;
+	arc.shadowOpacity = 0.48f;
 	arc.shadowRadius = 2.0;
 	arc.shadowOffset = CGSizeZero;
 	UIBezierPath *p = [UIBezierPath bezierPath];
 	if (right) {
-		[p addArcWithCenter:CGPointMake(hit - 22, hit - 22) radius:14 startAngle:0.12 endAngle:(CGFloat)(M_PI_2 - 0.12) clockwise:YES];
+		[p addArcWithCenter:CGPointMake(hit - out - 20, hit - out - 20) radius:15 startAngle:0.10 endAngle:(CGFloat)(M_PI_2 - 0.10) clockwise:YES];
 	} else {
-		[p addArcWithCenter:CGPointMake(22, hit - 22) radius:14 startAngle:(CGFloat)(M_PI_2 + 0.12) endAngle:(CGFloat)(M_PI - 0.12) clockwise:YES];
+		[p addArcWithCenter:CGPointMake(out + 20, hit - out - 20) radius:15 startAngle:(CGFloat)(M_PI_2 + 0.10) endAngle:(CGFloat)(M_PI - 0.10) clockwise:YES];
 	}
 	arc.path = p.CGPath;
 	[v.layer addSublayer:arc];
@@ -700,11 +715,13 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		CGFloat startW = MAX(_resizeStartFrame.size.width, 1.0);
 		CGFloat startContentH = MAX(_resizeStartFrame.size.height, 100.0);
 		CGFloat contentAspect = startContentH / startW;
+		/* r95: project pan translation onto the card corner diagonal so 45-deg drags feel natural. */
+		CGFloat diagDelta = (dx + t.y * contentAspect) / (1.0 + contentAspect * contentAspect);
 		CGFloat minW = scr.width * 0.36;
 		CGFloat maxW = scr.width * 0.90;
 		CGFloat fullW = scr.width * 0.86;
 		CGFloat maxCardH = scr.height * 0.86;
-		CGFloat rawW = startW + dx;
+		CGFloat rawW = startW + diagDelta;
 		CGFloat newW = MIN(MAX(rawW, minW), maxW);
 		/* r93: outward drag past 86% + 18 pt arms fullscreen; inward push 14 pt past minW arms edge mini-dock. */
 		BOOL armFull = (rawW >= fullW + 18.0) || (vx > 650.0 && newW >= scr.width * 0.80);
@@ -843,6 +860,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
 	UIView *root = _hostWin.rootViewController.view;
 	if (gr.state == UIGestureRecognizerStateBegan) {
+		_isInteracting = YES;
 		_dragStartCenter = _cardShadow.center;
 		[self handleWindowFocused:YES];
 		[UIView animateWithDuration:0.14 animations:^{ self->_barTitle.alpha = 1.0; }];
@@ -867,6 +885,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		return;
 	}
 	if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+		_isInteracting = NO;
 		CGPoint c = _cardShadow.center;
 		HKFFDragHint chosen = _activeDragHint;
 		[self updateDragZoneHint:HKFFDragHintNone atCenter:c screen:scr];
@@ -1099,11 +1118,15 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
 	if ([note.name isEqualToString:UIKeyboardWillHideNotification]) {
+		_kbFromNotification = NO;
+		_kbMissTicks = 0;
 		[self applyKeyboardTop:scr.height];
 		return;
 	}
 	CGRect kbEnd = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
 	BOOL kbVisible = (kbEnd.origin.y < scr.height - 10.0) && (kbEnd.size.height > 60.0);
+	_kbFromNotification = kbVisible;
+	_kbMissTicks = 0;
 	[self applyKeyboardTop:(kbVisible ? kbEnd.origin.y : scr.height)];
 }
 
@@ -1149,7 +1172,12 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		}
 		return;
 	}
-	/* r91 review P1-4: the hosted app dismissed its keyboard without a SpringBoard notification:/n/t * two clean ticks in a row restore the card from the raised/scaled state. */
+	/* r95: when the keyboard height came from a SpringBoard notification, do NOT snap the card
+	 * back down just because UIRemoteKeyboardWindow is full-screen or absent from SB windows. */
+	if (_kbFromNotification) {
+		_kbMissTicks = 0;
+		return;
+	}
 	if (_kbTop < scr.height - 10.0) {
 		if (++_kbMissTicks >= 2) {
 			_kbMissTicks = 0;
@@ -1180,7 +1208,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 	CGRect target = base;
 	CGFloat gap = 8.0;
-	CGFloat minY = 8.0;
+	CGFloat minY = 58.0; /* r95: keep top drag strip clear of Dynamic Island */
 	if (top < scr.height - 10.0) {
 		CGFloat availH = MAX(top - gap - minY, 200.0);
 		if (base.size.height <= availH) {
@@ -1327,9 +1355,73 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 - (void)expandToFullscreen
 {
 	HKFreeformSceneSession *sess = _session;
+	HKFreeformPassThroughWindow *w = _hostWin;
+	UIView *card = _cardShadow;
+	UIView *clip = _cardClip;
+	UIView *ch = _contentHost;
+	if (!w || !card || !clip || !sess) {
+		_session = nil;
+		[self dismissWindowOnlyAnimated:YES];
+		[sess promoteToFullscreen];
+		[self.delegate freeformWindowDidDismiss];
+		return;
+	}
+	/* r95: seamless spring expand to fullscreen while launching the real app underneath,
+	 * then short 0.10s fade-out + invalidateBackgrounding:NO so there is no jarring flash. */
 	_session = nil;
-	[self dismissWindowOnlyAnimated:YES];
-	[sess promoteToFullscreen];
+	_hostWin = nil;
+	_outsideTapBackdrop = nil;
+	_cardShadow = nil;
+	_cardClip = nil;
+	_topBar = nil;
+	_barTitle = nil;
+	_contentHost = nil;
+	_placeholderView = nil;
+	_statusLabel = nil;
+	_resizeBL = nil;
+	_resizeBR = nil;
+	_bottomBar = nil;
+	_bottomGrabber = nil;
+	_zonePreviewLayer = nil;
+	_zoneHintBadge = nil;
+	_dockPill = nil;
+	_isDocked = NO;
+	_activeDragHint = HKFFDragHintNone;
+	_kbFromNotification = NO;
+	_kbShiftY = 0;
+	_kbTop = UIScreen.mainScreen.bounds.size.height;
+	[_kbTimer invalidate];
+	_kbTimer = nil;
+
+	CGSize scr = UIScreen.mainScreen.bounds.size;
+	CGFloat devR = ffw_device_corner_radius(scr);
+	w.userInteractionEnabled = NO;
+	[sess prepareFullscreenHandoff];
+
+	[UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:0.88 initialSpringVelocity:0.35
+	                    options:UIViewAnimationOptionCurveEaseOut animations:^{
+		card.frame = (CGRect){ CGPointZero, scr };
+		card.layer.shadowOpacity = 0.0f;
+		clip.layer.cornerRadius = devR;
+		clip.layer.borderWidth = 0.0;
+		for (UIView *sub in card.subviews) {
+			if (sub != clip) sub.alpha = 0.0;
+		}
+		for (UIView *sub in clip.subviews) {
+			if (sub != ch && sub != sess.presentationView) {
+				sub.alpha = 0.0;
+			}
+		}
+	} completion:^(BOOL finished) {
+		(void)finished;
+		[UIView animateWithDuration:0.10 animations:^{
+			w.alpha = 0.0;
+		} completion:^(BOOL done) {
+			(void)done;
+			w.hidden = YES;
+			[sess invalidateBackgrounding:NO];
+		}];
+	}];
 	[self.delegate freeformWindowDidDismiss];
 }
 

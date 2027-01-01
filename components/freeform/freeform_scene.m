@@ -64,7 +64,7 @@ hk_freeform_log(NSString *fmt, ...)
 		last_console = now;
 		console_burst = 0;
 	}
-	if (console_burst < 6) {
+	if (console_burst < 18) {
 		console_burst++;
 		allow_console = YES;
 	}
@@ -1034,6 +1034,18 @@ ff_resolve_display_name(NSString *bid)
 
 /* ---------- Fullscreen Handoff & Teardown ---------- */
 
+- (void)prepareFullscreenHandoff
+{
+	NSString *bid = [_bundleID copy];
+	CGRect restore = _hadOriginalFrame ? _savedOriginalFrame : UIScreen.mainScreen.bounds;
+	[self detachSceneObserver];
+	if (_scene && !_createdOwnScene) {
+		[self applySceneFrame:restore.size restoreMode:YES];
+	}
+	[self openAppViaWorkspace:bid];
+	hk_freeform_log(@"Prepared fullscreen handoff for %@ (%.0fx%.0f)", bid, restore.size.width, restore.size.height);
+}
+
 - (void)promoteToFullscreen
 {
 	NSString *bid = [_bundleID copy];
@@ -1042,18 +1054,57 @@ ff_resolve_display_name(NSString *bid)
 	if (_scene && !_createdOwnScene) {
 		[self applySceneFrame:restore.size restoreMode:YES];
 	}
-	[self invalidate];
+	[self invalidateBackgrounding:NO];
 	[self openAppViaWorkspace:bid];
 	hk_freeform_log(@"Promoted %@ back to fullscreen (%.0fx%.0f)", bid, restore.size.width, restore.size.height);
 }
 
 - (void)invalidate
 {
+	[self invalidateBackgrounding:YES];
+}
+
+- (void)invalidateBackgrounding:(BOOL)shouldBackground
+{
 	if (_invalidated) return;
 	_invalidated = YES;
 
 	[self detachSceneObserver];
 	[self releaseKeyboardFocus];
+
+	/* r95: when closing an existing FBScene (not promoting to fullscreen), put it back in the
+	 * background (foreground=NO, occluded=YES) and restore original frame/safeArea so audio/video stops. */
+	if (shouldBackground && _scene && !_createdOwnScene) {
+		@try {
+			CGRect restore = _hadOriginalFrame ? _savedOriginalFrame : UIScreen.mainScreen.bounds;
+			SEL updSel = sel_registerName("updateSettingsWithBlock:");
+			if ([_scene respondsToSelector:updSel]) {
+				void (^blk)(id) = ^(id s) {
+					SEL frameSel = sel_registerName("setFrame:");
+					if ([s respondsToSelector:frameSel]) {
+						((void (*)(id, SEL, CGRect))objc_msgSend)(s, frameSel, restore);
+					}
+					SEL fgSel = sel_registerName("setForeground:");
+					if ([s respondsToSelector:fgSel]) {
+						((void (*)(id, SEL, BOOL))objc_msgSend)(s, fgSel, NO);
+					}
+					SEL occSel = sel_registerName("setOccluded:");
+					if ([s respondsToSelector:occSel]) {
+						((void (*)(id, SEL, BOOL))objc_msgSend)(s, occSel, YES);
+					}
+					SEL safeSel = sel_registerName("setSafeAreaInsetsPortrait:");
+					if (_hadOriginalSafeArea && [s respondsToSelector:safeSel]) {
+						((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(s, safeSel, _savedOriginalSafeArea);
+					}
+				};
+				((void (*)(id, SEL, id))objc_msgSend)(_scene, updSel, blk);
+				hk_freeform_log(@"Backgrounded closed FBScene for %@ (restore %.0fx%.0f)",
+				    _bundleID, restore.size.width, restore.size.height);
+			}
+		} @catch (NSException *ex) {
+			hk_freeform_log(@"backgroundScene exception for %@: %@", _bundleID, ex.reason);
+		}
+	}
 
 	if (_presenter) {
 		@try {
