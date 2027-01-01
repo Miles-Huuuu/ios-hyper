@@ -1400,6 +1400,58 @@ index 22e765f..ddd2e23 100644
                                 strcmp(p, "WindowManager") == 0 ||
                                 strcmp(p, "WindowManagerControlsExtension") == 0 ||
                                 strcmp(p, "loginwindow") == 0 ||
+diff --git a/cpp/pm4-a740/src/ib_writer.cpp b/cpp/pm4-a740/src/ib_writer.cpp
+index cd58dec..90b5c65 100644
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1279,11 +1279,16 @@ NmEmitStatus IbWriter::emit_a740_sysmem_pre_ds_clear_sync() {
+ }
+ 
+ NmEmitStatus IbWriter::emit_a740_sysmem_clear_sync(bool color_cleared, bool ds_cleared) {
+-    static const bool sDisableFastClearSync = []() {
++    // PR #155: default fast clear sync off on non-A750 (incl. A840) so SYSMEM clear coherency
++    // never leaves stale CCU/UCHE lines; opt back in via NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC=0.
++    static const int sFastClearSyncOv = []() -> int {
+         const char *e = getenv("NATIVE_METAL_DISABLE_FAST_CLEAR_SYNC");
+-        return e && e[0] != '\0' && e[0] != '0';
++        if (!e || e[0] == '\0') return -1;
++        return (e[0] != '0') ? 1 : 0;
+     }();
+-    if (sDisableFastClearSync || fast_sync_disabled()) {
++    const bool disable_fast_clear_sync =
++        (sFastClearSyncOv >= 0) ? (sFastClearSyncOv != 0) : !is_a750();
++    if (disable_fast_clear_sync || fast_sync_disabled()) {
+         if (ds_cleared) {
+             const auto ev_z = CP_EVENT_WRITE7_0(
+                 .event = CCU_CLEAN_DEPTH, .write_src = EV_WRITE_USER_32B, .write_dst = EV_DST_RAM);
+@@ -1591,16 +1596,23 @@ NmEmitStatus IbWriter::emit_a740_barrier_ex(bool flush_writes, bool invalidate_r
+     // involved, all consumers read from shared L2 UCHE coherently (only WFI + CP_CCHE_INVALIDATE
+     // needed). Default ON on A840; killable via NATIVE_METAL_DISABLE_FAST_SYNC=1 or
+     // NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER=0.
+-    static const bool sA840SpOnlyNoCcuBarrier = []() {
++    // PR #155: keep A840 SP-only fast path for pure buffer writes, but do NOT skip UCHE clean +
++    // TPL1/UCHE invalidate after NM_DIRTY_IMAGE_WRITE (e.g. BlurStateCompute -> CASDFLayer),
++    // preventing background/switcher blur flicker. Override via NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER=2.
++    static const int sA840SpOnlyNoCcuBarrier = []() -> int {
+         const char *e = getenv("NATIVE_METAL_A840_SP_ONLY_NO_CCU_BARRIER");
+-        return !e || e[0] == '\0' || e[0] != '0';
++        if (!e || e[0] == '\0') return 1;
++        return atoi(e);
+     }();
+     const bool has_dirty_cp_mem = (dirty_domains_ & NM_DIRTY_CP_MEM_WRITE) != 0u;
++    const bool has_dirty_image = (dirty_domains_ & NM_DIRTY_IMAGE_WRITE) != 0u;
+     const bool dst_has_non_sp =
+         (dst_stages == 0u) || ((dst_stages & ~kShaderStages) != 0u);
+     const bool sp_only_no_ccu_barrier =
+-        sA840SpOnlyNoCcuBarrier && is_a840() && fast_ccu &&
+-        !want_ccu_clean && !has_dirty_cp_mem && !dst_has_non_sp &&
++        (sA840SpOnlyNoCcuBarrier > 0) && is_a840() && fast_ccu &&
++        !want_ccu_clean && !has_dirty_cp_mem &&
++        (!has_dirty_image || sA840SpOnlyNoCcuBarrier >= 2) &&
++        !dst_has_non_sp &&
+         ((resource_hints & 2u) == 0u);
+     if (sp_only_no_ccu_barrier) {
+         g_fs_cs_buf_only.fetch_add(1u, std::memory_order_relaxed);
 diff --git a/cpp/pm4-a740/tests/pm4_a740_test.cpp b/cpp/pm4-a740/tests/pm4_a740_test.cpp
 index 4621691..8fe1bf8 100644
 --- a/cpp/pm4-a740/tests/pm4_a740_test.cpp

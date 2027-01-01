@@ -169,6 +169,7 @@ ff_installed_app_names(void)
 
 @implementation HKCornerTriggerView {
 	CAShapeLayer *_arcHint;
+	CFAbsoluteTime _lastHitLogAt;
 }
 
 - (instancetype)initWithRightCorner:(BOOL)right rx:(CGFloat)rx ry:(CGFloat)ry
@@ -178,7 +179,9 @@ ff_installed_app_names(void)
 		_isRightCorner = right;
 		_rx = rx;
 		_ry = ry;
-		self.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.0018];
+		/* r92: alpha 0.0018 quantized to 0 in 8-bit compositing and got 0 touches in r91;
+		 * match edge_tools.m's proven 0.03 backdrop alpha for reliable hit-testing. */
+		self.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.03];
 		SEL hitSel = sel_registerName("setHitTestsAsOpaque:");
 		if ([self.layer respondsToSelector:hitSel]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(self.layer, hitSel, YES);
@@ -186,7 +189,7 @@ ff_installed_app_names(void)
 
 		_arcHint = [CAShapeLayer layer];
 		_arcHint.fillColor = UIColor.clearColor.CGColor;
-		_arcHint.strokeColor = [UIColor colorWithWhite:0.75 alpha:0.32].CGColor;
+		_arcHint.strokeColor = [UIColor colorWithWhite:0.85 alpha:0.52].CGColor;
 		_arcHint.lineWidth = 2.5;
 		_arcHint.lineCap = kCALineCapRound;
 		[self.layer addSublayer:_arcHint];
@@ -235,18 +238,21 @@ ff_installed_app_names(void)
 		return NO;
 	}
 	CGFloat norm = (dx * dx) / (_rx * _rx) + (dy * dy) / (_ry * _ry);
-	/* r91: large display corner radii eat the extreme bottom corner of the quarter ellipse;
-	 * keep a 20 pt bottom bezel strip plus a 20x44 pt patch up the outer edge (below the Tab Bar). */
-	BOOL inside = (norm <= 1.0) || dy <= 20.0 || (dx <= 20.0 && dy <= 44.0);
-	if (!inside) {
-		return NO;
+	/* r92: expand outer bezel edge slightly above the rounded display corner / Home-bar area. */
+	BOOL inside = (norm <= 1.0) || dy <= 28.0 || (dx <= 28.0 && dy <= 76.0);
+	BOOL accept = NO;
+	if (inside) {
+		/* H1: reject here (not in touchesBegan) so Control Center / Lock Screen / landscape touches pass through */
+		accept = ![self.triggerDelegate respondsToSelector:@selector(cornerViewShouldAcceptTouch:)] ||
+		    [self.triggerDelegate cornerViewShouldAcceptTouch:self];
 	}
-	/* H1: reject here (not in touchesBegan) so Control Center / Lock Screen / landscape touches pass through */
-	if ([self.triggerDelegate respondsToSelector:@selector(cornerViewShouldAcceptTouch:)] &&
-	    ![self.triggerDelegate cornerViewShouldAcceptTouch:self]) {
-		return NO;
+	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+	if (now - _lastHitLogAt >= 1.5) {
+		_lastHitLogAt = now;
+		hk_freeform_log(@"corner pointInside right=%d pt=%.0f,%.0f inside=%d accept=%d",
+		    _isRightCorner ? 1 : 0, point.x, point.y, inside ? 1 : 0, accept ? 1 : 0);
 	}
-	return YES;
+	return accept;
 }
 
 - (CGPoint)screenPointForTouch:(UITouch *)t
@@ -337,7 +343,7 @@ ff_installed_app_names(void)
 	HKCornerOverlayWindow *w = [[HKCornerOverlayWindow alloc] initWithWindowScene:scene];
 	w.rootViewController = [HKCornerOverlayRootVC new];
 	w.frame = frame;
-	w.windowLevel = 1000000 - 12 + offset;
+	w.windowLevel = 1000000 - 8 + offset;
 	w.backgroundColor = UIColor.clearColor;
 	w.opaque = NO;
 	w.rootViewController.view.backgroundColor = UIColor.clearColor;
@@ -347,9 +353,9 @@ ff_installed_app_names(void)
 - (HKCornerTriggerView *)attachTriggerOnRight:(BOOL)right cornerSize:(CGFloat)sz
 {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	/* r91: cornerSizePt is the horizontal reach; vertical reach is 1.25x (56 -> 56x70 pt). */
-	CGFloat rx = MIN(MAX(sz, 40.0), 72.0);
-	CGFloat ry = MIN(MAX(sz * 1.25, 52.0), 88.0);
+	/* r92: taller outer-edge reach (56 -> 56x78 pt) so touches land above the bottom corner cutout. */
+	CGFloat rx = MIN(MAX(sz, 44.0), 80.0);
+	CGFloat ry = MIN(MAX(sz * 1.4, 68.0), 104.0);
 	CGRect full = CGRectMake(0.0, 0.0, scr.width, scr.height);
 	/* r91: full-screen pass-through window (same proven shape as _fanWin / edge_tools.m), the trigger
 	 * view sits at the absolute screen corner; HKCornerOverlayRootVC returns nil outside the trigger. */

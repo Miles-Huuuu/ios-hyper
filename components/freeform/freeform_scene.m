@@ -98,6 +98,16 @@ ff_msg1(id target, const char *selName, id a1)
 	return [target respondsToSelector:s] ? ((id (*)(id, SEL, id))objc_msgSend)(target, s, a1) : nil;
 }
 
+static void
+ff_msg1_void(id target, const char *selName, id a1)
+{
+	if (!target) return;
+	SEL s = sel_registerName(selName);
+	if ([target respondsToSelector:s]) {
+		((void (*)(id, SEL, id))objc_msgSend)(target, s, a1);
+	}
+}
+
 static NSString *
 ff_resolve_display_name(NSString *bid)
 {
@@ -203,7 +213,7 @@ ff_resolve_display_name(NSString *bid)
 			id ident = ff_msg1(rbsIdCls, "identityForEmbeddedApplicationIdentifier:", bid);
 			id ctx = ident ? ff_msg1(ctxCls, "contextWithIdentity:", ident) : nil;
 			if (ctx) {
-				ff_msg1(ctx, "setExplanation:", @"HyperIOS-FreeformHeadlessLaunch");
+				ff_msg1_void(ctx, "setExplanation:", @"HyperIOS-FreeformHeadlessLaunch");
 				id req = [reqCls alloc];
 				SEL initSel = sel_registerName("initWithContext:");
 				if ([req respondsToSelector:initSel]) {
@@ -328,9 +338,9 @@ ff_resolve_display_name(NSString *bid)
 
 		id def = ff_msg0(defCls, "definition");
 		if (!def) def = [defCls new];
-		ff_msg1(def, "setIdentity:", identity);
-		ff_msg1(def, "setClientIdentity:", clientId);
-		ff_msg1(def, "setSpecification:", spec);
+		ff_msg1_void(def, "setIdentity:", identity);
+		ff_msg1_void(def, "setClientIdentity:", clientId);
+		ff_msg1_void(def, "setSpecification:", spec);
 
 		id params = ff_msg1(paramCls, "parametersForSpecification:", spec);
 		if (!params) {
@@ -457,7 +467,7 @@ ff_resolve_display_name(NSString *bid)
 	Class dispMgr = objc_getClass("FBDisplayManager");
 	id dispCfg = ff_msg0(dispMgr, "mainConfiguration");
 	if (dispCfg && [s respondsToSelector:sel_registerName("setDisplayConfiguration:")]) {
-		ff_msg1(s, "setDisplayConfiguration:", dispCfg);
+		ff_msg1_void(s, "setDisplayConfiguration:", dispCfg);
 	}
 	SEL frameSel = sel_registerName("setFrame:");
 	if ([s respondsToSelector:frameSel]) {
@@ -847,11 +857,18 @@ ff_resolve_display_name(NSString *bid)
 
 	@try {
 		Class mgrCls  = objc_getClass("BKSHIDEventDeliveryManager");
-		Class predCls = objc_getClass("BKSHIDEventDeferringPredicate");
-		Class tgtCls  = objc_getClass("BKSHIDEventDeferringTarget");
+		/* r92: on iOS 27 BackBoardServices, immutable BKSHIDEventDeferringPredicate/Target trap
+		 * with brk #0 inside -init/+new (uncatchable SIGTRAP -> SpringBoard respring in r91).
+		 * Only use the mutable subclasses, and verify setters before invoking them. */
+		Class predCls = objc_getClass("BKSMutableHIDEventDeferringPredicate");
+		Class tgtCls  = objc_getClass("BKSMutableHIDEventDeferringTarget");
 		Class envCls  = objc_getClass("BKSHIDEventDeferringEnvironment");
 		Class tokCls  = objc_getClass("BKSHIDEventDeferringToken");
-		if (!mgrCls || !predCls || !tgtCls || !envCls) return;
+		if (!mgrCls || !predCls || !tgtCls || !envCls) {
+			hk_freeform_log(@"Keyboard defer skipped: mutable BKS classes missing (pred=%d tgt=%d env=%d)",
+			    predCls ? 1 : 0, tgtCls ? 1 : 0, envCls ? 1 : 0);
+			return;
+		}
 
 		id mgr = ff_msg0(mgrCls, "sharedInstance");
 		SEL deferSel = sel_registerName("deferEventsMatchingPredicate:toTarget:withReason:");
@@ -867,19 +884,26 @@ ff_resolve_display_name(NSString *bid)
 		if (!env) return;
 
 		id pred = [predCls new];
-		ff_msg1(pred, "setEnvironment:", env);
+		SEL setEnvSel = sel_registerName("setEnvironment:");
+		if (!pred || ![pred respondsToSelector:setEnvSel]) {
+			hk_freeform_log(@"Keyboard defer skipped: predicate missing setEnvironment:");
+			return;
+		}
+		ff_msg1_void(pred, "setEnvironment:", env);
 
 		id target = [tgtCls new];
 		SEL setPidSel = sel_registerName("setPid:");
-		if ([target respondsToSelector:setPidSel]) {
-			((void (*)(id, SEL, pid_t))objc_msgSend)(target, setPidSel, pid);
+		if (!target || ![target respondsToSelector:setPidSel]) {
+			hk_freeform_log(@"Keyboard defer skipped: target missing setPid:");
+			return;
 		}
+		((void (*)(id, SEL, pid_t))objc_msgSend)(target, setPidSel, pid);
 		id sceneToken = ff_msg0(_scene, "identityToken");
 		NSString *tokenStr = ff_msg0(sceneToken, "stringRepresentation");
 		if (tokCls && tokenStr.length > 0 && [tokCls respondsToSelector:sel_registerName("tokenForString:")]) {
 			id bksTok = ff_msg1(tokCls, "tokenForString:", tokenStr);
 			if (bksTok) {
-				ff_msg1(target, "setToken:", bksTok);
+				ff_msg1_void(target, "setToken:", bksTok);
 			}
 		}
 
