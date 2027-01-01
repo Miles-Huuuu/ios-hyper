@@ -2688,26 +2688,33 @@ static void prefix_watch(void)
 static int serve(void)
 {
 	signal(SIGPIPE, SIG_IGN);
-	/* r80: one-time cleanup of stale ATX/ASTC SplashBoard launch snapshots so existing installed apps
-	 * rebuild clean JPEG/PNG snapshots through libhakios-xbsnap.dylib (fixes cold-launch black screen). */
+	/* r96: also sweep per-app Data container SplashBoard/Snapshots for stale ATX/ASTC files so apps
+	 * rebuild clean JPEG/PNG launch snapshots via libhakios-xbsnap.dylib. */
 	{
 		NSFileManager *fm = [NSFileManager defaultManager];
-		NSString *flag = @"/private/var/hakios/.xbsnap_r80_cleared";
+		NSString *flag = @"/private/var/hakios/.xbsnap_r96_cleared";
 		if (![fm fileExistsAtPath:flag]) {
-			NSString *sbDir = @"/private/var/mobile/Library/SplashBoard/Snapshots";
-			NSDirectoryEnumerator *en = [fm enumeratorAtPath:sbDir];
 			unsigned removed = 0;
-			for (NSString *rel in en) {
-				NSString *low = rel.lowercaseString;
-				if ([low hasSuffix:@".ktx"] || [low hasSuffix:@".atx"] || [low hasSuffix:@".ktx2"]) {
-					if ([fm removeItemAtPath:[sbDir stringByAppendingPathComponent:rel] error:nil]) {
-						removed++;
+			NSMutableArray<NSString *> *roots = [NSMutableArray arrayWithObject:@"/private/var/mobile/Library/SplashBoard/Snapshots"];
+			NSString *dataBase = @"/private/var/mobile/Containers/Data/Application";
+			for (NSString *uuid in ([fm contentsOfDirectoryAtPath:dataBase error:nil] ?: @[])) {
+				[roots addObject:[[dataBase stringByAppendingPathComponent:uuid] stringByAppendingPathComponent:@"Library/SplashBoard/Snapshots"]];
+			}
+			for (NSString *sbDir in roots) {
+				if (![fm fileExistsAtPath:sbDir]) continue;
+				NSDirectoryEnumerator *en = [fm enumeratorAtPath:sbDir];
+				for (NSString *rel in en) {
+					NSString *low = rel.lowercaseString;
+					if ([low hasSuffix:@".ktx"] || [low hasSuffix:@".atx"] || [low hasSuffix:@".ktx2"]) {
+						if ([fm removeItemAtPath:[sbDir stringByAppendingPathComponent:rel] error:nil]) {
+							removed++;
+						}
 					}
 				}
 			}
 			[fm createDirectoryAtPath:@"/private/var/hakios" withIntermediateDirectories:YES attributes:nil error:nil];
-			[@"r80\n" writeToFile:flag atomically:YES encoding:NSUTF8StringEncoding error:nil];
-			say("xbsnap r80 migration: cleared %u stale ATX/KTX SplashBoard snapshots", removed);
+			[@"r96\n" writeToFile:flag atomically:YES encoding:NSUTF8StringEncoding error:nil];
+			say("xbsnap r96 migration: cleared %u stale ATX/KTX SplashBoard snapshots across %lu roots", removed, (unsigned long)roots.count);
 		}
 	}
 	/* (20:40) pubg_probe() done (all201-203): the gap was 28 old-libstdc++ functions, now in /hakios/lib/libstdc++.6.dylib */

@@ -3036,11 +3036,13 @@ hmd_tick(void)
 		blocked_ms = hmd_us(now - since) / 1000;
 		for (uint64_t m = blocked_ms; m >= 1000; m >>= 1) bucket++;     /* 1, 2, 4, 8 ... s */
 	}
-	if (hmd_unstick_on && blocked_ms >= 400 && hmd_us(now - last_unstick) >= 1000000) {
+	/* r96: catch stalled CAImageQueue sooner (200 ms vs 400 ms) with shorter cooldown (600 ms vs 1000 ms)
+	 * to cut Aweme 15s->30s 1003 ms -nextDrawable stalls (r95 L4608/L4660). */
+	if (hmd_unstick_on && blocked_ms >= 200 && hmd_us(now - last_unstick) >= 600000) {
 		last_unstick = now;
 		hmd_unstick(layer, blocked_ms);
 	}
-	if (++ticks % 4 == 0) {
+	if (++ticks % 8 == 0) {
 		hmd_say_queue(queue, sizeof(queue), hmd_queue_of(layer));
 		snprintf(line, sizeof(line), "drawables: made %llu, handed out %llu, nil %llu, presented %llu (empty %llu), back %llu, freed %llu "
 		    "(queue held %llu), waits %llu (longest %llu ms), into it: passes %llu (views %llu), blits %llu, stores: unknown made store "
@@ -3133,7 +3135,7 @@ hmd_install(void)
 	{
 		dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
 
-		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), 250 * NSEC_PER_MSEC, 20 * NSEC_PER_MSEC);
+		dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 125 * NSEC_PER_MSEC), 125 * NSEC_PER_MSEC, 15 * NSEC_PER_MSEC);
 		dispatch_source_set_event_handler(timer, ^{ hmd_tick(); });
 		dispatch_resume(timer);
 	}

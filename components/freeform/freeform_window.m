@@ -182,7 +182,10 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	BOOL _resizeDockArmed;
 	BOOL _resizeDockRight;
 	BOOL _resizeFullArmed;
+	BOOL _bottomCloseArmed;
+	BOOL _bottomFullArmed;
 	CGFloat _dragFullProgress;
+	CGFloat _dragCloseProgress;
 	CGRect _bottomStartFrame;
 	int _kbMissTicks;
 	BOOL _isInteracting;
@@ -702,7 +705,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		_resizeStartFrame = _cardShadow.frame;
 		_resizeDockArmed = NO;
 		_resizeFullArmed = NO;
-		_resizeDockRight = right;
+		/* r96: inward push goes toward the OPPOSITE side of the grabbed corner (BL pushed right -> dock right). */
+		_resizeDockRight = !right;
 		[self.delegate freeformFireHapticSelection:NO];
 		[UIView animateWithDuration:0.14 animations:^{ self->_barTitle.alpha = 1.0; }];
 		return;
@@ -760,7 +764,12 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			_zonePreviewLayer.opacity = 1.0;
 			_zoneHintBadge.text = ffw_zh() ? @"松手全屏展开" : @"Release for Fullscreen";
 		} else if (armDock) {
-			_zonePreviewLayer.opacity = 0.0;
+			CGFloat py = MIN(MAX(CGRectGetMidY(_cardShadow.frame) - 34.0, 76.0), scr.height - 144.0);
+			CGRect dockRect = CGRectMake(_resizeDockRight ? (scr.width - 42.0) : -4.0, py, 46.0, 68.0);
+			_zonePreviewLayer.fillColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.16].CGColor;
+			_zonePreviewLayer.strokeColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.82].CGColor;
+			_zonePreviewLayer.path = [UIBezierPath bezierPathWithRoundedRect:dockRect cornerRadius:16.0].CGPath;
+			_zonePreviewLayer.opacity = 1.0;
 			_zoneHintBadge.text = ffw_zh() ? @"松手贴边挂起" : @"Release to Mini-Dock";
 		} else {
 			_zonePreviewLayer.opacity = 0.0;
@@ -788,6 +797,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		}
 		if (doDock) {
 			_dockYRatio = MIN(MAX(CGRectGetMidY(_cardShadow.frame) / MAX(scr.height, 1.0), 0.16), 0.80);
+			hk_freeform_log(@"resize inward dock -> right=%d (handle=%d)", _resizeDockRight ? 1 : 0, right ? 1 : 0);
 			[self.delegate freeformFireHapticSelection:YES];
 			[self collapseToEdgeDockOnRight:_resizeDockRight];
 			return;
@@ -1239,8 +1249,10 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}];
 }
 
-/* r91: drag the bottom-center indicator down to go fullscreen; drag it sideways to the nearest
- * edge to collapse into the mini-dock (or keep small movement as a no-op). */
+/* r96: bottom Home indicator gestures:
+ *   - Swipe UP   -> interactive shrink/fade + smooth close
+ *   - Swipe DOWN -> interactive expand + smooth fullscreen open
+ *   - Swipe LEFT/RIGHT -> dock to that edge */
 - (void)handleBottomPan:(UIPanGestureRecognizer *)gr
 {
 	if (!_cardShadow || _isDocked) return;
@@ -1250,31 +1262,76 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		_isInteracting = YES;
 		_bottomStartFrame = _cardShadow.frame;
 		_dragFullProgress = 0.0;
+		_dragCloseProgress = 0.0;
+		_bottomCloseArmed = NO;
+		_bottomFullArmed = NO;
 		[self.delegate freeformFireHapticSelection:NO];
 		[UIView animateWithDuration:0.12 animations:^{ self->_bottomGrabber.transform = CGAffineTransformMakeScale(1.25, 1.25); }];
 		return;
 	}
 	CGPoint t = [gr translationInView:root];
 	CGPoint v = [gr velocityInView:root];
+	CGFloat baseR = hk_freeform_card_corner_radius(ffw_device_corner_radius(scr), _bottomStartFrame.size.width, scr.width);
+	CGFloat devR = ffw_device_corner_radius(scr);
 	if (gr.state == UIGestureRecognizerStateChanged) {
-		if (fabs(t.y) > 4.0 && fabs(t.y) >= fabs(t.x)) {
-			/* r93: dragging the embedded Home indicator either up OR down previews fullscreen expansion */
-			CGFloat prog = MIN(MAX(fabs(t.y) / 110.0, 0.0), 1.0);
+		if (t.y < -4.0 && fabs(t.y) >= fabs(t.x)) {
+			/* Swipe UP -> close preview */
+			_dragFullProgress = 0.0;
+			_bottomFullArmed = NO;
+			CGFloat prog = MIN(MAX(-t.y / 95.0, 0.0), 1.0);
+			_dragCloseProgress = prog;
+			BOOL armed = (prog >= 0.48);
+			if (armed != _bottomCloseArmed) {
+				_bottomCloseArmed = armed;
+				[self.delegate freeformFireHapticSelection:armed];
+			}
+			_cardShadow.frame = _bottomStartFrame;
+			CGFloat sc = 1.0 - 0.14 * prog;
+			_cardShadow.transform = CGAffineTransformConcat(
+			    CGAffineTransformMakeScale(sc, sc),
+			    CGAffineTransformMakeTranslation(0.0, t.y * 0.85));
+			_cardShadow.alpha = 1.0 - 0.28 * prog;
+			_cardClip.layer.cornerRadius = baseR;
+			_cardShadow.layer.shadowOpacity = 0.30f;
+			_zonePreviewLayer.opacity = 0.0;
+			_zoneHintBadge.text = armed
+			    ? (ffw_zh() ? @"松手关闭小窗" : @"Release to Close")
+			    : (ffw_zh() ? @"继续上滑关闭" : @"Swipe up to close");
+			[_zoneHintBadge sizeToFit];
+			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
+			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, armed ? 104.0 : (scr.height - 110.0), bw, 30.0);
+			_zoneHintBadge.alpha = 1.0;
+			return;
+		}
+		if (t.y > 4.0 && fabs(t.y) >= fabs(t.x)) {
+			/* Swipe DOWN -> fullscreen expand preview */
+			_dragCloseProgress = 0.0;
+			_bottomCloseArmed = NO;
+			_cardShadow.transform = CGAffineTransformIdentity;
+			_cardShadow.alpha = 1.0;
+			CGFloat prog = MIN(MAX(t.y / 110.0, 0.0), 1.0);
 			_dragFullProgress = prog;
-			CGRect full = CGRectInset((CGRect){ CGPointZero, scr }, 6.0, 6.0);
+			BOOL armed = (prog >= 0.45);
+			if (armed != _bottomFullArmed) {
+				_bottomFullArmed = armed;
+				[self.delegate freeformFireHapticSelection:armed];
+			}
+			CGRect full = CGRectInset((CGRect){ CGPointZero, scr }, 4.0, 4.0);
 			CGRect f = CGRectMake(
 			    _bottomStartFrame.origin.x + (full.origin.x - _bottomStartFrame.origin.x) * prog,
 			    _bottomStartFrame.origin.y + (full.origin.y - _bottomStartFrame.origin.y) * prog,
 			    _bottomStartFrame.size.width + (full.size.width - _bottomStartFrame.size.width) * prog,
 			    _bottomStartFrame.size.height + (full.size.height - _bottomStartFrame.size.height) * prog);
 			_cardShadow.frame = f;
+			_cardClip.layer.cornerRadius = baseR + (devR - baseR) * prog;
+			_cardShadow.layer.shadowOpacity = 0.30f * (1.0f - (float)prog);
 			[self layoutPresentationView];
-			_zoneHintBadge.text = (prog >= 0.50)
+			_zoneHintBadge.text = armed
 			    ? (ffw_zh() ? @"松手全屏显示" : @"Release for Fullscreen")
-			    : (ffw_zh() ? @"继续滑动展开全屏" : @"Slide to expand fullscreen");
+			    : (ffw_zh() ? @"继续下滑展开全屏" : @"Slide down for Fullscreen");
 			[_zoneHintBadge sizeToFit];
 			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
-			CGFloat by = (prog >= 0.50) ? 104.0 : (scr.height - 110.0);
+			CGFloat by = armed ? 104.0 : (scr.height - 110.0);
 			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, by, bw, 30.0);
 			_zoneHintBadge.alpha = 1.0;
 			_zonePreviewLayer.opacity = 0.0;
@@ -1283,9 +1340,16 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		if (fabs(t.x) > 12.0 && fabs(t.x) > fabs(t.y)) {
 			/* Sideways drag: slide the card toward the chosen edge as a dock preview */
 			_dragFullProgress = 0.0;
+			_dragCloseProgress = 0.0;
+			_bottomCloseArmed = NO;
+			_bottomFullArmed = NO;
+			_cardShadow.transform = CGAffineTransformIdentity;
+			_cardShadow.alpha = 1.0;
 			CGFloat nx = MIN(MAX(_bottomStartFrame.origin.x + t.x, 8.0), scr.width - _bottomStartFrame.size.width - 8.0);
 			_cardShadow.frame = CGRectMake(nx, _bottomStartFrame.origin.y,
 			    _bottomStartFrame.size.width, _bottomStartFrame.size.height);
+			_cardClip.layer.cornerRadius = baseR;
+			_cardShadow.layer.shadowOpacity = 0.30f;
 			BOOL dockRight = t.x > 0;
 			HKFFDragHint hint = [_prefs[@"edgeDockEnabled"] boolValue]
 			    ? (dockRight ? HKFFDragHintDockRight : HKFFDragHintDockLeft) : HKFFDragHintNone;
@@ -1307,26 +1371,54 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			self->_bottomGrabber.transform = CGAffineTransformIdentity;
 			self->_zoneHintBadge.alpha = 0.0;
 		}];
+		BOOL closeArmed = (_dragCloseProgress >= 0.48 || (t.y < -28.0 && v.y < -600.0));
+		BOOL fullArmed = (_dragFullProgress >= 0.45 || (t.y > 28.0 && v.y > 600.0));
+		_bottomCloseArmed = NO;
+		_bottomFullArmed = NO;
+		_dragCloseProgress = 0.0;
+		_dragFullProgress = 0.0;
 		if (gr.state == UIGestureRecognizerStateCancelled) {
-			[UIView animateWithDuration:0.22 animations:^{ self->_cardShadow.frame = self->_bottomStartFrame; }];
+			[UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:0.80 initialSpringVelocity:0.2
+			                    options:UIViewAnimationOptionAllowUserInteraction animations:^{
+				self->_cardShadow.transform = CGAffineTransformIdentity;
+				self->_cardShadow.alpha = 1.0;
+				self->_cardShadow.frame = self->_bottomStartFrame;
+				self->_cardClip.layer.cornerRadius = baseR;
+				self->_cardShadow.layer.shadowOpacity = 0.30f;
+				[self layoutPresentationView];
+			} completion:nil];
 			return;
 		}
-		if (_dragFullProgress > 0.0 && (_dragFullProgress >= 0.50 || fabs(v.y) > 650.0)) {
+		if (closeArmed) {
+			hk_freeform_log(@"bottom swipe up -> close %@", _session.bundleID ?: @"?");
+			[self.delegate freeformFireHapticSelection:YES];
+			[self dismissAnimated:YES upwardClose:YES velocityY:v.y];
+			return;
+		}
+		if (fullArmed) {
+			hk_freeform_log(@"bottom swipe down -> fullscreen %@", _session.bundleID ?: @"?");
 			[self.delegate freeformFireHapticSelection:YES];
 			[self expandToFullscreen];
 			return;
 		}
 		if (fabs(t.x) > 60.0 && fabs(t.x) > fabs(t.y) && [_prefs[@"edgeDockEnabled"] boolValue]) {
 			_dockYRatio = MIN(MAX(CGRectGetMidY(_bottomStartFrame) / MAX(scr.height, 1.0), 0.16), 0.80);
-			/* restore the start frame first so the saved (restore) geometry is not the dragged preview */
+			_cardShadow.transform = CGAffineTransformIdentity;
+			_cardShadow.alpha = 1.0;
 			_cardShadow.frame = _bottomStartFrame;
+			_cardClip.layer.cornerRadius = baseR;
+			_cardShadow.layer.shadowOpacity = 0.30f;
 			[self.delegate freeformFireHapticSelection:YES];
 			[self collapseToEdgeDockOnRight:(t.x > 0)];
 			return;
 		}
-		[UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.82 initialSpringVelocity:0.2
+		[UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:0.80 initialSpringVelocity:0.2
 		                    options:UIViewAnimationOptionAllowUserInteraction animations:^{
+			self->_cardShadow.transform = CGAffineTransformIdentity;
+			self->_cardShadow.alpha = 1.0;
 			self->_cardShadow.frame = self->_bottomStartFrame;
+			self->_cardClip.layer.cornerRadius = baseR;
+			self->_cardShadow.layer.shadowOpacity = 0.30f;
 			[self layoutPresentationView];
 		} completion:nil];
 	}
@@ -1468,11 +1560,88 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}];
 }
 
+- (void)dismissAnimated:(BOOL)animated upwardClose:(BOOL)upward velocityY:(CGFloat)velY
+{
+	/* r96: defer session invalidation until the close animation completes so the card never flashes black
+	 * on frame 0; use combined shrink + shift + shadow/backdrop fade matching the spring entrance. */
+	HKFreeformSceneSession *sess = _session;
+	_session = nil;
+	HKFreeformPassThroughWindow *w = _hostWin;
+	UIView *card = _cardShadow;
+	UIView *bg = _outsideTapBackdrop;
+	_hostWin = nil;
+	_outsideTapBackdrop = nil;
+	_cardShadow = nil;
+	_cardClip = nil;
+	_topBar = nil;
+	_barTitle = nil;
+	_contentHost = nil;
+	_placeholderView = nil;
+	_statusLabel = nil;
+	_resizeBL = nil;
+	_resizeBR = nil;
+	_bottomBar = nil;
+	_bottomGrabber = nil;
+	_zonePreviewLayer = nil;
+	_zoneHintBadge = nil;
+	_dockPill = nil;
+	_isDocked = NO;
+	_activeDragHint = HKFFDragHintNone;
+	_kbFromNotification = NO;
+	_kbShiftY = 0;
+	_kbTop = UIScreen.mainScreen.bounds.size.height;
+	_resizeDockArmed = NO;
+	_resizeFullArmed = NO;
+	_bottomCloseArmed = NO;
+	_bottomFullArmed = NO;
+	_dragFullProgress = 0.0;
+	_dragCloseProgress = 0.0;
+	[_kbTimer invalidate];
+	_kbTimer = nil;
+
+	if (!w || !animated || !card) {
+		if (w) w.hidden = YES;
+		[sess invalidate];
+		[self.delegate freeformWindowDidDismiss];
+		return;
+	}
+	w.userInteractionEnabled = NO;
+	if (upward) {
+		CGFloat speed = MIN(MAX(fabs(velY) / 420.0, 0.4), 2.2);
+		CGAffineTransform endT = CGAffineTransformConcat(
+		    CGAffineTransformMakeScale(0.76, 0.76),
+		    CGAffineTransformMakeTranslation(0.0, card.transform.ty - 150.0));
+		[UIView animateWithDuration:0.24 delay:0 usingSpringWithDamping:0.92 initialSpringVelocity:speed
+		                    options:UIViewAnimationOptionCurveEaseIn animations:^{
+			card.transform = endT;
+			card.alpha = 0.0;
+			card.layer.shadowOpacity = 0.0f;
+			if (bg) bg.alpha = 0.0;
+		} completion:^(BOOL finished) {
+			(void)finished;
+			w.hidden = YES;
+			[sess invalidate];
+		}];
+	} else {
+		CGAffineTransform endT = CGAffineTransformConcat(
+		    CGAffineTransformMakeScale(0.86, 0.86),
+		    CGAffineTransformMakeTranslation(0.0, 22.0));
+		[UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+			card.transform = endT;
+			card.alpha = 0.0;
+			card.layer.shadowOpacity = 0.0f;
+			if (bg) bg.alpha = 0.0;
+		} completion:^(BOOL finished) {
+			(void)finished;
+			w.hidden = YES;
+			[sess invalidate];
+		}];
+	}
+	[self.delegate freeformWindowDidDismiss];
+}
+
 - (void)dismissAnimated:(BOOL)animated
 {
-	[_session invalidate];
-	_session = nil;
-	[self dismissWindowOnlyAnimated:animated];
-	[self.delegate freeformWindowDidDismiss];
+	[self dismissAnimated:animated upwardClose:NO velocityY:0.0];
 }
 @end

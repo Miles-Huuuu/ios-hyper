@@ -181,9 +181,10 @@ ff_installed_app_names(void)
 		_isRightCorner = right;
 		_rx = rx;
 		_ry = ry;
-		/* r95: r94's alpha 0.004 fell below cross-process compositor culling (~0.01) so preview=0
-		 * got 0 touches. Use 0.02 + hitTestsAsOpaque:YES (barely perceptible, reliably routed). */
-		self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.02];
+		/* r96: slim outer side-edge bezel strip (20 pt wide) instead of a 72x82 black corner box.
+		 * Neutral mid-gray at 0.012 + hitTestsAsOpaque:YES avoids compositor culling (<0.01) while
+		 * staying virtually invisible along the physical screen edge. */
+		self.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.012];
 		SEL hitSel = sel_registerName("setHitTestsAsOpaque:");
 		if ([self.layer respondsToSelector:hitSel]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(self.layer, hitSel, YES);
@@ -223,24 +224,16 @@ ff_installed_app_names(void)
 
 - (void)updateArcHintPathWithScale:(CGFloat)s
 {
-	/* r94: quarter-circle arc hugged tightly to the screen R-corner for Settings preview / pull glow. */
-	CGPoint anchor = CGPointMake(_isRightCorner ? _rx : 0.0, _ry);
-	CGFloat r = MIN(_rx, _ry);
-	CGFloat startA = _isRightCorner ? (CGFloat)M_PI : (CGFloat)(-M_PI_2);
-	CGFloat endA   = _isRightCorner ? (CGFloat)(M_PI * 1.5) : 0.0;
+	/* r96: vertical bezel capsule hugging the outer side edge for Settings preview / pull glow. */
+	CGRect r = CGRectInset(self.bounds, 2.0, 4.0);
+	_previewFill.path = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:MIN(r.size.width, 10.0) * 0.5].CGPath;
 
-	UIBezierPath *fp = [UIBezierPath bezierPath];
-	[fp moveToPoint:anchor];
-	[fp addArcWithCenter:anchor radius:r startAngle:startA endAngle:endA clockwise:YES];
-	[fp closePath];
-	_previewFill.path = fp.CGPath;
-
-	CGFloat arcR = MAX(r - 4.0, 24.0) * MIN(MAX(s, 0.9), 1.18);
-	UIBezierPath *p = [UIBezierPath bezierPathWithArcCenter:anchor
-	                                                 radius:arcR
-	                                             startAngle:startA + 0.14
-	                                               endAngle:endA - 0.14
-	                                              clockwise:YES];
+	CGFloat barX = _isRightCorner ? (_rx - 3.5) : 3.5;
+	CGFloat halfH = MAX(_ry * 0.34, 24.0) * MIN(MAX(s, 0.9), 1.18);
+	CGFloat midY = _ry * 0.5;
+	UIBezierPath *p = [UIBezierPath bezierPath];
+	[p moveToPoint:CGPointMake(barX, midY - halfH)];
+	[p addLineToPoint:CGPointMake(barX, midY + halfH)];
 	_arcHint.path = p.CGPath;
 }
 
@@ -263,22 +256,11 @@ ff_installed_app_names(void)
 	[CATransaction commit];
 }
 
-/* 1/4-ellipse R-corner mask anchored tightly at the bottom corner pixel */
+/* r96: flush outer side-edge bezel strip (no intrusive corner rectangle) */
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event
 {
 	(void)event;
-	if (!CGRectContainsPoint(self.bounds, point)) {
-		return NO;
-	}
-	CGFloat dx = _isRightCorner ? (_rx - point.x) : point.x;
-	CGFloat dy = _ry - point.y;
-	if (dx < 0 || dy < 0 || _rx <= 1 || _ry <= 1) {
-		return NO;
-	}
-	/* r94: hug the R-corner tightly (symmetric quarter-circle + narrow outer bezel edge),
-	 * avoiding the oversized 64x150 side rectangle from r93. */
-	CGFloat norm = (dx * dx) / (_rx * _rx) + (dy * dy) / (_ry * _ry);
-	BOOL inside = (norm <= 1.0) && (dx <= _rx) && (dy <= _ry);
+	BOOL inside = CGRectContainsPoint(self.bounds, point);
 	BOOL accept = NO;
 	if (inside) {
 		accept = ![self.triggerDelegate respondsToSelector:@selector(cornerViewShouldAcceptTouch:)] ||
@@ -287,7 +269,7 @@ ff_installed_app_names(void)
 	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	if (now - _lastHitLogAt >= 1.5) {
 		_lastHitLogAt = now;
-		hk_freeform_log(@"corner pointInside right=%d pt=%.0f,%.0f inside=%d accept=%d",
+		hk_freeform_log(@"edge pointInside right=%d pt=%.0f,%.0f inside=%d accept=%d",
 		    _isRightCorner ? 1 : 0, point.x, point.y, inside ? 1 : 0, accept ? 1 : 0);
 	}
 	return accept;
@@ -402,18 +384,19 @@ ff_installed_app_names(void)
 - (HKCornerTriggerView *)attachTriggerOnRight:(BOOL)right cornerSize:(CGFloat)sz inWindow:(HKCornerOverlayWindow *)win
 {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	/* r95: generous R-corner radius (58..84 pt) so blind corner pulls reliably land inside arc. */
-	CGFloat rx = MIN(MAX(sz + 8.0, 58.0), 84.0);
-	CGFloat ry = rx + 10.0;
-	HKCornerTriggerView *v = [[HKCornerTriggerView alloc] initWithRightCorner:right rx:rx ry:ry];
-	CGRect vf = CGRectMake(right ? (scr.width - rx) : 0.0, scr.height - ry, rx, ry);
+	/* r96: slim side-edge bezel trigger (20 pt wide, lower-side zone clear of bottom tab bars & Home indicator). */
+	CGFloat edgeW = 20.0;
+	CGFloat edgeH = MIN(MAX(sz * 2.5, 136.0), 210.0);
+	CGFloat edgeY = MAX(scr.height - edgeH - 58.0, scr.height * 0.56);
+	HKCornerTriggerView *v = [[HKCornerTriggerView alloc] initWithRightCorner:right rx:edgeW ry:edgeH];
+	CGRect vf = CGRectMake(right ? (scr.width - edgeW) : 0.0, edgeY, edgeW, edgeH);
 	v.frame = vf;
 	v.autoresizingMask = UIViewAutoresizingNone;
 	v.windowHost = win;
 	v.triggerDelegate = self;
 	v.previewVisible = _previewVisible;
 	[win.rootViewController.view addSubview:v];
-	hk_freeform_log(@"trigger attached right=%d win=%.0fx%.0f view=%.0f,%.0f %.0fx%.0f (r-corner)",
+	hk_freeform_log(@"trigger attached right=%d win=%.0fx%.0f view=%.0f,%.0f %.0fx%.0f (side-edge)",
 	    right ? 1 : 0, win.frame.size.width, win.frame.size.height, v.frame.origin.x, v.frame.origin.y,
 	    v.frame.size.width, v.frame.size.height);
 	return v;
@@ -546,12 +529,12 @@ ff_installed_app_names(void)
 	NSInteger mode = [_prefs[@"triggerMode"] integerValue];
 
 	if (!_fanOpen) {
-		if (inward > 3.0 && upward > 3.0) {
+		if (inward > 3.0 && upward >= 0.0) {
 			[view setPullGlowProgress:MIN(dist / 20.0, 1.0)];
 		}
-		if (inward > 6.0 && upward > 6.0 && dist >= 16.0) {
+		if (inward > 6.0 && upward >= 2.0 && dist >= 16.0) {
 			double angleDeg = atan2(upward, inward) * (180.0 / M_PI);
-			if (angleDeg >= 24.0 && angleDeg <= 78.0) {
+			if (angleDeg >= 16.0 && angleDeg <= 80.0) {
 				if (mode == HKFreeformTriggerCurrentApp) {
 					if (!_directArmed && dist >= 36.0) {
 						_directArmed = YES;

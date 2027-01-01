@@ -557,8 +557,11 @@ static uint32_t gov_prime_least_khz = GOV_PRIME_LEAST_KHZ, gov_main_least_khz = 
 #define GOV_IDLE_UPTIME_S       120
 #define GOV_TOUCH_MAIN_KHZ      1790000         /* level 12 (1.79 GHz, 68k power) temporary floor during finger touch */
 #define GOV_TOUCH_MS            300             /* hold 300 ms after last finger DOWN/MOVE/UP (+100 ms down hysteresis) */
+#define GOV_TOUCH_PRIME_KHZ     GOV_PRIME_ACTIVE_KHZ /* r96: 1.98 GHz prime floor on touch/launch when guard==0 */
+#define GOV_TOUCH_PRIME_MS      800             /* hold 800 ms after touch so app cold launches don't crawl at 880 MHz */
 static uint32_t gov_prime_idle_khz = GOV_PRIME_IDLE_KHZ;
 static uint32_t gov_touch_khz = GOV_TOUCH_MAIN_KHZ, gov_touch_ms = GOV_TOUCH_MS;
+static uint32_t gov_prime_touch_khz = GOV_TOUCH_PRIME_KHZ, gov_prime_touch_ms = GOV_TOUCH_PRIME_MS;
 extern uint32_t hakios_backlight_power(void) __attribute__((weak));     /* (backlight.c: 0 off, 1 on, 2 dimmed) */
 extern uint64_t hakios_touch_last_mach(void) __attribute__((weak));     /* (input.c: last finger touch mach time) */
 static int scmi_touch_event;
@@ -711,19 +714,26 @@ scmi_govern_thread(void *argument, __unused wait_result_t result)
 				}
 			}
 		}
-		/* r78: temporary main-cluster floor during active finger touch/scroll (strictly clamped to cap & guard==0) */
-		if (!prime && guard == 0 && gov_touch_khz != 0 && gov_touch_ms != 0 && hakios_touch_last_mach != NULL) {
-			uint64_t last_touch = hakios_touch_last_mach();
-			if (last_touch != 0 && now >= last_touch) {
-				uint64_t touch_ns = 0;
-				absolutetime_to_nanoseconds(now - last_touch, &touch_ns);
-				if (touch_ns < (uint64_t)gov_touch_ms * NSEC_PER_MSEC) {
-					uint32_t boost = govern_level_under(d, gov_touch_khz);
-					if (boost > cap) {
-						boost = cap;
-					}
-					if (boost > least) {
-						least = boost;
+		/* r78/r96: temporary cluster floor during active finger touch/launch (strictly clamped to cap & guard==0;
+		 * prime touch boost also requires display on so pocket/AOD wake never burns extra power). */
+		{
+			uint32_t t_khz = prime ? gov_prime_touch_khz : gov_touch_khz;
+			uint32_t t_ms = prime ? gov_prime_touch_ms : gov_touch_ms;
+			bool disp_ok = !prime || hakios_backlight_power == NULL || hakios_backlight_power() == 1;
+
+			if (guard == 0 && disp_ok && t_khz != 0 && t_ms != 0 && hakios_touch_last_mach != NULL) {
+				uint64_t last_touch = hakios_touch_last_mach();
+				if (last_touch != 0 && now >= last_touch) {
+					uint64_t touch_ns = 0;
+					absolutetime_to_nanoseconds(now - last_touch, &touch_ns);
+					if (touch_ns < (uint64_t)t_ms * NSEC_PER_MSEC) {
+						uint32_t boost = govern_level_under(d, t_khz);
+						if (boost > cap) {
+							boost = cap;
+						}
+						if (boost > least) {
+							least = boost;
+						}
 					}
 				}
 			}
@@ -831,6 +841,8 @@ scmi_govern_start(void)
 	(void)PE_parse_boot_argn("scmi_main_least", &gov_main_least_khz, sizeof(gov_main_least_khz));
 	(void)PE_parse_boot_argn("scmi_touch_khz", &gov_touch_khz, sizeof(gov_touch_khz));
 	(void)PE_parse_boot_argn("scmi_touch_ms", &gov_touch_ms, sizeof(gov_touch_ms));
+	(void)PE_parse_boot_argn("scmi_prime_touch_khz", &gov_prime_touch_khz, sizeof(gov_prime_touch_khz));
+	(void)PE_parse_boot_argn("scmi_prime_touch_ms", &gov_prime_touch_ms, sizeof(gov_prime_touch_ms));
 	{
 		extern uint64_t hakios_fast_cores(void);
 		extern uint32_t hakios_fast_cores_pri(void);
@@ -884,7 +896,7 @@ scmi_govern_start(void)
 		    scmi_found[d], scmi_khz[d][scmi_found[d]],
 		    prime ? ((scmi_fc_level[d] != NULL && gov_prime_least_khz) ? gov_prime_least_khz : GOV_LEAST_KHZ) : scmi_khz[d][scmi_floor[d]],
 		    prime ? (scmi_fc_level[d] != NULL ? scmi_top[d] : govern_level_under(d, SCMI_PRIME_KHZ)) : govern_level_under(d, scmi_main_khz),
-		    prime ? 0u : gov_touch_khz, prime ? 0u : gov_touch_ms);
+		    prime ? gov_prime_touch_khz : gov_touch_khz, prime ? gov_prime_touch_ms : gov_touch_ms);
 		if (kernel_thread_start(scmi_govern_thread, (void *)(uintptr_t)d, &thread) == KERN_SUCCESS) {
 			thread_set_thread_name(thread, prime ? "scmi-perf governor" : "scmi-perf governor (main)");
 			thread_deallocate(thread);
