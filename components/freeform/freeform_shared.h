@@ -93,6 +93,7 @@ typedef NS_ENUM(NSInteger, HKFreeformAspectPreset) {
 typedef NS_ENUM(NSInteger, HKFreeformHomeInterruptMode) {
 	HKFreeformHomeInterruptHide  = 0,  /* Edge-hide into frosted ear (default) */
 	HKFreeformHomeInterruptClose = 1,  /* Close floating window */
+	HKFreeformHomeInterruptHang  = 2,  /* Hang into mini corner window (r111) */
 };
 
 /* r106: action when tapping outside a Normal floating window */
@@ -184,7 +185,14 @@ hk_freeform_load_prefs(void)
 		}
 		d[@"tapOutsideCloses"] = @(tm != HKFreeformTapOutsideIgnore);
 	}
-	if (![d[@"homeBarInterruptMode"] isKindOfClass:[NSNumber class]]) d[@"homeBarInterruptMode"] = @(HKFreeformHomeInterruptHide);
+	if (![d[@"homeBarInterruptMode"] isKindOfClass:[NSNumber class]]) {
+		d[@"homeBarInterruptMode"] = @(HKFreeformHomeInterruptHide);
+	} else {
+		NSInteger hm = [d[@"homeBarInterruptMode"] integerValue];
+		if (hm < HKFreeformHomeInterruptHide || hm > HKFreeformHomeInterruptHang) {
+			d[@"homeBarInterruptMode"] = @(HKFreeformHomeInterruptHide);
+		}
+	}
 	if (![d[@"hapticStrength"] isKindOfClass:[NSNumber class]])     d[@"hapticStrength"] = @(HKFreeformHapticMedium);
 	if (![d[@"maxNormalWindows"] isKindOfClass:[NSNumber class]])   d[@"maxNormalWindows"] = @1;
 	if (![d[@"bannerOpensFreeform"] isKindOfClass:[NSNumber class]]) d[@"bannerOpensFreeform"] = @YES;

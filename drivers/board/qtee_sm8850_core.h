@@ -222,6 +222,7 @@ qtee8_wr_u64(uint8_t *p, uint64_t v)
 #define GF_CMD_SENSOR_INIT              0u    /* target=1002, len=0x28 (SensorDetector::init, +0x20=sec) */
 #define GF_CMD_SENSOR_DETECT            1u    /* target=1002, len=0x30 (SensorDetector::detectSensor) */
 #define GF_CMD_US_SENSOR_INIT           2u    /* target=1002, len=0x118 (UsSensor::init) */
+#define GF_CMD_HW_RESET                 12u   /* target=1002, len=0x20 (sensor_cmd_entry -> hw_reset -> gf_spi_open) */
 #define GF_CMD_SPI_TEST                 3u    /* target=1003, len=0xbc, result u32 at +0x20 */
 #define GF_CMD_GET_VERSION              105u  /* target=1010, len=0x1f0 */
 

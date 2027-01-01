@@ -577,14 +577,22 @@ my_sw_activate(id self, SEL cmd, long long env, long long mode, BOOL animated, i
 
 - (void)returnMainWorkspaceToHome
 {
-	/* r106: on iOS 27 Home-bar-only devices, clickedMenuButton alone may not dismiss the foreground app scene
-	 * (leaving a black app backdrop behind the floating window). Try SBMainWorkspace + SBHomeScreenEntity first. */
+	/* r107: iOS 27 SBMainWorkspace uses the 4-arg selector
+	 * requestTransitionWithOptions:displayConfiguration:builder:validator: (confirmed by freeform_probe.m).
+	 * Also log every branch explicitly so a silent no-op can never hide behind homeReady=0. */
 	@try {
 		id ws = ffm_shared("SBMainWorkspace");
 		Class homeEntCls = objc_getClass("SBHomeScreenEntity");
+		Class dispMgrCls = objc_getClass("FBDisplayManager");
+		id dispCfg = (dispMgrCls && [dispMgrCls respondsToSelector:sel_registerName("mainConfiguration")])
+		    ? ((id (*)(id, SEL))objc_msgSend)(dispMgrCls, sel_registerName("mainConfiguration")) : nil;
 		SEL entSel = sel_registerName("entity");
-		SEL txSel = sel_registerName("requestTransitionWithOptions:builder:");
-		if (ws && homeEntCls && [homeEntCls respondsToSelector:entSel] && [ws respondsToSelector:txSel]) {
+		SEL tx4Sel = sel_registerName("requestTransitionWithOptions:displayConfiguration:builder:validator:");
+		SEL tx2Sel = sel_registerName("requestTransitionWithOptions:builder:");
+		BOOL hasEnt = (homeEntCls && [homeEntCls respondsToSelector:entSel]);
+		BOOL hasTx4 = (ws && [ws respondsToSelector:tx4Sel]);
+		BOOL hasTx2 = (ws && [ws respondsToSelector:tx2Sel]);
+		if (ws && hasEnt && (hasTx4 || hasTx2)) {
 			id homeEnt = ((id (*)(id, SEL))objc_msgSend)(homeEntCls, entSel);
 			if (homeEnt) {
 				void (^builder)(id) = ^(id req) {
@@ -599,14 +607,34 @@ my_sw_activate(id self, SEL cmd, long long env, long long mode, BOOL animated, i
 							if ([ctx respondsToSelector:setEnt]) {
 								((void (*)(id, SEL, id))objc_msgSend)(ctx, setEnt, homeEnt);
 							}
+							SEL setAnimDis = sel_registerName("setAnimationDisabled:");
+							if ([ctx respondsToSelector:setAnimDis]) {
+								((void (*)(id, SEL, BOOL))objc_msgSend)(ctx, setAnimDis, YES);
+							}
 						};
 						((void (*)(id, SEL, id))objc_msgSend)(req, modApp, ctxBlk);
 					}
 				};
-				((void (*)(id, SEL, NSUInteger, id))objc_msgSend)(ws, txSel, 0, builder);
-				hk_freeform_log(@"returnMainWorkspaceToHome: SBMainWorkspace SBHomeScreenEntity transition requested");
-				return;
+				BOOL ok = NO;
+				if (hasTx4) {
+					BOOL (^validator)(id) = ^BOOL(id req) { (void)req; return YES; };
+					ok = ((BOOL (*)(id, SEL, NSUInteger, id, id, id))objc_msgSend)(ws, tx4Sel, 0, dispCfg, builder, validator);
+					hk_freeform_log(@"returnMainWorkspaceToHome: SBMainWorkspace 4-arg tx requested ok=%d dispCfg=%d",
+					    ok ? 1 : 0, dispCfg ? 1 : 0);
+				} else {
+					((void (*)(id, SEL, NSUInteger, id))objc_msgSend)(ws, tx2Sel, 0, builder);
+					ok = YES;
+					hk_freeform_log(@"returnMainWorkspaceToHome: SBMainWorkspace 2-arg tx requested");
+				}
+				if (ok) {
+					return;
+				}
+			} else {
+				hk_freeform_log(@"returnMainWorkspaceToHome: SBHomeScreenEntity.entity returned nil");
 			}
+		} else {
+			hk_freeform_log(@"returnMainWorkspaceToHome: ws=%s ent=%d tx4=%d tx2=%d",
+			    ws ? object_getClassName(ws) : "nil", hasEnt ? 1 : 0, hasTx4 ? 1 : 0, hasTx2 ? 1 : 0);
 		}
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"returnMainWorkspaceToHome workspace exception: %@", ex.reason);
@@ -615,12 +643,17 @@ my_sw_activate(id self, SEL cmd, long long env, long long mode, BOOL animated, i
 		id uic = ffm_shared("SBUIController");
 		SEL homeSel = sel_registerName("handleHomeButtonSinglePressUp");
 		SEL menuSel = sel_registerName("clickedMenuButton");
-		if (uic && [uic respondsToSelector:homeSel]) {
+		BOOL hasHome = (uic && [uic respondsToSelector:homeSel]);
+		BOOL hasMenu = (uic && [uic respondsToSelector:menuSel]);
+		if (hasHome) {
 			((void (*)(id, SEL))objc_msgSend)(uic, homeSel);
 			hk_freeform_log(@"returnMainWorkspaceToHome: SBUIController handleHomeButtonSinglePressUp");
-		} else if (uic && [uic respondsToSelector:menuSel]) {
+		} else if (hasMenu) {
 			((void (*)(id, SEL))objc_msgSend)(uic, menuSel);
 			hk_freeform_log(@"returnMainWorkspaceToHome: SBUIController clickedMenuButton");
+		} else {
+			hk_freeform_log(@"returnMainWorkspaceToHome: SBUIController fallback unavailable (uic=%s)",
+			    uic ? object_getClassName(uic) : "nil");
 		}
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"returnMainWorkspaceToHome exception: %@", ex.reason);
@@ -660,10 +693,11 @@ my_sw_activate(id self, SEL cmd, long long env, long long mode, BOOL animated, i
 
 - (void)openCurrentAppAfterHomeReady:(NSString *)bid fromRight:(BOOL)fromRight attempt:(int)attempt
 {
-	/* r106: wait for Home Screen (_lastLayoutFrontBid == nil) before opening the floating window
-	 * so desktop wallpaper/icons appear cleanly behind it instead of a black app container. */
+	/* r109: r108 log proved SBMainWorkspace 4-arg tx ok=1 genuinely returns Home, but
+	 * FBSDisplayLayoutMonitor took >540ms (L8017->L8055, L9093->L9121). Wait up to 1.2s
+	 * (20 x 60ms) while still opening immediately once homeReady turns true. */
 	BOOL homeReady = (_lastLayoutFrontBid == nil || [_lastLayoutFrontBid isEqualToString:@"com.apple.springboard"]);
-	if ((attempt >= 3 && homeReady) || attempt >= 9) {
+	if ((attempt >= 2 && homeReady) || attempt >= 20) {
 		hk_freeform_log(@"Current-app float opening %@ (homeReady=%d attempt=%d)", bid, homeReady ? 1 : 0, attempt);
 		[_winMgr openBundleID:bid fromRightCorner:fromRight];
 		__weak HKFreeformCoordinator *me = self;

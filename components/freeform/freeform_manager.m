@@ -40,6 +40,7 @@ ffm_app_icon(NSString *bid)
 /* ---------- Overlay Window Helpers ---------- */
 
 @interface HKMgrBackdropWindow : UIWindow
+@property (nonatomic, copy) BOOL (^pointInsideAnyCard)(CGPoint pt);
 @end
 @implementation HKMgrBackdropWindow
 + (BOOL)_isSecure { return NO; }
@@ -49,6 +50,11 @@ ffm_app_icon(NSString *bid)
 	CGSize bsz = self.bounds.size;
 	/* r100: never swallow bottom-center system Home Bar swipe-up touches. */
 	if (point.y >= bsz.height - 34.0 && point.x >= 64.0 && point.x <= bsz.width - 64.0) {
+		return nil;
+	}
+	/* r111: NEVER swallow or trigger outside-tap inside any Normal floating window card!
+	 * Prevents tap-anywhere-hangs if z-order flips or presenter returns nil hitTest. */
+	if (self.pointInsideAnyCard && self.pointInsideAnyCard(point)) {
 		return nil;
 	}
 	return [super hitTest:point withEvent:event];
@@ -139,6 +145,7 @@ ffm_app_icon(NSString *bid)
 	BOOL _systemLockedOrBlank;
 	BOOL _ccHidden;
 	BOOL _landscapeHidden;
+	CFAbsoluteTime _lastRestoreAt;
 	NSProcessInfoThermalState _thermalState;
 	dispatch_source_t _memSource;
 }
@@ -426,25 +433,45 @@ ffm_app_icon(NSString *bid)
 			_backdropWin.rootViewController = [HKMgrRootVC new];
 			_backdropWin.frame = (CGRect){ CGPointZero, scr };
 			_backdropWin.windowLevel = 810;
+			_backdropWin.layer.zPosition = 810;
 			_backdropWin.backgroundColor = UIColor.clearColor;
 			_backdropWin.opaque = NO;
+			__weak HKFreeformWindowManager *me = self;
+			_backdropWin.pointInsideAnyCard = ^BOOL(CGPoint pt) {
+				HKFreeformWindowManager *s = me;
+				if (!s) return NO;
+				for (HKFreeformWindowController *ctrl in [s controllersInMode:HKFFWindowModeNormal]) {
+					CGRect f = ctrl.currentCardFrame;
+					if (f.size.width > 20.0 && f.size.height > 20.0 &&
+					    CGRectContainsPoint(CGRectInset(f, -16.0, -16.0), pt)) {
+						return YES;
+					}
+				}
+				return NO;
+			};
 			_backdropControl = [[UIControl alloc] initWithFrame:_backdropWin.bounds];
 			_backdropControl.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.001];
 			SEL hitSel = sel_registerName("setHitTestsAsOpaque:");
 			if ([_backdropControl.layer respondsToSelector:hitSel]) {
 				((void (*)(id, SEL, BOOL))objc_msgSend)(_backdropControl.layer, hitSel, YES);
 			}
-			UITapGestureRecognizer *bdTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(sharedBackdropTapped)];
+			UITapGestureRecognizer *bdTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(sharedBackdropTapped:)];
 			bdTap.cancelsTouchesInView = NO;
 			[_backdropControl addGestureRecognizer:bdTap];
 			[_backdropWin.rootViewController.view addSubview:_backdropControl];
 		}
 		if (_backdropWin) {
+			_backdropWin.windowLevel = 810;
+			_backdropWin.layer.zPosition = 810;
 			CGSize scr = _backdropWin.bounds.size;
 			CGFloat maxH = MAX(scr.height - 36.0, 0.0);
 			CGFloat h = MIN(maxH, (_kbTop > 10.0) ? _kbTop : maxH);
 			_backdropControl.frame = CGRectMake(0, 0, scr.width, MAX(h, 0.0));
 			_backdropWin.hidden = NO;
+		}
+		/* r111: re-order all Normal windows in front AFTER showing _backdropWin so z-order never inverts. */
+		for (HKFreeformWindowController *c in sortedNormals) {
+			[c orderWindowFrontWithoutMakingKey];
 		}
 	} else if (_backdropWin) {
 		_backdropWin.hidden = YES;
@@ -464,6 +491,8 @@ ffm_app_icon(NSString *bid)
 	for (HKFreeformWindowController *c in normals) {
 		if (mode == HKFreeformHomeInterruptClose) {
 			[c dismissAnimated:YES];
+		} else if (mode == HKFreeformHomeInterruptHang) {
+			[c enterHangingOnRight:_edgeOnRight atYRatio:c.hangYRatio];
 		} else {
 			[c enterEdgeHiddenOnRight:_edgeOnRight atYRatio:_edgeYRatio];
 		}
@@ -480,12 +509,29 @@ ffm_app_icon(NSString *bid)
 	[self refreshAll];
 }
 
-- (void)sharedBackdropTapped
+- (void)sharedBackdropTapped:(UITapGestureRecognizer *)gr
 {
+	if (CFAbsoluteTimeGetCurrent() - _lastRestoreAt < 0.35) {
+		hk_freeform_log(@"shared backdrop tap IGNORED (restore cooldown)");
+		return;
+	}
 	HKFreeformWindowController *target = _focusedCtrl ?: [self controllersInMode:HKFFWindowModeNormal].lastObject;
 	if (!target) {
 		if (_backdropWin) _backdropWin.hidden = YES;
 		return;
+	}
+	if (gr && _backdropWin) {
+		CGPoint pt = [gr locationInView:_backdropWin];
+		for (HKFreeformWindowController *ctrl in [self controllersInMode:HKFFWindowModeNormal]) {
+			CGRect f = ctrl.currentCardFrame;
+			if (f.size.width > 20.0 && f.size.height > 20.0 &&
+			    CGRectContainsPoint(CGRectInset(f, -16.0, -16.0), pt)) {
+				hk_freeform_log(@"shared backdrop tap IGNORED inside card %.0f,%.0f in %@",
+				    pt.x, pt.y, NSStringFromCGRect(f));
+				[self focusController:ctrl];
+				return;
+			}
+		}
 	}
 	NSInteger outsideMode = [_prefs[@"tapOutsideMode"] integerValue];
 	if (outsideMode == HKFreeformTapOutsideHang) {
@@ -1111,6 +1157,7 @@ ffm_app_icon(NSString *bid)
 			if (next) [self focusController:next];
 		}
 	} else if (newMode == HKFFWindowModeNormal) {
+		_lastRestoreAt = CFAbsoluteTimeGetCurrent();
 		[self makeRoomForNormalExcluding:ctrl];
 		[self focusController:ctrl];
 	}

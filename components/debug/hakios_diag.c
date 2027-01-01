@@ -1172,12 +1172,15 @@ run_gfus_reprobe(FILE *out, uid_t real_uid)
 		};
 		const struct gfus_step steps[] = {
 			{ "baseInit (1000/2)",     "cmd 1000 2 0x100" },
+			{ "hwReset (1002/12)",     "cmd 1002 12 0x20" },
+			{ "post-reset hw",         "hw" },
 			{ "sdi (1002/0)",          sdi_cmd },
 			{ "getVersion (1010/105)", "cmd 1010 105 0x1f0" },
 			{ "det (1002/1)",          "cmd 1002 1 0x30" },
 			{ "usi (1002/2)",          "cmd 1002 2 0x118 0xc0=0x73706f70 0xc4=0x656c6369 0x100=0x0" },
 			{ "post-init hw",          "hw" },
 			{ "detp (1002/1)",         "cmd 1002 1 0x30" },
+			{ "hwReset-post (1002/12)","cmd 1002 12 0x20" },
 			{ "spiTest (1003/3)",      "cmd 1003 3 0xbc" },
 			{ "startTap (1000/10)",    "cmd 1000 10 0x120" },
 		};

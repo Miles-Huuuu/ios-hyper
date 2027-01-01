@@ -1,15 +1,12 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 /*
- * freeform_vc.m -- Settings > Xiaomi > 小窗 (Flyme-style Floating Window & Bottom-Corner Fan Dock).
+ * freeform_vc.m -- Settings > Xiaomi > Floating Window (Flyme-style Floating Window & Fan Dock).
  *
- * Features:
- *   - Native vector illustration card demonstrating bottom-right Fan Dock + floating window
- *   - Full trigger, gesture, window behavior, and haptic controls
- *   - Drag-to-reorder Fan Dock app picker with live app icons
- *   - Live iOS 27 runtime probe runner & monospace log viewer + one-tap defaults reset
+ * Zero QuartzCore dependency (UIKit only). Supports dynamic Chinese / English switching
+ * following the system preferred language. Diagnostics & testing live exclusively in
+ * Settings > Xiaomi > Diagnostics & Logs > Freeform.
  */
 #import "freeform_vc.h"
-#import "diag_vc.h"
 #import "freeform_shared.h"
 
 #import <objc/message.h>
@@ -18,10 +15,43 @@
 #include <math.h>
 #include <unistd.h>
 
-/* ---------- Vector Illustration Header View ---------- */
+static inline BOOL
+hk_ff_is_zh(void)
+{
+	return [NSLocale.preferredLanguages.firstObject hasPrefix:@"zh"];
+}
+
+/* Crisp iOS Settings-style 28x28 rounded SF Symbol badge (pure UIKit, no QuartzCore). */
+static UIImage *
+hk_ff_icon_badge(NSString *symbolName, UIColor *bgColor)
+{
+	CGSize sz = CGSizeMake(28.0, 28.0);
+	UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:sz];
+	return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+		(void)ctx;
+		UIBezierPath *bg = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, sz.width, sz.height)
+		                                              cornerRadius:7.0];
+		[bgColor setFill];
+		[bg fill];
+
+		UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
+		    configurationWithPointSize:14.5 weight:UIImageSymbolWeightSemibold];
+		UIImage *sym = [UIImage systemImageNamed:symbolName withConfiguration:cfg];
+		if (sym) {
+			sym = [sym imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+			CGSize isz = sym.size;
+			CGRect ir = CGRectMake(round((sz.width - isz.width) * 0.5),
+			                       round((sz.height - isz.height) * 0.5),
+			                       isz.width, isz.height);
+			[sym drawInRect:ir];
+		}
+	}];
+}
+
+/* ---------- Refined Vector Illustration Header View ---------- */
 
 @interface HKFreeformHeroView : UIView
-- (instancetype)initWithChinese:(BOOL)zh;
+- (void)updateLanguage:(BOOL)zh;
 @end
 
 @implementation HKFreeformHeroView {
@@ -30,12 +60,52 @@
 
 - (instancetype)initWithChinese:(BOOL)zh
 {
-	self = [super initWithFrame:CGRectMake(0, 0, 320, 140)];
+	self = [super initWithFrame:CGRectMake(0, 0, 390, 162)];
 	if (self) {
 		_zh = zh;
 		self.backgroundColor = UIColor.clearColor;
+		self.contentMode = UIViewContentModeRedraw;
 	}
 	return self;
+}
+
+- (void)updateLanguage:(BOOL)zh
+{
+	if (_zh != zh) {
+		_zh = zh;
+		[self setNeedsDisplay];
+	}
+}
+
+- (void)traitCollectionDidChange:(UITraitCollection *)previousTraitCollection
+{
+	[super traitCollectionDidChange:previousTraitCollection];
+	[self setNeedsDisplay];
+}
+
+- (void)drawPillLabel:(NSString *)text
+               center:(CGPoint)center
+                 dark:(BOOL)dark
+               accent:(UIColor *)accent
+{
+	UIFont *font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+	NSDictionary *attrs = @{
+		NSFontAttributeName: font,
+		NSForegroundColorAttributeName: dark ? [UIColor colorWithWhite:0.90 alpha:1] : [UIColor colorWithWhite:0.22 alpha:1]
+	};
+	CGSize ts = [text sizeWithAttributes:attrs];
+	CGFloat px = 10.0, py = 5.0;
+	CGRect r = CGRectMake(round(center.x - ts.width * 0.5 - px),
+	                      round(center.y - ts.height * 0.5 - py),
+	                      round(ts.width + px * 2.0),
+	                      round(ts.height + py * 2.0));
+	UIBezierPath *pill = [UIBezierPath bezierPathWithRoundedRect:r cornerRadius:r.size.height * 0.5];
+	[(dark ? [UIColor colorWithWhite:0.22 alpha:0.92] : [UIColor colorWithWhite:1.0 alpha:0.92]) setFill];
+	[pill fill];
+	pill.lineWidth = 0.75;
+	[[accent colorWithAlphaComponent:(dark ? 0.38 : 0.25)] setStroke];
+	[pill stroke];
+	[text drawAtPoint:CGPointMake(r.origin.x + px, r.origin.y + py) withAttributes:attrs];
 }
 
 - (void)drawRect:(CGRect)rect
@@ -43,83 +113,140 @@
 	CGContextRef ctx = UIGraphicsGetCurrentContext();
 	if (!ctx) return;
 
-	/* r90: compact 140 pt hero (was 176) so the master switch, corner toggles and mode bar fit on first screen */
-	CGContextSaveGState(ctx);
-	CGContextTranslateCTM(ctx, rect.size.width / 2.0, 0.0);
-	CGContextScaleCTM(ctx, 0.80, 0.80);
-	CGContextTranslateCTM(ctx, -rect.size.width / 2.0, 0.0);
-
 	BOOL dark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
-	UIColor *accent = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:1.0];
-	UIColor *phoneFill = dark ? [UIColor colorWithWhite:0.14 alpha:1] : [UIColor colorWithWhite:0.96 alpha:1];
-	UIColor *phoneStroke = dark ? [UIColor colorWithWhite:0.32 alpha:1] : [UIColor colorWithWhite:0.80 alpha:1];
+	UIColor *accent = UIColor.systemBlueColor;
+	UIColor *cardBg = dark ? [UIColor colorWithRed:0.11 green:0.12 blue:0.14 alpha:1.0]
+	                       : UIColor.secondarySystemGroupedBackgroundColor;
+	UIColor *cardBorder = dark ? [UIColor colorWithWhite:1.0 alpha:0.08]
+	                           : [UIColor colorWithWhite:0.0 alpha:0.06];
 
-	/* Centered phone frame */
-	CGFloat pw = 86.0, ph = 152.0;
-	CGRect phone = CGRectMake(round((rect.size.width - pw) / 2.0), 12.0, pw, ph);
-	UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:phone cornerRadius:16.0];
-	[phoneFill setFill];
+	/* Inset grouped rounded hero card */
+	CGRect card = CGRectInset(rect, 16.0, 10.0);
+	card.origin.y += 4.0;
+	card.size.height -= 4.0;
+	UIBezierPath *cardPath = [UIBezierPath bezierPathWithRoundedRect:card cornerRadius:18.0];
+	[cardBg setFill];
+	[cardPath fill];
+
+	/* Subtle soft glow inside card behind phone */
+	CGContextSaveGState(ctx);
+	[cardPath addClip];
+	CGPoint gCenter = CGPointMake(CGRectGetMidX(card), CGRectGetMidY(card) + 8.0);
+	CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+	NSArray *gColors = @[
+		(__bridge id)[[accent colorWithAlphaComponent:(dark ? 0.20 : 0.12)] CGColor],
+		(__bridge id)[[accent colorWithAlphaComponent:0.0] CGColor],
+	];
+	CGGradientRef grad = CGGradientCreateWithColors(cs, (__bridge CFArrayRef)gColors, NULL);
+	if (grad) {
+		CGContextDrawRadialGradient(ctx, grad, gCenter, 8.0, gCenter, MAX(card.size.width * 0.42, 120.0), 0);
+		CGGradientRelease(grad);
+	}
+	CGColorSpaceRelease(cs);
+	CGContextRestoreGState(ctx);
+
+	cardPath.lineWidth = 1.0;
+	[cardBorder setStroke];
+	[cardPath stroke];
+
+	/* Phone silhouette centered */
+	CGFloat pw = 76.0, ph = 118.0;
+	CGRect phone = CGRectMake(round(CGRectGetMidX(card) - pw * 0.5),
+	                          round(CGRectGetMidY(card) - ph * 0.5),
+	                          pw, ph);
+	UIBezierPath *body = [UIBezierPath bezierPathWithRoundedRect:phone cornerRadius:15.0];
+	[(dark ? [UIColor colorWithWhite:0.07 alpha:1] : [UIColor colorWithWhite:0.96 alpha:1]) setFill];
 	[body fill];
 	body.lineWidth = 2.0;
-	[phoneStroke setStroke];
+	[(dark ? [UIColor colorWithWhite:0.34 alpha:1] : [UIColor colorWithWhite:0.78 alpha:1]) setStroke];
 	[body stroke];
 
-	/* Dynamic Island dot */
-	CGRect di = CGRectMake(CGRectGetMidX(phone) - 11.0, phone.origin.y + 6.0, 22.0, 5.5);
-	[(dark ? [UIColor colorWithWhite:0.04 alpha:1] : [UIColor colorWithWhite:0.20 alpha:1]) setFill];
-	[[UIBezierPath bezierPathWithRoundedRect:di cornerRadius:2.75] fill];
+	/* Dynamic Island pill */
+	CGRect di = CGRectMake(round(CGRectGetMidX(phone) - 10.0), phone.origin.y + 5.5, 20.0, 4.8);
+	[(dark ? [UIColor colorWithWhite:0.02 alpha:1] : [UIColor colorWithWhite:0.18 alpha:1]) setFill];
+	[[UIBezierPath bezierPathWithRoundedRect:di cornerRadius:2.4] fill];
 
-	/* Floating small window inside phone */
-	CGRect win = CGRectMake(phone.origin.x + 12.0, phone.origin.y + 22.0, 50.0, 68.0);
-	UIBezierPath *winPath = [UIBezierPath bezierPathWithRoundedRect:win cornerRadius:8.5];
-	[(dark ? [UIColor colorWithWhite:0.24 alpha:0.96] : UIColor.whiteColor) setFill];
+	/* Floating mini-window inside phone */
+	CGRect win = CGRectMake(phone.origin.x + 11.0, phone.origin.y + 18.0, 46.0, 58.0);
+	UIBezierPath *winPath = [UIBezierPath bezierPathWithRoundedRect:win cornerRadius:8.0];
+	CGContextSaveGState(ctx);
+	CGContextSetShadowWithColor(ctx, CGSizeMake(0, 3), 6,
+	                            [[UIColor.blackColor colorWithAlphaComponent:(dark ? 0.55 : 0.16)] CGColor]);
+	[(dark ? [UIColor colorWithRed:0.18 green:0.20 blue:0.24 alpha:1.0] : UIColor.whiteColor) setFill];
 	[winPath fill];
+	CGContextRestoreGState(ctx);
+
 	[accent setStroke];
-	winPath.lineWidth = 1.6;
+	winPath.lineWidth = 1.4;
 	[winPath stroke];
 
-	/* Top capsule inside small window */
-	CGRect cap = CGRectMake(CGRectGetMidX(win) - 8.0, win.origin.y + 4.5, 16.0, 2.5);
-	[[accent colorWithAlphaComponent:0.75] setFill];
-	[[UIBezierPath bezierPathWithRoundedRect:cap cornerRadius:1.25] fill];
+	/* Grabber bar + skeleton rows inside floating window */
+	[[accent colorWithAlphaComponent:0.85] setFill];
+	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(CGRectGetMidX(win) - 7.5, win.origin.y + 4.0, 15.0, 2.2)
+	                            cornerRadius:1.1] fill];
 
-	/* Mock content lines inside small window */
-	[(dark ? [UIColor colorWithWhite:0.42 alpha:0.8] : [UIColor colorWithWhite:0.84 alpha:1]) setFill];
-	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(win.origin.x + 6, win.origin.y + 15, 38, 7) cornerRadius:3] fill];
-	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(win.origin.x + 6, win.origin.y + 27, 28, 5) cornerRadius:2.5] fill];
-	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(win.origin.x + 6, win.origin.y + 37, 34, 5) cornerRadius:2.5] fill];
+	UIColor *skel = dark ? [UIColor colorWithWhite:0.42 alpha:0.85] : [UIColor colorWithWhite:0.86 alpha:1.0];
+	[skel setFill];
+	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(win.origin.x + 5.5, win.origin.y + 13.0, 35.0, 6.5) cornerRadius:2.5] fill];
+	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(win.origin.x + 5.5, win.origin.y + 23.5, 25.0, 4.5) cornerRadius:2.2] fill];
+	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(win.origin.x + 5.5, win.origin.y + 32.0, 31.0, 4.5) cornerRadius:2.2] fill];
 
-	/* Bottom-right glowing corner arc + Flyme radial fan dots */
+	/* Bottom bar indicator inside floating window */
+	[(dark ? [UIColor colorWithWhite:0.65 alpha:0.6] : [UIColor colorWithWhite:0.60 alpha:0.55]) setFill];
+	[[UIBezierPath bezierPathWithRoundedRect:CGRectMake(CGRectGetMidX(win) - 8.0, CGRectGetMaxY(win) - 5.5, 16.0, 2.0)
+	                            cornerRadius:1.0] fill];
+
+	/* Bottom-right glowing Fan Dock arc + dots */
 	CGPoint anchor = CGPointMake(CGRectGetMaxX(phone) - 4.0, CGRectGetMaxY(phone) - 4.0);
-	UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:anchor radius:34.0
-	                                               startAngle:(CGFloat)(M_PI + 0.14)
-	                                                 endAngle:(CGFloat)(M_PI * 1.5 - 0.14)
+	UIBezierPath *arc = [UIBezierPath bezierPathWithArcCenter:anchor radius:29.0
+	                                               startAngle:(CGFloat)(M_PI + 0.16)
+	                                                 endAngle:(CGFloat)(M_PI * 1.5 - 0.16)
 	                                                clockwise:YES];
-	arc.lineWidth = 9.0;
+	arc.lineWidth = 7.5;
 	arc.lineCapStyle = kCGLineCapRound;
-	[[accent colorWithAlphaComponent:0.22] setStroke];
+	[[accent colorWithAlphaComponent:(dark ? 0.30 : 0.20)] setStroke];
 	[arc stroke];
 
 	for (int i = 0; i < 4; i++) {
 		double deg = 18.0 + i * 18.0;
 		double rad = deg * (M_PI / 180.0);
-		CGFloat dx = anchor.x - 34.0 * (CGFloat)cos(rad);
-		CGFloat dy = anchor.y - 34.0 * (CGFloat)sin(rad);
-		UIBezierPath *dot = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(dx - 3.6, dy - 3.6, 7.2, 7.2)];
-		[[accent colorWithAlphaComponent:(0.55 + 0.14 * i)] setFill];
+		CGFloat dx = anchor.x - 29.0 * (CGFloat)cos(rad);
+		CGFloat dy = anchor.y - 29.0 * (CGFloat)sin(rad);
+		UIBezierPath *dot = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(dx - 3.2, dy - 3.2, 6.4, 6.4)];
+		[[accent colorWithAlphaComponent:(0.58 + 0.13 * i)] setFill];
 		[dot fill];
 	}
 
-	/* Diagonal swipe arrow from bottom-right bezel inward */
+	/* Inward swipe gesture arrow */
 	UIBezierPath *arrow = [UIBezierPath bezierPath];
 	[arrow moveToPoint:CGPointMake(CGRectGetMaxX(phone) - 5.0, CGRectGetMaxY(phone) - 5.0)];
-	[arrow addLineToPoint:CGPointMake(CGRectGetMaxX(phone) - 18.0, CGRectGetMaxY(phone) - 18.0)];
-	arrow.lineWidth = 2.0;
+	[arrow addLineToPoint:CGPointMake(CGRectGetMaxX(phone) - 16.0, CGRectGetMaxY(phone) - 16.0)];
+	arrow.lineWidth = 1.8;
 	arrow.lineCapStyle = kCGLineCapRound;
 	[accent setStroke];
 	[arrow stroke];
 
-	CGContextRestoreGState(ctx);
+	/* Subtle bilingual callout pills flanking the phone */
+	CGFloat leftMid = (card.origin.x + phone.origin.x) * 0.5;
+	CGFloat rightMid = (CGRectGetMaxX(phone) + CGRectGetMaxX(card)) * 0.5;
+	if (phone.origin.x - card.origin.x >= 72.0) {
+		[self drawPillLabel:_zh ? @"自由小窗" : @"Freeform"
+		             center:CGPointMake(leftMid, phone.origin.y + 42.0)
+		               dark:dark
+		             accent:accent];
+		[self drawPillLabel:_zh ? @"贴边挂起" : @"Mini Dock"
+		             center:CGPointMake(leftMid, phone.origin.y + 82.0)
+		               dark:dark
+		             accent:accent];
+		[self drawPillLabel:_zh ? @"底角内滑" : @"Corner Swipe"
+		             center:CGPointMake(rightMid, phone.origin.y + 82.0)
+		               dark:dark
+		             accent:accent];
+		[self drawPillLabel:_zh ? @"扇形快捷" : @"Fan Dock"
+		             center:CGPointMake(rightMid, phone.origin.y + 42.0)
+		               dark:dark
+		             accent:accent];
+	}
 }
 @end
 
@@ -151,11 +278,21 @@
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
+	self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+	self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
 	NSMutableDictionary *prefs = hk_freeform_load_prefs();
 	NSArray *saved = prefs[@"fanApps"];
 	_selected = [saved isKindOfClass:[NSArray class]] ? [saved mutableCopy] : [hk_freeform_default_fan_apps() mutableCopy];
 	self.navigationItem.rightBarButtonItem = self.editButtonItem;
 	[self loadInstalledApps];
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+	[super viewWillAppear:animated];
+	_zh = hk_ff_is_zh();
+	self.title = _zh ? @"扇形快捷应用" : @"Fan Dock Apps";
+	[self.tableView reloadData];
 }
 
 - (void)loadInstalledApps
@@ -249,9 +386,9 @@
 	(void)tableView;
 	if (section == 0) {
 		return _zh
-		    ? [NSString stringWithFormat:@"已选扇形槽位（%lu / %d，点右上角可拖动排序）",
+		    ? [NSString stringWithFormat:@"已选扇形槽位（%lu / %d）",
 		        (unsigned long)_selected.count, HK_FREEFORM_MAX_FAN_APPS]
-		    : [NSString stringWithFormat:@"Fan Dock Slots (%lu / %d, Tap Edit to Reorder)",
+		    : [NSString stringWithFormat:@"Fan Dock Slots (%lu / %d)",
 		        (unsigned long)_selected.count, HK_FREEFORM_MAX_FAN_APPS];
 	}
 	return _zh ? @"可添加的应用" : @"Available Apps";
@@ -262,8 +399,8 @@
 	(void)tableView;
 	if (section == 0) {
 		return _zh
-		    ? @"顺序对应扇形弧线从下至上的排列位置；轻点已选行可移出。"
-		    : @"Order maps along the radial arc from bottom to top; tap a selected app to remove.";
+		    ? @"点击右上角“编辑”可拖动调整顺序（从下至上排列）；轻点已选行可移出。"
+		    : @"Tap Edit to drag and reorder along the arc (bottom to top); tap a selected row to remove.";
 	}
 	return nil;
 }
@@ -331,6 +468,7 @@
 		cell.accessoryType = UITableViewCellAccessoryNone;
 	}
 	cell.textLabel.text = name;
+	cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
 	cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
 	cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
 
@@ -377,27 +515,15 @@
 @implementation HKFFPrefSeg
 @end
 
-@interface HKFFPrefSlider : UISlider
-@property (nonatomic, copy) NSString *prefKey;
-@property (nonatomic, assign) double displayScale;
-@property (nonatomic, copy) NSString *unit;
-@property (nonatomic, weak) UILabel *valueLabel;
-@end
-
-@implementation HKFFPrefSlider
-@end
-
-/* ---------- Main Settings > Xiaomi > 小窗 Controller ---------- */
+/* ---------- Main Settings > Xiaomi > Floating Window Controller ---------- */
 
 typedef NS_ENUM(NSInteger, HKFFSection) {
 	HKFFSecMaster   = 0,
 	HKFFSecTrigger  = 1,
 	HKFFSecWindow   = 2,
-	HKFFSecDiag     = 3,
 	HKFFSecCount
 };
 
-/* r102: simplified Trigger section — 1 clean 3-tier preset row replaces 5 raw R-corner sliders. */
 typedef NS_ENUM(NSInteger, HKFFTrigRow) {
 	HKFFTrigRight = 0,
 	HKFFTrigLeft,
@@ -419,21 +545,10 @@ typedef NS_ENUM(NSInteger, HKFFWinRow) {
 	HKFFWinCount
 };
 
-typedef NS_ENUM(NSInteger, HKFFDiagRow) {
-	HKFFDiagDemo = 0,
-	HKFFDiagProbe,
-	HKFFDiagReset,
-	HKFFDiagCount
-};
-
 @implementation HKFreeformPrefsController {
 	BOOL _zh;
 	NSMutableDictionary *_prefs;
-	int _lastTouchToken;
-	NSInteger _lastTouchX;
-	NSInteger _lastTouchY;
-	BOOL _hasLastTouch;
-	CFAbsoluteTime _lastSliderPostAt;
+	HKFreeformHeroView *_hero;
 }
 
 - (instancetype)initWithChinese:(BOOL)zh
@@ -443,7 +558,6 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 		_zh = zh;
 		self.title = zh ? @"小窗" : @"Floating Window";
 		_prefs = hk_freeform_load_prefs();
-		_lastTouchToken = -1;
 	}
 	return self;
 }
@@ -451,11 +565,15 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	/* r106: ensure opaque grouped background during SwiftUI interactive swipe-back pops. */
+	/* Opaque grouped background for smooth interactive swipe-back pops. */
 	self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
 	self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
-	HKFreeformHeroView *hero = [[HKFreeformHeroView alloc] initWithChinese:_zh];
-	self.tableView.tableHeaderView = hero;
+	self.tableView.separatorInset = UIEdgeInsetsMake(0, 56, 0, 0);
+	if (@available(iOS 15.0, *)) {
+		self.tableView.sectionHeaderTopPadding = 12.0;
+	}
+	_hero = [[HKFreeformHeroView alloc] initWithChinese:_zh];
+	self.tableView.tableHeaderView = _hero;
 	NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
 	[nc addObserver:self selector:@selector(onAppInactive) name:UIApplicationWillResignActiveNotification object:nil];
 	[nc addObserver:self selector:@selector(onAppInactive) name:UIApplicationDidEnterBackgroundNotification object:nil];
@@ -464,10 +582,6 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 
 - (void)dealloc
 {
-	if (_lastTouchToken >= 0) {
-		notify_cancel(_lastTouchToken);
-		_lastTouchToken = -1;
-	}
 	[NSNotificationCenter.defaultCenter removeObserver:self];
 	notify_post(HK_FREEFORM_NOTIFY_PREVIEW_OFF);
 }
@@ -488,6 +602,9 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 - (void)viewWillAppear:(BOOL)animated
 {
 	[super viewWillAppear:animated];
+	_zh = hk_ff_is_zh();
+	self.title = _zh ? @"小窗" : @"Floating Window";
+	[_hero updateLanguage:_zh];
 	_prefs = hk_freeform_load_prefs();
 	[self.tableView reloadData];
 }
@@ -517,7 +634,6 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 		_prefs[@"tapOutsideCloses"] = @([val integerValue] != HKFreeformTapOutsideIgnore);
 	}
 	[_prefs writeToFile:HK_FREEFORM_PREFS_PATH atomically:YES];
-	/* H2: changing the scale/aspect preset invalidates the saved card geometry so the new formula applies */
 	if ([key isEqualToString:@"defaultScale"] || [key isEqualToString:@"contentAspectMode"]) {
 		unlink(HK_FREEFORM_STATE_PATH.UTF8String);
 	}
@@ -543,18 +659,12 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 	return NO;
 }
 
-- (BOOL)isSliderRowAtIndexPath:(NSIndexPath *)indexPath
-{
-	(void)indexPath;
-	return NO;
-}
-
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	(void)tableView;
-	if ([self isSegRowAtIndexPath:indexPath]) return 76.0;
-	if ([self isSliderRowAtIndexPath:indexPath]) return 72.0;
-	return 44.0;
+	if (indexPath.section == HKFFSecMaster) return 52.0;
+	if ([self isSegRowAtIndexPath:indexPath]) return 84.0;
+	return 48.0;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
@@ -564,7 +674,6 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 	case HKFFSecMaster:  return 1;
 	case HKFFSecTrigger: return HKFFTrigCount;
 	case HKFFSecWindow:  return HKFFWinCount;
-	case HKFFSecDiag:    return HKFFDiagCount;
 	default:             return 0;
 	}
 }
@@ -573,10 +682,9 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 {
 	(void)tableView;
 	switch (section) {
-	case HKFFSecMaster:  return _zh ? @"魅族风格自由小窗" : @"Flyme-Style Floating Window";
+	case HKFFSecMaster:  return nil;
 	case HKFFSecTrigger: return _zh ? @"底角呼出手势" : @"Bottom-Corner Trigger";
-	case HKFFSecWindow:  return _zh ? @"小窗尺寸与交互" : @"Window Size & Behavior";
-	case HKFFSecDiag:    return _zh ? @"诊断与测试" : @"Diagnostics & Testing";
+	case HKFFSecWindow:  return _zh ? @"尺寸与交互" : @"Window Size & Behavior";
 	default:             return nil;
 	}
 }
@@ -584,14 +692,18 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	(void)tableView;
-	(void)section;
-	/* r101: clean minimal settings page — no verbose section footers. */
+	if (section == HKFFSecMaster) {
+		return _zh
+		    ? @"从屏幕底角斜向内滑呼出扇形快捷菜单或将当前应用切换为自由小窗。"
+		    : @"Swipe inward from a bottom corner to open the Fan Dock or float the current app.";
+	}
 	return nil;
 }
 
 - (UISwitch *)makeSwitchForKey:(NSString *)key
 {
 	UISwitch *sw = [UISwitch new];
+	sw.onTintColor = UIColor.systemBlueColor;
 	sw.on = [_prefs[key] boolValue];
 	__weak UISwitch *wsw = sw;
 	__weak HKFreeformPrefsController *me = self;
@@ -616,7 +728,6 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 	seg.prefValues = values;
 	seg.selectedSegmentIndex = 0;
 	NSInteger bestDiff = NSIntegerMax;
-	/* M2: pick the exact match, or the nearest preset for legacy values such as r89's cornerSizePt=44 */
 	for (NSUInteger i = 0; i < values.count; i++) {
 		NSInteger diff = labs(values[i].integerValue - cur);
 		if (diff < bestDiff) {
@@ -650,100 +761,112 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 	[self setPref:seg.prefKey value:@(val)];
 }
 
-- (UITableViewCell *)sliderCellWithTitle:(NSString *)title key:(NSString *)key min:(float)minV max:(float)maxV scale:(double)scale unit:(NSString *)unit
+- (UITableViewCell *)rowCellWithTitle:(NSString *)title
+                           symbolName:(NSString *)symbolName
+                           badgeColor:(UIColor *)badgeColor
+                               detail:(NSString *)detail
+                         isDisclosure:(BOOL)isDisclosure
+                            switchKey:(NSString *)switchKey
+                               isBold:(BOOL)isBold
 {
+	/* r110: never use UITableViewCell.imageView — share the exact same leading=16pt,
+	 * 28x28pt icon badge + 12pt spacing geometry as segCellWithTitle: so EVERY icon
+	 * sits on a single crisp vertical axis across all sections and row types. */
 	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-	cell.selectionStyle = UITableViewCellSelectionStyleNone;
+	cell.selectionStyle = isDisclosure ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+	cell.separatorInset = UIEdgeInsetsMake(0, 56, 0, 0);
 
-	NSInteger cur = [_prefs[key] integerValue];
+	UIImageView *iv = [[UIImageView alloc] initWithImage:hk_ff_icon_badge(symbolName, badgeColor)];
+	iv.contentMode = UIViewContentModeScaleAspectFit;
+	iv.translatesAutoresizingMaskIntoConstraints = NO;
+	[iv.widthAnchor constraintEqualToConstant:28.0].active = YES;
+	[iv.heightAnchor constraintEqualToConstant:28.0].active = YES;
+
 	UILabel *lbl = [UILabel new];
 	lbl.text = title;
-	lbl.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+	lbl.font = isBold
+	    ? [UIFont systemFontOfSize:17.0 weight:UIFontWeightSemibold]
+	    : [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+	lbl.textColor = UIColor.labelColor;
+	lbl.numberOfLines = 1;
+	lbl.adjustsFontSizeToFitWidth = YES;
+	lbl.minimumScaleFactor = 0.85;
+	[lbl setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+	[lbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
 
-	UILabel *valLbl = [UILabel new];
-	valLbl.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
-	valLbl.textColor = UIColor.systemBlueColor;
-	valLbl.textAlignment = NSTextAlignmentRight;
-	valLbl.text = (scale < 1.0)
-	    ? [NSString stringWithFormat:@"%.1f%@", cur * scale, unit]
-	    : [NSString stringWithFormat:@"%ld%@", (long)cur, unit];
+	NSMutableArray<UIView *> *arranged = [NSMutableArray arrayWithObjects:iv, lbl, nil];
+	if (detail.length > 0) {
+		UILabel *det = [UILabel new];
+		det.text = detail;
+		det.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+		det.textColor = UIColor.secondaryLabelColor;
+		det.textAlignment = NSTextAlignmentRight;
+		[det setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+		[det setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+		[arranged addObject:det];
+	}
 
-	UIStackView *topRow = [[UIStackView alloc] initWithArrangedSubviews:@[ lbl, valLbl ]];
-	topRow.axis = UILayoutConstraintAxisHorizontal;
-	topRow.distribution = UIStackViewDistributionEqualSpacing;
+	UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:arranged];
+	row.axis = UILayoutConstraintAxisHorizontal;
+	row.alignment = UIStackViewAlignmentCenter;
+	row.spacing = 12.0;
+	row.translatesAutoresizingMaskIntoConstraints = NO;
+	[cell.contentView addSubview:row];
 
-	HKFFPrefSlider *sl = [HKFFPrefSlider new];
-	sl.minimumValue = minV;
-	sl.maximumValue = maxV;
-	sl.value = (float)MIN(MAX(cur, (NSInteger)minV), (NSInteger)maxV);
-	sl.prefKey = key;
-	sl.displayScale = scale;
-	sl.unit = unit;
-	sl.valueLabel = valLbl;
-	[sl addTarget:self action:@selector(onSliderChanged:) forControlEvents:UIControlEventValueChanged];
-	[sl addTarget:self action:@selector(onSliderFinished:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+	if (switchKey.length > 0) {
+		cell.accessoryView = [self makeSwitchForKey:switchKey];
+	} else if (isDisclosure) {
+		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+	}
 
-	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[ topRow, sl ]];
-	stack.axis = UILayoutConstraintAxisVertical;
-	stack.spacing = 4;
-	stack.translatesAutoresizingMaskIntoConstraints = NO;
-	[cell.contentView addSubview:stack];
+	CGFloat trailingPad = (switchKey.length > 0 || isDisclosure) ? 8.0 : 16.0;
 	[NSLayoutConstraint activateConstraints:@[
-		[stack.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-		[stack.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-		[stack.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
-		[stack.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+		[row.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
+		[row.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-trailingPad],
+		[row.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8.0],
+		[row.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8.0],
 	]];
 	return cell;
 }
 
-- (void)onSliderChanged:(HKFFPrefSlider *)sl
-{
-	NSInteger v = (NSInteger)llroundf(sl.value);
-	_prefs[sl.prefKey] = @(v);
-	sl.valueLabel.text = (sl.displayScale < 1.0)
-	    ? [NSString stringWithFormat:@"%.1f%@", v * sl.displayScale, sl.unit]
-	    : [NSString stringWithFormat:@"%ld%@", (long)v, sl.unit];
-	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-	if (now - _lastSliderPostAt >= 0.065) {
-		_lastSliderPostAt = now;
-		[_prefs writeToFile:HK_FREEFORM_PREFS_PATH atomically:YES];
-		notify_post(HK_FREEFORM_NOTIFY_RELOAD);
-	}
-}
-
-- (void)onSliderFinished:(HKFFPrefSlider *)sl
-{
-	NSInteger v = (NSInteger)llroundf(sl.value);
-	sl.value = (float)v;
-	_prefs[sl.prefKey] = @(v);
-	[_prefs writeToFile:HK_FREEFORM_PREFS_PATH atomically:YES];
-	notify_post(HK_FREEFORM_NOTIFY_RELOAD);
-}
-
-- (UITableViewCell *)segCellWithTitle:(NSString *)title seg:(UISegmentedControl *)seg
+- (UITableViewCell *)segCellWithTitle:(NSString *)title
+                           symbolName:(NSString *)symbolName
+                           badgeColor:(UIColor *)badgeColor
+                                  seg:(UISegmentedControl *)seg
 {
 	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 	cell.selectionStyle = UITableViewCellSelectionStyleNone;
+	cell.separatorInset = UIEdgeInsetsMake(0, 56, 0, 0);
+
+	UIImageView *iv = [[UIImageView alloc] initWithImage:hk_ff_icon_badge(symbolName, badgeColor)];
+	iv.translatesAutoresizingMaskIntoConstraints = NO;
+	[iv.widthAnchor constraintEqualToConstant:28.0].active = YES;
+	[iv.heightAnchor constraintEqualToConstant:28.0].active = YES;
 
 	UILabel *lbl = [UILabel new];
 	lbl.text = title;
-	lbl.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
-	lbl.numberOfLines = 0;
+	lbl.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+	lbl.textColor = UIColor.labelColor;
+	lbl.adjustsFontSizeToFitWidth = YES;
+	lbl.minimumScaleFactor = 0.85;
 
-	UIStackView *stack = [UIStackView new];
+	UIStackView *topRow = [[UIStackView alloc] initWithArrangedSubviews:@[ iv, lbl ]];
+	topRow.axis = UILayoutConstraintAxisHorizontal;
+	topRow.alignment = UIStackViewAlignmentCenter;
+	topRow.spacing = 12.0;
+
+	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[ topRow, seg ]];
 	stack.axis = UILayoutConstraintAxisVertical;
-	stack.spacing = 6;
+	stack.spacing = 9.0;
 	stack.translatesAutoresizingMaskIntoConstraints = NO;
-	[stack addArrangedSubview:lbl];
-	[stack addArrangedSubview:seg];
 	[cell.contentView addSubview:stack];
+
 	[NSLayoutConstraint activateConstraints:@[
-		[stack.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
-		[stack.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
-		[stack.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
-		[stack.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
-		[seg.heightAnchor constraintEqualToConstant:32],
+		[stack.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16.0],
+		[stack.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16.0],
+		[stack.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:10.0],
+		[stack.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-10.0],
+		[seg.heightAnchor constraintEqualToConstant:32.0],
 	]];
 	return cell;
 }
@@ -758,7 +881,10 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			                                   values:@[ @(HKFreeformCornerPresetCompact), @(HKFreeformCornerPresetStandard), @(HKFreeformCornerPresetWide) ]
 			                                      key:@"cornerPreset"
 			                                  current:[_prefs[@"cornerPreset"] integerValue]];
-			return [self segCellWithTitle:_zh ? @"底部呼出范围" : @"Bottom-Corner Range" seg:seg];
+			return [self segCellWithTitle:_zh ? @"底部呼出范围" : @"Corner Trigger Range"
+			                   symbolName:@"hand.draw.fill"
+			                   badgeColor:UIColor.systemTealColor
+			                          seg:seg];
 		}
 		if (indexPath.section == HKFFSecTrigger && indexPath.row == HKFFTrigFanIconSize) {
 			HKFFPrefSeg *seg = [self makeSegWithItems:@[
@@ -766,7 +892,10 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			                                   values:@[ @34, @40, @46 ]
 			                                      key:@"fanIconSizePt"
 			                                  current:[_prefs[@"fanIconSizePt"] integerValue]];
-			return [self segCellWithTitle:_zh ? @"扇形图标大小" : @"Fan Icon Size" seg:seg];
+			return [self segCellWithTitle:_zh ? @"扇形图标大小" : @"Fan Icon Size"
+			                   symbolName:@"circle.grid.3x3.fill"
+			                   badgeColor:UIColor.systemPurpleColor
+			                          seg:seg];
 		}
 		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinScale) {
 			HKFFPrefSeg *seg = [self makeSegWithItems:@[
@@ -774,22 +903,31 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			                                   values:@[ @(HKFreeformScaleCompact), @(HKFreeformScaleStandard), @(HKFreeformScaleLarge) ]
 			                                      key:@"defaultScale"
 			                                  current:[_prefs[@"defaultScale"] integerValue]];
-			return [self segCellWithTitle:_zh ? @"默认小窗尺寸（宽度）" : @"Default Window Width" seg:seg];
+			return [self segCellWithTitle:_zh ? @"默认小窗宽度" : @"Default Window Width"
+			                   symbolName:@"arrow.up.left.and.arrow.down.right"
+			                   badgeColor:UIColor.systemBlueColor
+			                          seg:seg];
 		}
 		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinAspect) {
 			HKFFPrefSeg *seg = [self makeSegWithItems:@[ @"5:7", @"4:6" ]
 			                                   values:@[ @(HKFreeformAspect5x7), @(HKFreeformAspect4x6) ]
 			                                      key:@"contentAspectMode"
 			                                  current:[_prefs[@"contentAspectMode"] integerValue]];
-			return [self segCellWithTitle:_zh ? @"小窗内容比例（高:宽）" : @"Content Aspect (H:W)" seg:seg];
+			return [self segCellWithTitle:_zh ? @"内容比例（高:宽）" : @"Content Aspect (H:W)"
+			                   symbolName:@"aspectratio.fill"
+			                   badgeColor:UIColor.systemCyanColor
+			                          seg:seg];
 		}
 		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinHomeBarMode) {
 			HKFFPrefSeg *seg = [self makeSegWithItems:@[
-				_zh ? @"贴边隐藏" : @"Edge Hide", _zh ? @"直接关闭" : @"Close" ]
-			                                   values:@[ @(HKFreeformHomeInterruptHide), @(HKFreeformHomeInterruptClose) ]
+				_zh ? @"贴边隐藏" : @"Edge Hide", _zh ? @"挂起" : @"Hang", _zh ? @"直接关闭" : @"Close" ]
+			                                   values:@[ @(HKFreeformHomeInterruptHide), @(HKFreeformHomeInterruptHang), @(HKFreeformHomeInterruptClose) ]
 			                                      key:@"homeBarInterruptMode"
 			                                  current:[_prefs[@"homeBarInterruptMode"] integerValue]];
-			return [self segCellWithTitle:_zh ? @"系统小白条上滑打断小窗" : @"Home Bar Interrupts Window" seg:seg];
+			return [self segCellWithTitle:_zh ? @"小白条上滑打断" : @"Home Bar Interrupt"
+			                   symbolName:@"rectangle.bottomthird.inset.filled"
+			                   badgeColor:UIColor.systemIndigoColor
+			                          seg:seg];
 		}
 		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinTapOutside) {
 			HKFFPrefSeg *seg = [self makeSegWithItems:@[
@@ -797,7 +935,10 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			                                   values:@[ @(HKFreeformTapOutsideClose), @(HKFreeformTapOutsideHang), @(HKFreeformTapOutsideIgnore) ]
 			                                      key:@"tapOutsideMode"
 			                                  current:[_prefs[@"tapOutsideMode"] integerValue]];
-			return [self segCellWithTitle:_zh ? @"点击小窗外空白处" : @"Tap Outside Window" seg:seg];
+			return [self segCellWithTitle:_zh ? @"点击小窗外空白处" : @"Tap Outside Window"
+			                   symbolName:@"hand.tap.fill"
+			                   badgeColor:UIColor.systemOrangeColor
+			                          seg:seg];
 		}
 		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinHaptics) {
 			HKFFPrefSeg *seg = [self makeSegWithItems:@[
@@ -805,7 +946,10 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			                                   values:@[ @(HKFreeformHapticOff), @(HKFreeformHapticLight), @(HKFreeformHapticMedium), @(HKFreeformHapticCrisp) ]
 			                                      key:@"hapticStrength"
 			                                  current:[_prefs[@"hapticStrength"] integerValue]];
-			return [self segCellWithTitle:_zh ? @"触感反馈" : @"Haptic Feedback" seg:seg];
+			return [self segCellWithTitle:_zh ? @"触感反馈" : @"Haptic Feedback"
+			                   symbolName:@"iphone.radiowaves.left.and.right"
+			                   badgeColor:UIColor.systemPinkColor
+			                          seg:seg];
 		}
 		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinMultiMode) {
 			HKFFPrefSeg *seg = [self makeSegWithItems:@[
@@ -813,84 +957,81 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			                                   values:@[ @1, @2 ]
 			                                      key:@"maxNormalWindows"
 			                                  current:[_prefs[@"maxNormalWindows"] integerValue]];
-			return [self segCellWithTitle:_zh ? @"多小窗并发模式（默认单活省电）" : @"Multi-Window Mode" seg:seg];
+			return [self segCellWithTitle:_zh ? @"多小窗并发" : @"Concurrent Windows"
+			                   symbolName:@"square.stack.3d.up.fill"
+			                   badgeColor:UIColor.systemIndigoColor
+			                          seg:seg];
 		}
 	}
 
-	BOOL isDisclosure = (indexPath.section == HKFFSecTrigger && indexPath.row == HKFFTrigFanApps)
-	    || (indexPath.section == HKFFSecDiag && indexPath.row == HKFFDiagProbe);
-	UITableViewCell *cell = [[UITableViewCell alloc]
-	    initWithStyle:isDisclosure ? UITableViewCellStyleValue1 : UITableViewCellStyleDefault
-	  reuseIdentifier:nil];
-	cell.selectionStyle = UITableViewCellSelectionStyleNone;
-	cell.textLabel.numberOfLines = 0;
-
 	if (indexPath.section == HKFFSecMaster) {
-		cell.textLabel.text = _zh ? @"启用小窗模式" : @"Enable Floating Window";
-		cell.accessoryView = [self makeSwitchForKey:@"enabled"];
-		return cell;
+		return [self rowCellWithTitle:_zh ? @"启用小窗模式" : @"Enable Floating Window"
+		                   symbolName:@"rectangle.on.rectangle.fill"
+		                   badgeColor:UIColor.systemBlueColor
+		                       detail:nil
+		                 isDisclosure:NO
+		                    switchKey:@"enabled"
+		                       isBold:YES];
 	}
 
 	if (indexPath.section == HKFFSecTrigger) {
 		switch ((HKFFTrigRow)indexPath.row) {
 		case HKFFTrigRight:
-			cell.textLabel.text = _zh ? @"右下角内滑呼出" : @"Bottom-Right Corner Swipe";
-			cell.accessoryView = [self makeSwitchForKey:@"bottomRightTrigger"];
-			break;
+			return [self rowCellWithTitle:_zh ? @"右下角内滑呼出" : @"Bottom-Right Corner Swipe"
+			                   symbolName:@"arrow.up.left.circle.fill"
+			                   badgeColor:UIColor.systemBlueColor
+			                       detail:nil
+			                 isDisclosure:NO
+			                    switchKey:@"bottomRightTrigger"
+			                       isBold:NO];
 		case HKFFTrigLeft:
-			cell.textLabel.text = _zh ? @"左下角内滑呼出" : @"Bottom-Left Corner Swipe";
-			cell.accessoryView = [self makeSwitchForKey:@"bottomLeftTrigger"];
-			break;
+			return [self rowCellWithTitle:_zh ? @"左下角内滑呼出" : @"Bottom-Left Corner Swipe"
+			                   symbolName:@"arrow.up.right.circle.fill"
+			                   badgeColor:UIColor.systemBlueColor
+			                       detail:nil
+			                 isDisclosure:NO
+			                    switchKey:@"bottomLeftTrigger"
+			                       isBold:NO];
 		case HKFFTrigFanApps: {
 			NSArray *apps = _prefs[@"fanApps"];
-			cell.textLabel.text = _zh ? @"扇形快捷应用" : @"Fan Dock Apps";
-			cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu / %d", (unsigned long)apps.count, HK_FREEFORM_MAX_FAN_APPS];
-			cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-			cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-			break;
+			NSString *det = [NSString stringWithFormat:@"%lu / %d", (unsigned long)apps.count, HK_FREEFORM_MAX_FAN_APPS];
+			return [self rowCellWithTitle:_zh ? @"扇形快捷应用" : @"Fan Dock Apps"
+			                   symbolName:@"square.grid.2x2.fill"
+			                   badgeColor:UIColor.systemOrangeColor
+			                       detail:det
+			                 isDisclosure:YES
+			                    switchKey:nil
+			                       isBold:NO];
 		}
 		default:
 			break;
 		}
-		return cell;
 	}
 
 	if (indexPath.section == HKFFSecWindow) {
 		switch ((HKFFWinRow)indexPath.row) {
 		case HKFFWinEdgeDock:
-			cell.textLabel.text = _zh ? @"允许贴边迷你挂起" : @"Edge Mini-Dock";
-			cell.accessoryView = [self makeSwitchForKey:@"edgeDockEnabled"];
-			break;
+			return [self rowCellWithTitle:_zh ? @"允许贴边迷你挂起" : @"Edge Mini-Dock"
+			                   symbolName:@"sidebar.right"
+			                   badgeColor:UIColor.systemGreenColor
+			                       detail:nil
+			                 isDisclosure:NO
+			                    switchKey:@"edgeDockEnabled"
+			                       isBold:NO];
 		case HKFFWinAvoidLandscape:
-			cell.textLabel.text = _zh ? @"横屏防误触" : @"Suppress In Landscape";
-			cell.accessoryView = [self makeSwitchForKey:@"avoidLandscape"];
-			break;
+			return [self rowCellWithTitle:_zh ? @"横屏防误触" : @"Suppress in Landscape"
+			                   symbolName:@"rectangle.landscape.rotate"
+			                   badgeColor:UIColor.systemRedColor
+			                       detail:nil
+			                 isDisclosure:NO
+			                    switchKey:@"avoidLandscape"
+			                       isBold:NO];
 		default:
 			break;
 		}
-		return cell;
 	}
 
-	/* HKFFSecDiag */
-	cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-	switch ((HKFFDiagRow)indexPath.row) {
-	case HKFFDiagDemo:
-		cell.textLabel.text = _zh ? @"测试小窗（呼出示例浮窗）" : @"Test Floating Window";
-		cell.textLabel.textColor = UIColor.systemBlueColor;
-		break;
-	case HKFFDiagProbe:
-		cell.textLabel.text = _zh ? @"小窗探针与日志" : @"Freeform Probe & Logs";
-		cell.detailTextLabel.text = @"";
-		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-		break;
-	case HKFFDiagReset:
-		cell.textLabel.text = _zh ? @"恢复默认设置并重置位置" : @"Restore Defaults & Reset Position";
-		cell.textLabel.textColor = UIColor.systemRedColor;
-		break;
-	default:
-		break;
-	}
-	return cell;
+	return [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
@@ -906,23 +1047,6 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			}
 		}];
 		[self.navigationController pushViewController:vc animated:YES];
-		return;
-	}
-
-	if (indexPath.section == HKFFSecDiag) {
-		if (indexPath.row == HKFFDiagDemo) {
-			notify_post(HK_FREEFORM_NOTIFY_DEMO);
-		} else if (indexPath.row == HKFFDiagProbe) {
-			HKDiagController *diag = [[HKDiagController alloc] initWithChinese:_zh initialCategory:@"freeform"];
-			[self.navigationController pushViewController:diag animated:YES];
-		} else if (indexPath.row == HKFFDiagReset) {
-			unlink(HK_FREEFORM_PREFS_PATH.UTF8String);
-			unlink(HK_FREEFORM_STATE_PATH.UTF8String);
-			_prefs = hk_freeform_load_prefs();
-			notify_post(HK_FREEFORM_NOTIFY_RESET);
-			notify_post(HK_FREEFORM_NOTIFY_RELOAD);
-			[self.tableView reloadData];
-		}
 	}
 }
 @end

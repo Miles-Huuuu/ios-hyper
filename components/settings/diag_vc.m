@@ -324,7 +324,7 @@ extern char **environ;
 - (void)onFFReset
 {
 	notify_post(HK_FREEFORM_NOTIFY_RESET);
-	_hintLabel.text = [self t:@"已请求关闭全部小窗并重置位置（设置可在「小窗」页恢复默认）。" en:@"Dismiss-all & reset geometry requested."];
+	_hintLabel.text = [self t:@"已请求关闭全部小窗并重置位置。" en:@"Dismiss-all & reset geometry requested."];
 	_hintLabel.textColor = UIColor.secondaryLabelColor;
 }
 

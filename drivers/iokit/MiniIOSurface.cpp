@@ -996,6 +996,20 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		if (alloc != 0 && wrapped == NULL) {
 			IOLog("MiniIOSurface: alloc size %u too small for %ux%u '%.4s', using %llu\n", alloc, width, height,
 			    (const char *) &format, needed);
+			static uint32_t sSmallDumpCount = 0;
+			if (sSmallDumpCount < 4) {
+				sSmallDumpCount++;
+				IOLog("MiniIOSurface: diag #%u fmt=%#x planes=%u off=%u bpr=%llu bpe=%u ew=%u eh=%u lossless=%d\n",
+				    sSmallDumpCount, format, planeCount, offset, (unsigned long long) bpr, bpe, ew, eh, lossless ? 1 : 0);
+				for (uint32_t pi = 0; pi < planeCount && pi < MINISURF_MAX_PLANES; pi++) {
+					const struct minisurf_plane * dp = &s->planes[pi];
+					IOLog("MiniIOSurface:   plane[%u]: %ux%u bpr=%u bpe=%u ew=%u eh=%u size=%u off=%u ext=%u,%u,%u,%u\n",
+					    pi, dp->width, dp->height, dp->bytesPerRow, dp->bytesPerElement,
+					    dp->elementWidth, dp->elementHeight, dp->size, dp->offset,
+					    dp->extendedPixels[0], dp->extendedPixels[1],
+					    dp->extendedPixels[2], dp->extendedPixels[3]);
+				}
+			}
 		}
 		if (needed > MINISURF_MAX_ALLOC) {
 			s->release();

@@ -406,32 +406,49 @@ battery_post_notifications(void)
 
 /* ---- the lock screen's clock without a GPU ------------------------------------------------------- */
 
-#define HAKIOS_GL "/hakios/lib/libhakios-gl.dylib"
+#define HAKIOS_GL    "/hakios/lib/libhakios-gl.dylib"
+#define HAKIOS_METAL "/hakios/lib/HakiosMetal.bundle/HakiosMetal"
 
-/* Does the window server draw with OpenGL ES? The same question, asked the same way, as opengl_es() in inject.c. */
+static bool
+boot_arg_zero(const char *arguments, const char *key)
+{
+	size_t klen = strlen(key);
+	const char *at;
+
+	for (at = arguments; (at = strstr(at, key)) != NULL; at += klen) {
+		if ((at == arguments || at[-1] == ' ') && at[klen] == '=') {
+			return at[klen + 1] == '0';
+		}
+	}
+	return false;
+}
+
+/* Does the window server draw with a GPU (Metal on iOS 26/27 or OpenGL ES on 16.5)? */
 static bool
 gpu_draws(void)
 {
 	char arguments[1024] = "";
 	size_t size = sizeof(arguments) - 1;
-	const char *argument;
+	bool has_args = (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0);
+	bool has_gl = (access(HAKIOS_GL, R_OK) == 0);
+	bool has_metal = (access(HAKIOS_METAL, R_OK) == 0);
 	io_service_t gpu;
 
-	if (access(HAKIOS_GL, R_OK) != 0) {
+	if (!has_gl && !has_metal) {
 		return false;
 	}
-	if (sysctlbyname("kern.bootargs", arguments, &size, NULL, 0) == 0) {
-		for (argument = arguments; (argument = strstr(argument, "gl=")) != NULL; argument += 3) {
-			if (argument == arguments || argument[-1] == ' ') {
-				return argument[3] != '0';
-			}
-		}
+	if (has_args && (boot_arg_zero(arguments, "gpu") ||
+	    (!has_metal && boot_arg_zero(arguments, "gl")) ||
+	    (!has_gl && boot_arg_zero(arguments, "metal")))) {
+		return false;
 	}
 	gpu = IOServiceGetMatchingService(0, IOServiceMatching("HakiosGPU"));
 	if (gpu != 0) {
 		IOObjectRelease(gpu);
+		return true;
 	}
-	return gpu != 0;
+	/* iOS 27 Metal/NativeMetal V2 builds may expose HakiosMetal.bundle without HakiosGPU matching here. */
+	return has_metal && (!has_args || !boot_arg_zero(arguments, "metal"));
 }
 
 /*
@@ -450,6 +467,10 @@ static void
 plain_vibrancy(void)
 {
 	if (gpu_draws()) {
+		/* r110: actively clear any stale persisted BSUIVibrancyEffectViewDisabled=YES left by older builds. */
+		CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), kCFBooleanFalse, kCFPreferencesCurrentApplication);
+		CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication);
+		say("hakios: SpringBoard: GPU draws, vibrant views enabled (glass clock allowed; cleared disabled pref)\n");
 		return;
 	}
 	CFPreferencesSetAppValue(CFSTR("BSUIVibrancyEffectViewDisabled"), kCFBooleanTrue, kCFPreferencesCurrentApplication);

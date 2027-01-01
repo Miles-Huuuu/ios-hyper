@@ -324,13 +324,17 @@ qtee8_log_fp_hw_state(void)
 	}
 	if (gcc_p18 && gcc_p23 && gcc_p52) {
 		uint32_t vote   = *(volatile uint32_t *)(gcc_p52 + (QTEE8_GCC_QUP1_VOTE    & 0xfffUL));
+		uint32_t v00    = *(volatile uint32_t *)(gcc_p52 + 0x000UL);
+		uint32_t v04    = *(volatile uint32_t *)(gcc_p52 + 0x004UL);
+		uint32_t v0c    = *(volatile uint32_t *)(gcc_p52 + 0x00cUL);
+		uint32_t v10    = *(volatile uint32_t *)(gcc_p52 + 0x010UL);
 		uint32_t c_maxi = *(volatile uint32_t *)(gcc_p23 + (QTEE8_GCC_CBCR_M_AXI   & 0xfffUL));
 		uint32_t c_sahb = *(volatile uint32_t *)(gcc_p23 + (QTEE8_GCC_CBCR_S_AHB   & 0xfffUL));
 		uint32_t c_core = *(volatile uint32_t *)(gcc_p23 + (QTEE8_GCC_CBCR_CORE    & 0xfffUL));
 		uint32_t c_2x   = *(volatile uint32_t *)(gcc_p23 + (QTEE8_GCC_CBCR_CORE_2X & 0xfffUL));
 		uint32_t c_se0  = *(volatile uint32_t *)(gcc_p18 + (QTEE8_GCC_CBCR_SE0     & 0xfffUL));
-		hakios_say("qtee8: fp_gcc: qup1_vote=%#x m_axi=%#x s_ahb=%#x core=%#x core2x=%#x se0=%#x\n",
-		    vote, c_maxi, c_sahb, c_core, c_2x, c_se0);
+		hakios_say("qtee8: fp_gcc: qup1_vote=%#x m_axi=%#x s_ahb=%#x core=%#x core2x=%#x se0=%#x (v00=%#x v04=%#x v0c=%#x v10=%#x)\n",
+		    vote, c_maxi, c_sahb, c_core, c_2x, c_se0, v00, v04, v0c, v10);
 	} else {
 		hakios_say("qtee8: fp_gcc: ml_io_map(GCC pages) failed\n");
 	}
@@ -2187,7 +2191,7 @@ qtee8_ctl_cmd_allowed(uint32_t target, uint32_t cmd_id, uint32_t len)
 		}
 		return false;
 	case GF_TARGET_SENSOR:
-		if (cmd_id == 0u || cmd_id == GF_CMD_SENSOR_DETECT) {
+		if (cmd_id == 0u || cmd_id == GF_CMD_SENSOR_DETECT || cmd_id == GF_CMD_HW_RESET) {
 			return len >= 0x20u && len <= 0x100u;
 		}
 		if (cmd_id == GF_CMD_US_SENSOR_INIT) {

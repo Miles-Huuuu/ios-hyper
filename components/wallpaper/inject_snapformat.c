@@ -316,7 +316,7 @@ look_at(id encoder, id image, char kind)
 		say("picture %u %s: no bitmap to look with", looked, cls);
 	} else {
 		unsigned opaque = 0, partial = 0, empty = 0, colour = 0;
-		unsigned long light = 0;
+		unsigned long light = 0, sum_r = 0, sum_g = 0, sum_b = 0;
 		cg.blend(ctx, 17 /* kCGBlendModeCopy */);
 		cg.draw(ctx, (rect_t){ 0, 0, LOOK_W, LOOK_H }, cgimage);
 		for (unsigned i = 0; i < LOOK_W * LOOK_H; i++) {
@@ -324,6 +324,9 @@ look_at(id encoder, id image, char kind)
 			unsigned m = p[0] > p[1] ? p[0] : p[1];
 			m = m > p[2] ? m : p[2];
 			light += (p[0] * 3u + p[1] * 6u + p[2]) / 10u;
+			sum_r += p[0];
+			sum_g += p[1];
+			sum_b += p[2];
 			if (p[3] >= 248) {
 				opaque++;
 			} else if (p[3] >= 8) {
@@ -334,9 +337,10 @@ look_at(id encoder, id image, char kind)
 				empty++;
 			}
 		}
-		say("picture %u %s %zux%zu alpha %u info 0x%x -> opaque %u, partial %u, empty %u, colour-without-alpha %u (of %u), mean light %lu: %s",
+		unsigned n_px = LOOK_W * LOOK_H;
+		say("picture %u %s %zux%zu alpha %u info 0x%x -> opaque %u, partial %u, empty %u, colour-without-alpha %u (of %u), mean light %lu rgb(%lu,%lu,%lu): %s",
 		    looked, cls, cg.width(cgimage), cg.height(cgimage), cg.alpha(cgimage), cg.info(cgimage), opaque, partial, empty,
-		    colour, LOOK_W * LOOK_H, light / (LOOK_W * LOOK_H), file);
+		    colour, n_px, light / n_px, sum_r / n_px, sum_g / n_px, sum_b / n_px, file);
 		cg.release_context(ctx);
 	}
 	if (space) {
@@ -697,6 +701,79 @@ install_xr_fix(void)
 	}
 }
 
+static bool clock_diag_done;
+static bool clock_diag_delayed_armed;
+
+static void
+log_clock_metal(const char *tag)
+{
+	const char *pn = getprogname();
+	/* r113: skip ClockPosterExtension — calling MTLCreateSystemDefaultDevice in its constructor
+	 * triggered a 3-frame SIGSEGV stack overflow in r112 L3520. */
+	if (!pn || (strcmp(pn, "PosterBoard") != 0 && strcmp(pn, "SpringBoard") != 0)) return;
+	typedef id (*mtl_create_fn)(void);
+	mtl_create_fn create = (mtl_create_fn)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+	if (!create) {
+		dlopen("/System/Library/Frameworks/Metal.framework/Metal", RTLD_LAZY);
+		create = (mtl_create_fn)dlsym(RTLD_DEFAULT, "MTLCreateSystemDefaultDevice");
+	}
+	id dev = create ? create() : nil;
+	int fam[10] = {0};
+	int metal3 = -1;
+	SEL s = sel_registerName("supportsFamily:");
+	if (dev && class_respondsToSelector(object_getClass(dev), s)) {
+		for (int i = 1; i <= 9; i++) {
+			fam[i] = ((BOOL (*)(id, SEL, long))objc_msgSend)(dev, s, (long)(1000 + i)) ? 1 : 0;
+		}
+		metal3 = ((BOOL (*)(id, SEL, long))objc_msgSend)(dev, s, 5001L) ? 1 : 0;
+	}
+	Class vb = objc_getClass("BSUIVibrancyEffectView");
+	Boolean hasPref = false;
+	Boolean dis = CFPreferencesGetAppBooleanValue(CFSTR("BSUIVibrancyEffectViewDisabled"),
+	    CFSTR("com.apple.springboard"), &hasPref);
+	say("r113 glass-diag[%s] dev=%d A1..9=%d%d%d%d%d%d%d%d%d M3=%d BSUIVibrancy=%d sbDis=%d(set=%d)",
+	    tag ? tag : "?", dev ? 1 : 0, fam[1], fam[2], fam[3], fam[4], fam[5], fam[6], fam[7], fam[8], fam[9],
+	    metal3, vb ? 1 : 0, dis ? 1 : 0, hasPref ? 1 : 0);
+}
+
+static void (*orig_pbf_edit_appear)(id, SEL, BOOL);
+
+static void
+hook_pbf_edit_appear(id self, SEL _cmd, BOOL animated)
+{
+	if (orig_pbf_edit_appear) orig_pbf_edit_appear(self, _cmd, animated);
+	log_clock_metal("edit-appear");
+}
+
+static void
+probe_clock_metal_once(void)
+{
+	const char *pn = getprogname();
+	if (!pn || (strcmp(pn, "PosterBoard") != 0 && strcmp(pn, "SpringBoard") != 0)) return;
+	if (!clock_diag_done) {
+		clock_diag_done = true;
+		log_clock_metal("init");
+	}
+	if (!clock_diag_delayed_armed) {
+		clock_diag_delayed_armed = true;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			log_clock_metal("t+30s");
+		});
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 75LL * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+			log_clock_metal("t+75s");
+		});
+	}
+	if (!orig_pbf_edit_appear && strcmp(pn, "PosterBoard") == 0) {
+		Class ec = objc_getClass("PBFEditingSceneViewController");
+		if (ec != Nil) {
+			Method am = class_getInstanceMethod(ec, sel_registerName("viewDidAppear:"));
+			if (am != NULL) {
+				orig_pbf_edit_appear = (void (*)(id, SEL, BOOL))method_setImplementation(am, (IMP)hook_pbf_edit_appear);
+			}
+		}
+	}
+}
+
 static void
 install(void)
 {
@@ -704,6 +781,7 @@ install(void)
 	Method m;
 
 	install_xr_fix();
+	probe_clock_metal_once();
 	install_aegir_pso_probe();
 	install_encoder();
 	install_cache();

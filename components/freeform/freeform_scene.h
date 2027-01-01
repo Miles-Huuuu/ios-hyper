@@ -31,11 +31,14 @@ void hk_freeform_log(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 - (void)updateLogicalSize:(CGSize)logicalSize;
 
 /* Routes HID keyboard focus to/from the hosted FBScene. */
+- (BOOL)hasKeyboardFocus;
 - (void)acquireKeyboardFocus;
 - (void)releaseKeyboardFocus;
+- (void)dismissKeyboardForScene;
 
 /* r97: occlusion & suspend control for EdgeHidden zero-heat parking. */
 - (void)setSceneSuspended:(BOOL)suspended deepBackground:(BOOL)deepBackground;
+- (void)ensureLiveAndActive;
 
 /* Detaches floating window shell cleanly when user opens this app fullscreen. */
 - (void)invalidateBackgrounding:(BOOL)shouldBackground;

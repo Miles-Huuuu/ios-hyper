@@ -2730,7 +2730,7 @@ index 926121e..d1f99f4 100644
      NSMutableArray<NMV2Heap *> *_declaredHeaps;
      // R13 P0-1: All objects stored in these slot arrays are retained by `_cmdBuf->_retainedObjects`
      // for the full command-buffer lifetime; `__unsafe_unretained` eliminates 336 ARC retains/releases per dispatch.
-@@ -11485,6 +12094,344 @@ static inline void nm_v2_sync_buffer_shadow_tex(NMV2Texture *tex) {
+@@ -11485,6 +12094,384 @@ static inline void nm_v2_sync_buffer_shadow_tex(NMV2Texture *tex) {
      }
  }
  
@@ -2856,6 +2856,46 @@ index 926121e..d1f99f4 100644
 +            if (tex->_ycbcrCscP1ShadowRoot &&
 +                !nm_v2_refresh_ycbcr_raw_shadow_plane(st, tex->_ycbcrCscP1ShadowRoot, curSeed)) {
 +                return NO;
++            }
++            {
++                static std::atomic<uint32_t> sYuvDiagCount{0u};
++                const char *prog = getprogname();
++                if (prog && strcmp(prog, "PhotosPosterProvider") == 0 &&
++                    sYuvDiagCount.load(std::memory_order_relaxed) < 16u) {
++                    const uint32_t n = sYuvDiagCount.fetch_add(1u, std::memory_order_relaxed);
++                    if (n < 16u) {
++                        uint8_t y0[4] = {0}, yc[4] = {0}, c0[4] = {0}, cc[4] = {0};
++                        size_t p0bpr = 0, p1bpr = 0, p1w = 0, p1h = 0;
++                        IOReturn lrc = IOSurfaceLock(tex->_iosurface, kIOSurfaceLockReadOnly, NULL);
++                        if (lrc == kIOReturnSuccess) {
++                            const uint8_t *yp = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(tex->_iosurface, 0);
++                            const uint8_t *cp = (const uint8_t *)IOSurfaceGetBaseAddressOfPlane(tex->_iosurface, 1);
++                            p0bpr = IOSurfaceGetBytesPerRowOfPlane(tex->_iosurface, 0);
++                            p1bpr = IOSurfaceGetBytesPerRowOfPlane(tex->_iosurface, 1);
++                            p1w = IOSurfaceGetWidthOfPlane(tex->_iosurface, 1);
++                            p1h = IOSurfaceGetHeightOfPlane(tex->_iosurface, 1);
++                            if (yp && p0bpr >= 4) {
++                                memcpy(y0, yp, 4);
++                                if (h > 0 && (size_t)(w / 2) + 4 <= p0bpr)
++                                    memcpy(yc, yp + (size_t)(h / 2) * p0bpr + (size_t)(w / 2), 4);
++                            }
++                            if (cp && p1bpr >= 4) {
++                                memcpy(c0, cp, 4);
++                                if (p1h > 0 && p1w > 1 && (size_t)(p1w / 2) * 2u + 4 <= p1bpr)
++                                    memcpy(cc, cp + (size_t)(p1h / 2) * p1bpr + (size_t)(p1w / 2) * 2u, 4);
++                            }
++                            IOSurfaceUnlock(tex->_iosurface, kIOSurfaceLockReadOnly, NULL);
++                        }
++                        nm_v2_diag_logf("r114-ycbcr #%u id=%u %ux%u fmt=%u mat=%u full=%u seed=%u p0(s=%u sh=%d va=0x%llx) p1(s=%u sh=%d va=0x%llx) p0bpr=%zu p1=%zux%zu/%zu y0=%02x%02x%02x%02x yc=%02x%02x%02x%02x c0=%02x%02x%02x%02x cc=%02x%02x%02x%02x lrc=%d",
++                                        n, (unsigned)IOSurfaceGetID(tex->_iosurface), w, h, (unsigned)tex->_ycbcrCscFmt,
++                                        (unsigned)tex->_ycbcrCscMatrix, (unsigned)tex->_ycbcrCscFullRange, curSeed,
++                                        tex->_ycbcrCscPlane0Stride, tex->_ycbcrCscP0ShadowRoot ? 1 : 0, (unsigned long long)tex->_ycbcrCscSrcPlane0.gpu_va,
++                                        tex->_ycbcrCscPlane1Stride, tex->_ycbcrCscP1ShadowRoot ? 1 : 0, (unsigned long long)tex->_ycbcrCscSrcPlane1.gpu_va,
++                                        p0bpr, p1w, p1h, p1bpr,
++                                        y0[0], y0[1], y0[2], y0[3], yc[0], yc[1], yc[2], yc[3],
++                                        c0[0], c0[1], c0[2], c0[3], cc[0], cc[1], cc[2], cc[3], (int)lrc);
++                    }
++                }
 +            }
 +
 +            // Pack bindless desc_set=0: slot0=2-plane YCbCr tex, slot1=linear sampler,

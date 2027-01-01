@@ -132,14 +132,21 @@ ff_resolve_display_name(NSString *bid)
 	id _sbFocusAssertion;
 	CGRect _savedOriginalFrame;
 	UIEdgeInsets _savedOriginalSafeArea;
+	UIEdgeInsets _savedOriginalPeriphery;
+	CGRect _savedOriginalAvoidance;
+	BOOL _savedOriginalStatusBarDisabled;
 	BOOL _hadOriginalFrame;
 	BOOL _hadOriginalSafeArea;
+	BOOL _hadOriginalPeriphery;
+	BOOL _hadOriginalAvoidance;
+	BOOL _hadOriginalStatusBarDisabled;
 	BOOL _createdOwnScene;
 	BOOL _observerAttached;
 	BOOL _applyingSettings;
 	BOOL _suspended;
 	BOOL _deepBackgrounded;
 	BOOL _invalidated;
+	BOOL _reassertRetryScheduled;
 	CGSize _targetLogicalSize;
 	NSUInteger _reassertBurstCount;
 	CFAbsoluteTime _reassertWindowStart;
@@ -543,17 +550,54 @@ ff_resolve_display_name(NSString *bid)
 	if ([s respondsToSelector:lvlSel]) {
 		((void (*)(id, SEL, CGFloat))objc_msgSend)(s, lvlSel, 1.0);
 	}
+	/* r113: hide status bar & zero periphery/avoidance so apps don't reserve a 54-59pt Dynamic Island
+	 * blank bar inside the compact floating window, and enable enhanced windowing so UIKit computes
+	 * real 0pt keyboard overlap instead of pushing reply bars up with a blank placeholder. */
+	SEL sbDisSel = sel_registerName("setStatusBarDisabled:");
+	BOOL hasSbDis = [s respondsToSelector:sbDisSel];
+	if (hasSbDis) {
+		BOOL dis = (restore && _hadOriginalStatusBarDisabled) ? _savedOriginalStatusBarDisabled : !restore;
+		((void (*)(id, SEL, BOOL))objc_msgSend)(s, sbDisSel, dis);
+	}
+	SEL sbPartsSel = sel_registerName("setStatusBarParts:");
+	BOOL hasSbParts = [s respondsToSelector:sbPartsSel];
+	if (!restore && hasSbParts) {
+		((void (*)(id, SEL, NSInteger))objc_msgSend)(s, sbPartsSel, 0);
+	}
+	SEL defHSel = sel_registerName("setDefaultStatusBarHeight:forOrientation:");
+	BOOL hasDefH = [s respondsToSelector:defHSel];
+	if (!restore && hasDefH) {
+		((void (*)(id, SEL, CGFloat, NSInteger))objc_msgSend)(s, defHSel, 0.0, 1);
+	}
+	SEL enhWinSel = sel_registerName("setEnhancedWindowingEnabled:");
+	BOOL hasEnhWin = [s respondsToSelector:enhWinSel];
+	if (hasEnhWin) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(s, enhWinSel, !restore);
+	}
 	/* Compact safe-area insets inside floating window (avoids giant 59pt Dynamic Island top gap) */
 	SEL safeSel = sel_registerName("setSafeAreaInsetsPortrait:");
 	if ([s respondsToSelector:safeSel]) {
 		UIEdgeInsets insets = restore && _hadOriginalSafeArea
 		    ? _savedOriginalSafeArea
-		    : UIEdgeInsetsMake(6.0, 0.0, 8.0, 0.0);
+		    : UIEdgeInsetsMake(4.0, 0.0, 4.0, 0.0);
 		((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(s, safeSel, insets);
 	}
+	SEL periphSel = sel_registerName("setPeripheryInsets:");
+	BOOL hasPeriph = [s respondsToSelector:periphSel];
+	if (hasPeriph) {
+		UIEdgeInsets pinsets = (restore && _hadOriginalPeriphery) ? _savedOriginalPeriphery : UIEdgeInsetsZero;
+		((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(s, periphSel, pinsets);
+	}
 	SEL avoidSel = sel_registerName("setStatusBarAvoidanceFrame:");
-	if (!restore && [s respondsToSelector:avoidSel]) {
-		((void (*)(id, SEL, CGRect))objc_msgSend)(s, avoidSel, CGRectZero);
+	if ([s respondsToSelector:avoidSel]) {
+		CGRect avoid = (restore && _hadOriginalAvoidance) ? _savedOriginalAvoidance : CGRectZero;
+		((void (*)(id, SEL, CGRect))objc_msgSend)(s, avoidSel, avoid);
+	}
+	static BOOL sLoggedSettingsCaps;
+	if (!sLoggedSettingsCaps) {
+		sLoggedSettingsCaps = YES;
+		hk_freeform_log(@"settings caps: sbDis=%d sbParts=%d periph=%d defH=%d enhWin=%d",
+		    hasSbDis ? 1 : 0, hasSbParts ? 1 : 0, hasPeriph ? 1 : 0, hasDefH ? 1 : 0, hasEnhWin ? 1 : 0);
 	}
 }
 
@@ -625,25 +669,46 @@ ff_resolve_display_name(NSString *bid)
 
 	BOOL isFg = [settings respondsToSelector:sel_registerName("isForeground")]
 	    ? ((BOOL (*)(id, SEL))objc_msgSend)(settings, sel_registerName("isForeground")) : YES;
+	BOOL isOcc = [settings respondsToSelector:sel_registerName("isOccluded")]
+	    ? ((BOOL (*)(id, SEL))objc_msgSend)(settings, sel_registerName("isOccluded")) : NO;
+	NSUInteger deact = [settings respondsToSelector:sel_registerName("deactivationReasons")]
+	    ? ((NSUInteger (*)(id, SEL))objc_msgSend)(settings, sel_registerName("deactivationReasons")) : 0;
 	CGRect curFrame = [settings respondsToSelector:sel_registerName("frame")]
 	    ? ((CGRect (*)(id, SEL))objc_msgSend)(settings, sel_registerName("frame")) : CGRectZero;
 	BOOL sizeDrifted = (_targetLogicalSize.width > 50 &&
 	    (fabs(curFrame.size.width - _targetLogicalSize.width) > 4.0 ||
 	     fabs(curFrame.size.height - _targetLogicalSize.height) > 4.0));
 
-	if (isFg && !sizeDrifted) {
+	if (isFg && !isOcc && deact == 0 && !sizeDrifted) {
 		return;
 	}
 
-	/* Loop breaker: allow at most 6 re-assertions per 2-second window */
+	/* Loop breaker: allow at most 6 re-assertions per 2-second window, plus ONE delayed retry */
 	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
 	if (now - _reassertWindowStart > 2.0) {
 		_reassertWindowStart = now;
 		_reassertBurstCount = 0;
 	}
 	if (++_reassertBurstCount > 6) {
-		hk_freeform_log(@"Keep-foreground guard throttled for %@", _bundleID);
+		hk_freeform_log(@"Keep-foreground guard throttled for %@ (fg=%d occ=%d deact=0x%lx frame=%.0fx%.0f)",
+		    _bundleID, isFg ? 1 : 0, isOcc ? 1 : 0, (unsigned long)deact, curFrame.size.width, curFrame.size.height);
+		if (!_reassertRetryScheduled) {
+			_reassertRetryScheduled = YES;
+			__weak HKFreeformSceneSession *me = self;
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.60 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+				HKFreeformSceneSession *s = me;
+				if (!s) return;
+				s->_reassertRetryScheduled = NO;
+				if (!s->_invalidated && !s->_suspended && s->_scene) {
+					[s applySceneFrame:s->_targetLogicalSize restoreMode:NO];
+				}
+			});
+		}
 		return;
+	}
+	if (_reassertBurstCount <= 2) {
+		hk_freeform_log(@"reassert %@ (fg=%d occ=%d deact=0x%lx frame=%.0fx%.0f)",
+		    _bundleID, isFg ? 1 : 0, isOcc ? 1 : 0, (unsigned long)deact, curFrame.size.width, curFrame.size.height);
 	}
 
 	__weak HKFreeformSceneSession *me = self;
@@ -742,14 +807,33 @@ ff_resolve_display_name(NSString *bid)
 	@try {
 		id curSettings = ff_msg0(scene, "settings");
 		if (curSettings) {
-			if ([curSettings respondsToSelector:sel_registerName("frame")]) {
-				_savedOriginalFrame = ((CGRect (*)(id, SEL))objc_msgSend)(curSettings, sel_registerName("frame"));
-				_hadOriginalFrame = (_savedOriginalFrame.size.width > 50 && _savedOriginalFrame.size.height > 50);
-			}
-			if ([curSettings respondsToSelector:sel_registerName("safeAreaInsetsPortrait")]) {
-				_savedOriginalSafeArea = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(
-				    curSettings, sel_registerName("safeAreaInsetsPortrait"));
-				_hadOriginalSafeArea = YES;
+			CGSize scr = UIScreen.mainScreen.bounds.size;
+			CGRect cf = [curSettings respondsToSelector:sel_registerName("frame")]
+			    ? ((CGRect (*)(id, SEL))objc_msgSend)(curSettings, sel_registerName("frame")) : CGRectZero;
+			BOOL isFullscreenOrigin = (cf.size.width >= scr.width - 4.0 && cf.size.height >= scr.height - 4.0);
+			if (isFullscreenOrigin) {
+				_savedOriginalFrame = cf;
+				_hadOriginalFrame = YES;
+				if ([curSettings respondsToSelector:sel_registerName("safeAreaInsetsPortrait")]) {
+					_savedOriginalSafeArea = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(
+					    curSettings, sel_registerName("safeAreaInsetsPortrait"));
+					_hadOriginalSafeArea = YES;
+				}
+				if ([curSettings respondsToSelector:sel_registerName("peripheryInsets")]) {
+					_savedOriginalPeriphery = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(
+					    curSettings, sel_registerName("peripheryInsets"));
+					_hadOriginalPeriphery = YES;
+				}
+				if ([curSettings respondsToSelector:sel_registerName("statusBarAvoidanceFrame")]) {
+					_savedOriginalAvoidance = ((CGRect (*)(id, SEL))objc_msgSend)(
+					    curSettings, sel_registerName("statusBarAvoidanceFrame"));
+					_hadOriginalAvoidance = YES;
+				}
+				if ([curSettings respondsToSelector:sel_registerName("statusBarDisabled")]) {
+					_savedOriginalStatusBarDisabled = ((BOOL (*)(id, SEL))objc_msgSend)(
+					    curSettings, sel_registerName("statusBarDisabled"));
+					_hadOriginalStatusBarDisabled = YES;
+				}
 			}
 		}
 
@@ -878,6 +962,20 @@ ff_resolve_display_name(NSString *bid)
 		hk_freeform_log(@"uishost: bound _UISceneHostingController for %@ (%.0fx%.0f, scene=%s)",
 		    bid, logicalSize.width, logicalSize.height,
 		    [self effectiveScene] ? object_getClassName([self effectiveScene]) : "nil");
+		id hcSc = [self effectiveScene];
+		if (hcSc) {
+			_applyingSettings = YES;
+			@try {
+				SEL updSel = sel_registerName("updateSettingsWithBlock:");
+				if ([hcSc respondsToSelector:updSel]) {
+					void (^blk)(id) = ^(id s) {
+						[self configureMutableSettings:s logicalSize:logicalSize restoreMode:NO];
+					};
+					((void (*)(id, SEL, id))objc_msgSend)(hcSc, updSel, blk);
+				}
+			} @catch (NSException *ex) { (void)ex; }
+			_applyingSettings = NO;
+		}
 		return YES;
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"uishost exception for %@: %@", bid, ex.reason);
@@ -1042,7 +1140,7 @@ ff_resolve_display_name(NSString *bid)
 				return sc;
 			}
 		}
-		for (NSString *ivarKey in @[ @"_scene", @"_hostedScene", @"_sceneHostingController", @"_clientScene" ]) {
+		for (NSString *ivarKey in @[ @"_fbScene", @"_scene", @"_hostedScene", @"_sceneHostingController", @"_clientScene" ]) {
 			@try {
 				id v = [_hostingController valueForKey:ivarKey];
 				if (v && [v respondsToSelector:sel_registerName("identityToken")]) {
@@ -1099,20 +1197,123 @@ ff_resolve_display_name(NSString *bid)
 	return 0;
 }
 
+- (id)resolveKeyboardFocusCoordinator
+{
+	Class kfcCls = objc_getClass("SBKeyboardFocusCoordinator");
+	id kfc = ff_msg0(kfcCls, "sharedInstanceIfExists") ?: ff_msg0(kfcCls, "sharedInstance");
+	if (kfc) return kfc;
+
+	Class wsCls = objc_getClass("SBMainWorkspace");
+	id ws = ff_msg0(wsCls, "sharedInstanceIfExists") ?: ff_msg0(wsCls, "sharedInstance");
+	if (ws) {
+		for (NSString *selName in @[ @"keyboardFocusCoordinator", @"keyboardFocusController",
+		                             @"_keyboardFocusCoordinator", @"focusCoordinator",
+		                             @"windowSceneManager" ]) {
+			id v = ff_msg0(ws, selName.UTF8String);
+			if (v && kfcCls && [v isKindOfClass:kfcCls]) {
+				static BOOL sLoggedWsSel;
+				if (!sLoggedWsSel) {
+					sLoggedWsSel = YES;
+					hk_freeform_log(@"kbfocus: resolved kfc via SBMainWorkspace.%@", selName);
+				}
+				return v;
+			}
+		}
+		/* Scan SBMainWorkspace ivars once for an SBKeyboardFocusCoordinator instance. */
+		static NSString *sWsIvarName;
+		static BOOL sWsIvarScanned;
+		if (!sWsIvarScanned) {
+			sWsIvarScanned = YES;
+			unsigned int ic = 0;
+			Ivar *ivs = class_copyIvarList(object_getClass(ws), &ic);
+			NSMutableArray<NSString *> *focusIvars = [NSMutableArray array];
+			for (unsigned int i = 0; i < ic; i++) {
+				const char *nm = ivar_getName(ivs[i]);
+				const char *tp = ivar_getTypeEncoding(ivs[i]);
+				if (nm && ((tp && strstr(tp, "KeyboardFocus")) || strcasestr(nm, "focus") || strcasestr(nm, "keyboard"))) {
+					[focusIvars addObject:[NSString stringWithFormat:@"%s(%s)", nm, tp ?: "?"]];
+					if (!sWsIvarName && tp && tp[0] == '@') {
+						@try {
+							id obj = object_getIvar(ws, ivs[i]);
+							if (obj && kfcCls && [obj isKindOfClass:kfcCls]) {
+								sWsIvarName = @(nm);
+							}
+						} @catch (NSException *ex) { (void)ex; }
+					}
+				}
+			}
+			free(ivs);
+			hk_freeform_log(@"kbfocus: SBMainWorkspace ivars=[%@] matched=%@",
+			    [focusIvars componentsJoinedByString:@", "], sWsIvarName ?: @"nil");
+		}
+		if (sWsIvarName) {
+			@try {
+				id v = [ws valueForKey:sWsIvarName];
+				if (v) return v;
+			} @catch (NSException *ex) { (void)ex; }
+		}
+	}
+
+	/* Try SpringBoard application singleton as well (some iOS 27 builds hang it off SpringBoard). */
+	id app = [UIApplication sharedApplication];
+	if (app) {
+		for (NSString *selName in @[ @"keyboardFocusCoordinator", @"keyboardFocusController", @"_keyboardFocusCoordinator" ]) {
+			id v = ff_msg0(app, selName.UTF8String);
+			if (v && (!kfcCls || [v isKindOfClass:kfcCls])) {
+				static BOOL sLoggedAppSel;
+				if (!sLoggedAppSel) {
+					sLoggedAppSel = YES;
+					hk_freeform_log(@"kbfocus: resolved kfc via SpringBoard.%@", selName);
+				}
+				return v;
+			}
+		}
+	}
+
+	/* Last resort: check SBMainWorkspace keyboardFocusController even if different class. */
+	if (ws) {
+		id legacy = ff_msg0(ws, "keyboardFocusController");
+		if (legacy) return legacy;
+	}
+	static BOOL sLoggedNil;
+	if (!sLoggedNil) {
+		sLoggedNil = YES;
+		hk_freeform_log(@"kbfocus: coordinator=nil (kfcCls=%d ws=%d)", kfcCls ? 1 : 0, ws ? 1 : 0);
+	}
+	return nil;
+}
+
 - (void)requestSpringBoardKeyboardFocusForScene:(id)targetScene
 {
 	if (!targetScene) return;
 	[self probeKeyboardFocusClassesOnce];
 	@try {
-		/* Try SBWorkspaceKeyboardFocusController / SBKeyboardFocusCoordinator APIs dynamically */
-		Class kfcCls = objc_getClass("SBKeyboardFocusCoordinator");
-		id kfc = ff_msg0(kfcCls, "sharedInstanceIfExists") ?: ff_msg0(kfcCls, "sharedInstance");
-		if (!kfc) {
-			Class wsCls = objc_getClass("SBMainWorkspace");
-			id ws = ff_msg0(wsCls, "sharedInstanceIfExists") ?: ff_msg0(wsCls, "sharedInstance");
-			kfc = ff_msg0(ws, "keyboardFocusController");
-		}
+		id kfc = [self resolveKeyboardFocusCoordinator];
 		if (kfc) {
+			/* r111/r112: try real iOS 27 SBKeyboardFocusCoordinator selectors probed at L6930. */
+			SEL defReqSel = sel_registerName("_deferringGraph_userFocusRequestForScene:reason:completion:");
+			if ([kfc respondsToSelector:defReqSel]) {
+				NSString *bid = _bundleID;
+				((void (*)(id, SEL, id, id, void (^)(BOOL)))objc_msgSend)(
+				    kfc, defReqSel, targetScene, @"HyperIOS-FreeformFocus", ^(BOOL ok) {
+					hk_freeform_log(@"kbfocus: _deferringGraph completion ok=%d for %@", ok ? 1 : 0, bid);
+				});
+				hk_freeform_log(@"kbfocus: _deferringGraph_userFocusRequestForScene OK for %@", _bundleID);
+				SEL extFocusSel = sel_registerName("setExternalSceneWithFocus:");
+				if ([kfc respondsToSelector:extFocusSel]) {
+					((void (*)(id, SEL, id))objc_msgSend)(kfc, extFocusSel, targetScene);
+				}
+				SEL arbSel = sel_registerName("requestArbitrationForReason:");
+				if ([kfc respondsToSelector:arbSel]) {
+					((void (*)(id, SEL, id))objc_msgSend)(kfc, arbSel, @"HyperIOS-FreeformFocus");
+				}
+				return;
+			}
+			SEL extOnlySel = sel_registerName("setExternalSceneWithFocus:");
+			if ([kfc respondsToSelector:extOnlySel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(kfc, extOnlySel, targetScene);
+				hk_freeform_log(@"kbfocus: setExternalSceneWithFocus OK for %@", _bundleID);
+			}
 			SEL reqSel = sel_registerName("userFocusRequestForScene:reason:");
 			if ([kfc respondsToSelector:reqSel]) {
 				((void (*)(id, SEL, id, id))objc_msgSend)(kfc, reqSel, targetScene, @"HyperIOS-FreeformFocus");
@@ -1247,6 +1448,11 @@ ff_resolve_display_name(NSString *bid)
 	}
 }
 
+- (BOOL)hasKeyboardFocus
+{
+	return (_kbDeferRule != nil);
+}
+
 - (void)releaseKeyboardFocus
 {
 	if (_sbFocusAssertion) {
@@ -1268,6 +1474,52 @@ ff_resolve_display_name(NSString *bid)
 			(void)ex;
 		}
 		_kbDeferRule = nil;
+	}
+}
+
+/* r112: actively revoke SpringBoard & arbiter keyboard focus when hanging/edge-hiding so the
+ * IME dismisses reliably even when the underlying screen is the Home Screen (no foreground app). */
+- (void)dismissKeyboardForScene
+{
+	[self releaseKeyboardFocus];
+	id targetScene = [self effectiveScene];
+	@try {
+		id kfc = [self resolveKeyboardFocusCoordinator];
+		if (kfc) {
+			SEL rmSel = sel_registerName("removeKeyboardFocusFromScene:");
+			if (targetScene && [kfc respondsToSelector:rmSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(kfc, rmSel, targetScene);
+				hk_freeform_log(@"kbfocus-dismiss: removeKeyboardFocusFromScene OK for %@", _bundleID);
+			}
+			SEL extSel = sel_registerName("setExternalSceneWithFocus:");
+			if ([kfc respondsToSelector:extSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(kfc, extSel, nil);
+			}
+			SEL arbSel = sel_registerName("requestArbitrationForReason:");
+			if ([kfc respondsToSelector:arbSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(kfc, arbSel, @"HyperIOS-FreeformHang");
+			}
+		}
+		if (targetScene) {
+			SEL reqSel = sel_registerName("setUserFocusRequested:forReason:");
+			if ([targetScene respondsToSelector:reqSel]) {
+				((void (*)(id, SEL, BOOL, id))objc_msgSend)(targetScene, reqSel, NO, @"HyperIOS-FreeformHang");
+			}
+		}
+		/* Clear focus in UIKeyboardArbiter if reachable (probed at r111 L6931). */
+		Class arbCls = objc_getClass("_UIKeyboardArbiter");
+		id arb = ff_msg0(arbCls, "sharedKeyboardArbiter") ?: ff_msg0(arbCls, "sharedInstance");
+		if (arb) {
+			SEL invSel = sel_registerName("_invalidateFocus");
+			if ([arb respondsToSelector:invSel]) {
+				((void (*)(id, SEL))objc_msgSend)(arb, invSel);
+				hk_freeform_log(@"kbfocus-dismiss: _UIKeyboardArbiter._invalidateFocus OK for %@", _bundleID);
+			}
+		}
+		/* Also ask SpringBoard UI to resign any first responder & re-assert SpringBoard focus. */
+		[[UIApplication sharedApplication] sendAction:@selector(resignFirstResponder) to:nil from:nil forEvent:nil];
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"dismissKeyboardForScene exception: %@", ex.reason);
 	}
 }
 
@@ -1331,21 +1583,27 @@ ff_resolve_display_name(NSString *bid)
 			if (hcScene) targetScene = hcScene;
 		}
 		if (targetScene) {
-			SEL updSel = sel_registerName("updateSettingsWithBlock:");
-			if ([targetScene respondsToSelector:updSel]) {
-				BOOL wantFg = suspended ? !deepBackground : YES;
-				BOOL wantOcc = suspended ? YES : NO;
-				void (^blk)(id) = ^(id s) {
-					SEL fgSel = sel_registerName("setForeground:");
-					if ([s respondsToSelector:fgSel]) {
-						((void (*)(id, SEL, BOOL))objc_msgSend)(s, fgSel, wantFg);
-					}
-					SEL occSel = sel_registerName("setOccluded:");
-					if ([s respondsToSelector:occSel]) {
-						((void (*)(id, SEL, BOOL))objc_msgSend)(s, occSel, wantOcc);
-					}
-				};
-				((void (*)(id, SEL, id))objc_msgSend)(targetScene, updSel, blk);
+			if (!suspended) {
+				if (!_keepAliveAssertion && _scene) {
+					[self acquireKeepAliveForScene:_scene];
+				}
+				[self applySceneFrame:_targetLogicalSize restoreMode:NO];
+			} else {
+				SEL updSel = sel_registerName("updateSettingsWithBlock:");
+				if ([targetScene respondsToSelector:updSel]) {
+					BOOL wantFg = !deepBackground;
+					void (^blk)(id) = ^(id s) {
+						SEL fgSel = sel_registerName("setForeground:");
+						if ([s respondsToSelector:fgSel]) {
+							((void (*)(id, SEL, BOOL))objc_msgSend)(s, fgSel, wantFg);
+						}
+						SEL occSel = sel_registerName("setOccluded:");
+						if ([s respondsToSelector:occSel]) {
+							((void (*)(id, SEL, BOOL))objc_msgSend)(s, occSel, YES);
+						}
+					};
+					((void (*)(id, SEL, id))objc_msgSend)(targetScene, updSel, blk);
+				}
 			}
 		} else if (_hostingController) {
 			SEL actSel = sel_registerName("setActivationState:");
@@ -1369,15 +1627,31 @@ ff_resolve_display_name(NSString *bid)
 			if (_presenter && [_presenter respondsToSelector:sel_registerName("activate")]) {
 				((void (*)(id, SEL))objc_msgSend)(_presenter, sel_registerName("activate"));
 			}
-			if (_scene) {
-				[self acquireKeepAliveForScene:_scene];
-			}
 			hk_freeform_log(@"scene resumed %@", _bundleID);
 		}
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"setSceneSuspended exception for %@: %@", _bundleID, ex.reason);
 	}
 	_applyingSettings = NO;
+}
+
+- (void)ensureLiveAndActive
+{
+	if (_invalidated || _suspended) return;
+	if (_scene) {
+		if (!_keepAliveAssertion) {
+			[self acquireKeepAliveForScene:_scene];
+		}
+		[self applySceneFrame:_targetLogicalSize restoreMode:NO];
+	} else if (_hostingController) {
+		SEL actSel = sel_registerName("setActivationState:");
+		if ([_hostingController respondsToSelector:actSel]) {
+			((void (*)(id, SEL, NSInteger))objc_msgSend)(_hostingController, actSel, 2);
+		}
+	}
+	if (_presenter && [_presenter respondsToSelector:sel_registerName("activate")]) {
+		((void (*)(id, SEL))objc_msgSend)(_presenter, sel_registerName("activate"));
+	}
 }
 
 - (void)invalidate
@@ -1416,6 +1690,23 @@ ff_resolve_display_name(NSString *bid)
 					SEL safeSel = sel_registerName("setSafeAreaInsetsPortrait:");
 					if (_hadOriginalSafeArea && [s respondsToSelector:safeSel]) {
 						((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(s, safeSel, _savedOriginalSafeArea);
+					}
+					SEL sbDisSel = sel_registerName("setStatusBarDisabled:");
+					if ([s respondsToSelector:sbDisSel]) {
+						BOOL origDis = _hadOriginalStatusBarDisabled ? _savedOriginalStatusBarDisabled : NO;
+						((void (*)(id, SEL, BOOL))objc_msgSend)(s, sbDisSel, origDis);
+					}
+					SEL periphSel = sel_registerName("setPeripheryInsets:");
+					if (_hadOriginalPeriphery && [s respondsToSelector:periphSel]) {
+						((void (*)(id, SEL, UIEdgeInsets))objc_msgSend)(s, periphSel, _savedOriginalPeriphery);
+					}
+					SEL avoidSel = sel_registerName("setStatusBarAvoidanceFrame:");
+					if (_hadOriginalAvoidance && [s respondsToSelector:avoidSel]) {
+						((void (*)(id, SEL, CGRect))objc_msgSend)(s, avoidSel, _savedOriginalAvoidance);
+					}
+					SEL enhWinSel = sel_registerName("setEnhancedWindowingEnabled:");
+					if ([s respondsToSelector:enhWinSel]) {
+						((void (*)(id, SEL, BOOL))objc_msgSend)(s, enhWinSel, NO);
 					}
 				};
 				((void (*)(id, SEL, id))objc_msgSend)(_scene, updSel, blk);

@@ -792,12 +792,82 @@ hook_cc_apply_background(id self, SEL _cmd, id config, id blurMap, id alpha, id 
 		if (out == nil) out = inputImage;
 	}
 	static int said;
-	if (said < 6) {
+	static double last_ext_w;
+	struct hk_ext_rect { double x, y, width, height; } ext = { 0, 0, 0, 0 };
+	SEL extSel = sel_registerName("extent");
+	if (inputImage && class_respondsToSelector(object_getClass(inputImage), extSel)) {
+		ext = ((struct hk_ext_rect (*)(id, SEL))objc_msgSend)(inputImage, extSel);
+	}
+	if (said < 6 || (ext.width > 0 && ext.width != last_ext_w && said < 14)) {
 		said++;
+		last_ext_w = ext.width;
 		const char *cname = inputImage ? object_getClassName(inputImage) : "nil";
 		const char *oname = out ? object_getClassName(out) : "nil";
-		say("CCPortrait: ApplyBlurmap applyBackground bypassed -> %s (inCls=%s, prevent SIGABRT/nil-dict)",
-		    oname ? oname : "?", cname ? cname : "?");
+		const char *lcls = luma ? object_getClassName(luma) : "nil";
+		const char *ccls = chroma ? object_getClassName(chroma) : "nil";
+		int pb_info = 0, pb_src = 0;
+		unsigned int pb_fmt = 0;
+		size_t pb_w = 0, pb_h = 0, pb_p0 = 0, pb_p1 = 0;
+		unsigned char y0[4] = {0}, uv0[4] = {0};
+		SEL pbSel = sel_registerName("pixelBuffer");
+		void *pb = NULL;
+		if (luma && class_respondsToSelector(object_getClass(luma), pbSel)) {
+			pb = ((void *(*)(id, SEL))objc_msgSend)(luma, pbSel);
+			if (pb) pb_src = 1;
+		}
+		if (!pb && inputImage && class_respondsToSelector(object_getClass(inputImage), pbSel)) {
+			pb = ((void *(*)(id, SEL))objc_msgSend)(inputImage, pbSel);
+			if (pb) pb_src = 2;
+		}
+		if (pb) {
+			typedef unsigned int (*cv_fmt_fn)(void *);
+			typedef size_t (*cv_sz_fn)(void *);
+			typedef size_t (*cv_psz_fn)(void *, size_t);
+			typedef void *(*cv_pbase_fn)(void *, size_t);
+			typedef int (*cv_lock_fn)(void *, unsigned long long);
+			cv_fmt_fn gfmt = (cv_fmt_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetPixelFormatType");
+			cv_sz_fn gw = (cv_sz_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetWidth");
+			cv_sz_fn gh = (cv_sz_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetHeight");
+			cv_psz_fn gbpr = (cv_psz_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBytesPerRowOfPlane");
+			cv_pbase_fn gbase = (cv_pbase_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferGetBaseAddressOfPlane");
+			cv_lock_fn lck = (cv_lock_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferLockBaseAddress");
+			cv_lock_fn ulck = (cv_lock_fn)dlsym(RTLD_DEFAULT, "CVPixelBufferUnlockBaseAddress");
+			if (gfmt && gw && gh && lck && ulck && gbase && gbpr) {
+				pb_info = 1;
+				pb_fmt = gfmt(pb);
+				pb_w = gw(pb);
+				pb_h = gh(pb);
+				pb_p0 = gbpr(pb, 0);
+				pb_p1 = gbpr(pb, 1);
+				if (lck(pb, 1) == 0) {
+					const unsigned char *p0 = (const unsigned char *)gbase(pb, 0);
+					const unsigned char *p1 = (const unsigned char *)gbase(pb, 1);
+					if (p0) memcpy(y0, p0, 4);
+					if (p1) memcpy(uv0, p1, 4);
+					ulck(pb, 1);
+				}
+			}
+		}
+		char desc_buf[220];
+		desc_buf[0] = '\0';
+		if (inputImage && class_respondsToSelector(object_getClass(inputImage), sel_registerName("description"))) {
+			id ds = ((id (*)(id, SEL))objc_msgSend)(inputImage, sel_registerName("description"));
+			if (ds && class_respondsToSelector(object_getClass(ds), sel_registerName("UTF8String"))) {
+				const char *cs = ((const char *(*)(id, SEL))objc_msgSend)(ds, sel_registerName("UTF8String"));
+				if (cs) {
+					size_t j = 0;
+					for (size_t i = 0; cs[i] && j + 1 < sizeof(desc_buf); i++) {
+						desc_buf[j++] = (cs[i] == '\n' || cs[i] == '\r') ? ' ' : cs[i];
+					}
+					desc_buf[j] = '\0';
+				}
+			}
+		}
+		say("CCPortrait: ApplyBlurmap applyBackground bypassed -> %s (inCls=%s ext=%.0fx%.0f luma=%s chroma=%s pb=%d(src=%d) fmt=%#x %zux%zu bpr=%zu/%zu y=%02x%02x%02x%02x uv=%02x%02x%02x%02x desc=%s)",
+		    oname ? oname : "?", cname ? cname : "?", ext.width, ext.height,
+		    lcls ? lcls : "nil", ccls ? ccls : "nil",
+		    pb_info, pb_src, pb_fmt, pb_w, pb_h, pb_p0, pb_p1,
+		    y0[0], y0[1], y0[2], y0[3], uv0[0], uv0[1], uv0[2], uv0[3], desc_buf);
 	}
 	return out;
 }
