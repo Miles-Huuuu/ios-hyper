@@ -113,7 +113,8 @@ METAL_FILES = tuple(MPS + f'{name}.framework/default.metallib' for name in ('MPS
 # nothing on the screen draws with (GESS's MLX, Espresso, the GPU trace replayer; MPSNeuralNetwork and MPSNDArray stay in:
 # Photos opens MPSNeuralNetwork compute pipelines when viewing a photo full-screen and aborts with
 # "metallib not found: default.metallib for identifier com.apple.MetalPerformanceShaders.MPSNeuralNetwork" without them)
-METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/', 'System/Library/PrivateFrameworks/Espresso.framework/',
+# r104: Keep Espresso.framework/default.metallib (~30 MB) so Vision/Depth Effect can run Espresso on Metal/MPS.
+METAL_LEFT_OUT = ('System/Library/PrivateFrameworks/GESS.framework/',
                   'System/Library/PrivateFrameworks/GPUToolsReplay.framework/')
 METAL = False
 

@@ -23,6 +23,7 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/board/input.h>
+#include <sys/board/ffedge.h>
 #include <sys/board/redwood_edgeback.h>
 #include <sys/systm.h>
 #include <sys/uio.h>
@@ -168,6 +169,10 @@ touch_post(uint32_t type, uint32_t finger, uint32_t x, uint32_t y, bool from_dri
 {
 	uint64_t stamp = mach_absolute_time();
 
+	if (type >= HAKIOS_TOUCH_DOWN && type <= HAKIOS_TOUCH_UP &&
+	    hakios_ffedge_filter(type, finger, x, y, stamp, from_driver)) {
+		return;
+	}
 	if (type >= HAKIOS_TOUCH_DOWN && type <= HAKIOS_TOUCH_UP &&
 	    redwood_edgeback_filter(type, finger, x, y, stamp, from_driver)) {
 		return;
@@ -417,6 +422,7 @@ hakios_input_init(void)
 	if (major < 0 || devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-touch") == NULL) {
 		printf("hakios-touch: cannot create the device\n");
 	}
+	hakios_ffedge_init();
 	redwood_edgeback_init();
 	exit_call = thread_call_allocate(exit_hold_elapsed, NULL);
 }

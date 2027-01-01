@@ -2535,7 +2535,9 @@ hm_boot_arg_set(const char *what)
  * ran NM-V2 with 3x "THE SMMU REFUSED ... refused 0x1240: NOT MAPPED" and a 100% empty poster snapshot.
  * Keep them on metal2vulkan (Turnip) until the NM-V2 paths for them are fixed.
  */
-#define HM_NM_APP_NOT  "Aweme,TikTok,AMapiPhone,PosterBoard,PhotosPosterProvider,SBRendererService,WidgetRenderer_Default,cameracaptured"
+/* r100: user explicitly enabled NativeMetal V2 for ALL processes (matching jiuyan/main);
+ * boot-arg metal_nm_not=NAME1,NAME2 remains active below as an instant per-app escape hatch. */
+#define HM_NM_APP_NOT  ""
 
 static bool
 hm_nm_wanted(const char *name)

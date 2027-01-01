@@ -2098,6 +2098,35 @@ DC_INTERPOSE(dc_path, dyld_image_path_containing_address);
 DC_INTERPOSE(dc_syslog, syslog);
 DC_INTERPOSE(dc_vsyslog, vsyslog);
 
+/* r99: lightweight backboardd-only diagnostic for IOSurfaceLookupFromMachPort(0) callers (first 10). */
+extern void *IOSurfaceLookupFromMachPort(mach_port_t port);
+static int bb_port0_diag;
+static unsigned bb_port0_logged;
+
+static void *
+bb_iosurface_lookup_port(mach_port_t port)
+{
+	if (port == 0 && bb_port0_diag) {
+		unsigned n = __atomic_add_fetch(&bb_port0_logged, 1u, __ATOMIC_RELAXED);
+		if (n <= 10u) {
+			void *ra = __builtin_return_address(0);
+			Dl_info di;
+			memset(&di, 0, sizeof(di));
+			if (dladdr(ra, &di) != 0 && di.dli_sname != NULL) {
+				const char *base = strrchr(di.dli_fname ? di.dli_fname : "?", '/');
+				say("hakios: port0[%u] caller=%s+%#lx (%s)\n",
+				    n, di.dli_sname, (unsigned long)((uintptr_t)ra - (uintptr_t)di.dli_saddr),
+				    base ? base + 1 : (di.dli_fname ? di.dli_fname : "?"));
+			} else {
+				say("hakios: port0[%u] ra=%#lx (unslid %#lx)\n",
+				    n, (unsigned long)ra, (unsigned long)((uintptr_t)ra - slide));
+			}
+		}
+	}
+	return IOSurfaceLookupFromMachPort(port);
+}
+DC_INTERPOSE(bb_iosurface_lookup_port, IOSurfaceLookupFromMachPort);
+
 static void *
 dc_report(void *unused)
 {
@@ -2808,6 +2837,7 @@ hakios_init(void)
 	if (strcmp(name, "backboardd") == 0) {
 		char arguments[1024] = "";
 		size_t size = sizeof(arguments) - 1;
+		bb_port0_diag = 1;
 
 		/*
 		 * Boot-arg ca_vbl=1: CoreAnimation's frame clock from the display driver's refresh

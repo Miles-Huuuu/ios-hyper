@@ -17,6 +17,16 @@ ext_need llvm sdk ldid bison flex
 M=$IOS_REPO/components/metal/plugin
 V=$EXT/m2v/out
 [ -f "$V/frontend.o" ] && [ -f "$V/libadreno_metal_bridge.a" ] || ext_die "no metal2vulkan objects in $V: external/metal2vulkan/build.sh first"
+# r104: legacy metal2vulkan + A6XX core retired by default (pure NativeMetal V2 thin loader ~100 KiB).
+# Pass LEGACY_M2V=1 explicitly only if you ever need the archived 24 MiB metal2vulkan plug-in.
+if [ "${LEGACY_M2V:-0}" != "1" ]; then
+	$DYN -bundle -framework Foundation -framework IOKit -framework IOSurface -framework Metal -framework CoreFoundation -lobjc \
+		-I"$M/plugin" -o "$OBJ/HakiosMetal" "$M/plugin/HakiosMetalNM.m" -Wl,-dead_strip
+	pac_strip "$OBJ/HakiosMetal"
+	"$LDID" -S "$OBJ/HakiosMetal"
+	echo "  HakiosMetal (NativeMetal V2 only, m2v retired): $(file -b "$OBJ/HakiosMetal" | cut -c1-60), $(stat -c %s "$OBJ/HakiosMetal") bytes"
+	exit 0
+fi
 export IOS_ARCH=arm64
 ext_venv "$EXT/mesa-venv"
 "$M/tools/mk-mesa.sh" > "$OBJ/mk-mesa.log" 2>&1 || { tail -20 "$OBJ/mk-mesa.log" >&2; ext_die "Mesa's compiler did not build ($OBJ/mk-mesa.log)"; }

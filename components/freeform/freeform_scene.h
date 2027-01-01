@@ -15,6 +15,8 @@ void hk_freeform_log(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 @property (nonatomic, copy, readonly) NSString *displayName;
 @property (nonatomic, strong, readonly) UIView *presentationView;
 @property (nonatomic, assign, readonly) BOOL isHostingLiveScene;
+@property (nonatomic, assign, readonly) BOOL isSuspended;
+@property (nonatomic, assign, readonly) CGSize targetLogicalSize;
 @property (nonatomic, copy, readonly) NSString *statusText;
 @property (nonatomic, copy) void (^onSceneInvalidated)(void);
 
@@ -29,6 +31,12 @@ void hk_freeform_log(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 /* Routes HID keyboard focus to/from the hosted FBScene. */
 - (void)acquireKeyboardFocus;
 - (void)releaseKeyboardFocus;
+
+/* r97: occlusion & suspend control for EdgeHidden zero-heat parking. */
+- (void)setSceneSuspended:(BOOL)suspended deepBackground:(BOOL)deepBackground;
+
+/* Detaches floating window shell cleanly when user opens this app fullscreen. */
+- (void)invalidateBackgrounding:(BOOL)shouldBackground;
 
 /* Restores full-screen frame, releases presenter, and brings app to foreground in SpringBoard. */
 - (void)promoteToFullscreen;

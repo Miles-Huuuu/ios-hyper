@@ -216,6 +216,49 @@ hk_freeform_run_runtime_probe(void)
 		probe_check_class(out, "_UIKeyboardArbiterClientInputUIHost", @[], @[]);
 		probe_check_class(out, "UIKeyboardArbiterManager", @[ @"sharedArbiterManager" ], @[]);
 
+		[out appendString:@"\n--- 6. Notification Banner & TransitionContext Probe (r97 Phase 2 prep) ---\n"];
+		probe_check_class(out, "NCNotificationDispatcher",
+		    @[ @"sharedInstance" ],
+		    @[ @"postNotificationWithRequest:",
+		       @"destination:executeAction:forNotificationRequest:requestAuthentication:withParameters:completion:",
+		       @"delegate", @"alertingController" ]);
+		probe_check_class(out, "SBNotificationBannerDestination",
+		    @[],
+		    @[ @"notificationViewController:requestPermissionToExecuteAction:withParameters:completion:",
+		       @"executeAction:forNotificationRequest:withParameters:completion:",
+		       @"presentNotificationRequest:forCoalescedNotification:",
+		       @"_dismissPresentedBannerAnimated:reason:forceIfSticky:",
+		       @"dismissNotificationRequest:",
+		       @"isPresentingBannerInLongLook" ]);
+		probe_check_class(out, "NCNotificationShortLookViewController",
+		    @[],
+		    @[ @"_executeDefaultAction:", @"notificationRequest", @"delegate" ]);
+		probe_check_class(out, "NCNotificationRequest",
+		    @[],
+		    @[ @"sectionIdentifier", @"topLevelSectionIdentifier", @"defaultAction",
+		       @"userNotification", @"bulletin", @"options" ]);
+		probe_check_class(out, "NCNotificationAction",
+		    @[],
+		    @[ @"actionRunner", @"launchURL", @"launchBundleID", @"behavior", @"activationMode" ]);
+		probe_check_class(out, "SBWorkspaceApplicationSceneTransitionContext",
+		    @[],
+		    @[ @"applicationContext", @"applicationSceneEntities" ]);
+		probe_check_class(out, "SBDeviceApplicationSceneEntity",
+		    @[],
+		    @[ @"actions", @"setActions:", @"sceneHandle" ]);
+		probe_check_class(out, "FBSSceneTransitionContext",
+		    @[],
+		    @[ @"actions", @"setActions:" ]);
+		probe_check_class(out, "UINotificationResponseAction",
+		    @[],
+		    @[ @"response", @"actionIdentifier" ]);
+		probe_check_class(out, "SBControlCenterController",
+		    @[ @"sharedInstance", @"sharedInstanceIfExists" ],
+		    @[ @"isVisible", @"isPresented" ]);
+		probe_check_class(out, "CSCoverSheetViewController", @[], @[ @"isVisible" ]);
+		probe_check_class(out, "SBSystemApertureController",
+		    @[ @"sharedInstance", @"sharedInstanceIfExists" ], @[]);
+
 		[out appendString:@"\n--- 5. Live FBScene Snapshot ---\n"];
 		Class fbMgrCls = objc_getClass("FBSceneManager");
 		id mgr = (fbMgrCls && [fbMgrCls respondsToSelector:sel_registerName("sharedInstance")])
@@ -245,6 +288,43 @@ hk_freeform_run_runtime_probe(void)
 			}
 		} else {
 			[out appendString:@"FBSceneManager.sharedInstance unavailable\n"];
+		}
+
+		[out appendString:@"\n--- 6. Window Levels Snapshot ---\n"];
+		for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+			if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+			UIWindowScene *ws = (UIWindowScene *)sc;
+			for (UIWindow *w in ws.windows) {
+				NSString *cn = NSStringFromClass(w.class);
+				if ([cn containsString:@"ControlCenter"] || [cn containsString:@"CoverSheet"] ||
+				    [cn containsString:@"Banner"] || [cn containsString:@"StatusBar"] ||
+				    [cn containsString:@"SystemAperture"] || [cn containsString:@"Spotlight"] ||
+				    [cn containsString:@"Keyboard"] || [cn containsString:@"HK"]) {
+					[out appendFormat:@"  %@ lvl=%.1f z=%.1f hidden=%d alpha=%.2f\n",
+					    cn, (double)w.windowLevel, (double)w.layer.zPosition,
+					    w.hidden ? 1 : 0, (double)w.alpha];
+				}
+			}
+		}
+		Class ccCls = objc_getClass("SBControlCenterController");
+		SEL ccShared = sel_registerName("sharedInstanceIfExists");
+		if (ccCls && [ccCls respondsToSelector:ccShared]) {
+			id cc = ((id (*)(id, SEL))objc_msgSend)(ccCls, ccShared);
+			if (cc) {
+				[out appendFormat:@"  SBControlCenterController: vis=%d pres=%d\n",
+				    ([cc respondsToSelector:sel_registerName("isVisible")] && ((BOOL (*)(id, SEL))objc_msgSend)(cc, sel_registerName("isVisible"))) ? 1 : 0,
+				    ([cc respondsToSelector:sel_registerName("isPresented")] && ((BOOL (*)(id, SEL))objc_msgSend)(cc, sel_registerName("isPresented"))) ? 1 : 0];
+				if ([cc respondsToSelector:sel_registerName("viewController")]) {
+					id vc = ((id (*)(id, SEL))objc_msgSend)(cc, sel_registerName("viewController"));
+					if ([vc isKindOfClass:[UIViewController class]]) {
+						UIWindow *cw = ((UIViewController *)vc).view.window;
+						if (cw) {
+							[out appendFormat:@"  CC vc.view.window=%@ lvl=%.1f z=%.1f hidden=%d\n",
+							    NSStringFromClass(cw.class), (double)cw.windowLevel, (double)cw.layer.zPosition, cw.hidden ? 1 : 0];
+						}
+					}
+				}
+			}
 		}
 	} @catch (NSException *ex) {
 		[out appendFormat:@"\n[EXCEPTION] %@: %@\n", ex.name, ex.reason];

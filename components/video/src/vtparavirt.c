@@ -1855,7 +1855,8 @@ start_session(struct session *s, const uint8_t *m, uint32_t n)
 	s->ctx->height = (int)height;
 	s->ctx->flags |= AV_CODEC_FLAG_COPY_OPAQUE | AV_CODEC_FLAG_LOW_DELAY;   /* (our FFmpeg's decode order: videodec.c) */
 	/* r79: cap to 4/3 threads at UTILITY QoS so 4K SW decode does not starve Aweme UI / backboardd / touch */
-	s->ctx->thread_count = (width >= 1920 || height >= 1080) ? 4 : 3;
+	/* r104: match videodec.c thread count on 8-core SM8850 (6 perf + 2 prime cores) */
+	s->ctx->thread_count = (width >= 1920 || height >= 1080) ? 6 : 4;
 	s->ctx->thread_type = FF_THREAD_SLICE;
 	qos_class_t saved_qos = QOS_CLASS_DEFAULT;
 	int saved_rel = 0;

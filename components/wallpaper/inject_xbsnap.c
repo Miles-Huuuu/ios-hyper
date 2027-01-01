@@ -67,11 +67,13 @@ try_install_hook(void)
 		return;
 	}
 	Class cls = objc_getClass("XBApplicationSnapshotManifestImpl");
-	if (cls == Nil) {
-		return;
+	Method m = (cls != Nil) ? class_getClassMethod(cls, sel_registerName("_outputFormatForSnapshot:")) : NULL;
+	static bool logged_probe;
+	if (!logged_probe) {
+		logged_probe = true;
+		say("probe(%s): cls=%p m=%p", getprogname() ?: "?", (void *)cls, (void *)m);
 	}
-	Method m = class_getClassMethod(cls, sel_registerName("_outputFormatForSnapshot:"));
-	if (m == NULL) {
+	if (cls == Nil || m == NULL) {
 		return;
 	}
 	const char *enc = method_getTypeEncoding(m);

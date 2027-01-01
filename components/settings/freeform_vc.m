@@ -377,6 +377,16 @@
 @implementation HKFFPrefSeg
 @end
 
+@interface HKFFPrefSlider : UISlider
+@property (nonatomic, copy) NSString *prefKey;
+@property (nonatomic, assign) double displayScale;
+@property (nonatomic, copy) NSString *unit;
+@property (nonatomic, weak) UILabel *valueLabel;
+@end
+
+@implementation HKFFPrefSlider
+@end
+
 /* ---------- Main Settings > Xiaomi > 小窗 Controller ---------- */
 
 typedef NS_ENUM(NSInteger, HKFFSection) {
@@ -387,9 +397,43 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	HKFFSecCount
 };
 
+/* r102: simplified Trigger section — 1 clean 3-tier preset row replaces 5 raw R-corner sliders. */
+typedef NS_ENUM(NSInteger, HKFFTrigRow) {
+	HKFFTrigRight = 0,
+	HKFFTrigLeft,
+	HKFFTrigPreset,
+	HKFFTrigFanIconSize,
+	HKFFTrigFanApps,
+	HKFFTrigCount
+};
+
+typedef NS_ENUM(NSInteger, HKFFWinRow) {
+	HKFFWinScale = 0,
+	HKFFWinAspect,
+	HKFFWinHomeBarMode,
+	HKFFWinEdgeDock,
+	HKFFWinTapOutside,
+	HKFFWinAvoidLandscape,
+	HKFFWinHaptics,
+	HKFFWinMultiMode,
+	HKFFWinCount
+};
+
+typedef NS_ENUM(NSInteger, HKFFDiagRow) {
+	HKFFDiagDemo = 0,
+	HKFFDiagProbe,
+	HKFFDiagReset,
+	HKFFDiagCount
+};
+
 @implementation HKFreeformPrefsController {
 	BOOL _zh;
 	NSMutableDictionary *_prefs;
+	int _lastTouchToken;
+	NSInteger _lastTouchX;
+	NSInteger _lastTouchY;
+	BOOL _hasLastTouch;
+	CFAbsoluteTime _lastSliderPostAt;
 }
 
 - (instancetype)initWithChinese:(BOOL)zh
@@ -399,6 +443,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 		_zh = zh;
 		self.title = zh ? @"小窗" : @"Floating Window";
 		_prefs = hk_freeform_load_prefs();
+		_lastTouchToken = -1;
 	}
 	return self;
 }
@@ -416,6 +461,10 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 
 - (void)dealloc
 {
+	if (_lastTouchToken >= 0) {
+		notify_cancel(_lastTouchToken);
+		_lastTouchToken = -1;
+	}
 	[NSNotificationCenter.defaultCenter removeObserver:self];
 	notify_post(HK_FREEFORM_NOTIFY_PREVIEW_OFF);
 }
@@ -478,18 +527,28 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 - (BOOL)isSegRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	if (indexPath.section == HKFFSecTrigger) {
-		return indexPath.row == 2 || indexPath.row == 3 || indexPath.row == 4;
+		return indexPath.row == HKFFTrigPreset || indexPath.row == HKFFTrigFanIconSize;
 	}
 	if (indexPath.section == HKFFSecWindow) {
-		return indexPath.row == 0 || indexPath.row == 1 || indexPath.row == 6;
+		return indexPath.row == HKFFWinScale || indexPath.row == HKFFWinAspect ||
+		       indexPath.row == HKFFWinHomeBarMode || indexPath.row == HKFFWinHaptics ||
+		       indexPath.row == HKFFWinMultiMode;
 	}
+	return NO;
+}
+
+- (BOOL)isSliderRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	(void)indexPath;
 	return NO;
 }
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	(void)tableView;
-	return [self isSegRowAtIndexPath:indexPath] ? 76.0 : 44.0;
+	if ([self isSegRowAtIndexPath:indexPath]) return 76.0;
+	if ([self isSliderRowAtIndexPath:indexPath]) return 72.0;
+	return 44.0;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section
@@ -497,9 +556,9 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	(void)tableView;
 	switch (section) {
 	case HKFFSecMaster:  return 1;
-	case HKFFSecTrigger: return 6;  /* right, left, trigger mode, hit-zone size, fan icon size, fan apps */
-	case HKFFSecWindow:  return 7;  /* size, aspect, edge dock, tap-outside, dim, landscape, haptics */
-	case HKFFSecDiag:    return 3;  /* demo window, diag page, reset */
+	case HKFFSecTrigger: return HKFFTrigCount;
+	case HKFFSecWindow:  return HKFFWinCount;
+	case HKFFSecDiag:    return HKFFDiagCount;
 	default:             return 0;
 	}
 }
@@ -519,26 +578,9 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	(void)tableView;
-	switch (section) {
-	case HKFFSecMaster:
-		return _zh
-		    ? @"复刻魅族 Flyme 小窗与底角内滑扇形呼出。默认开启；若遇异常可在 /var/jb/.freeform_disabled 放置空文件一键熔断。"
-		    : @"Flyme-style floating window and bottom-corner Fan Dock launcher. On by default; create /var/jb/.freeform_disabled to disable safely.";
-	case HKFFSecTrigger:
-		return _zh
-		    ? @"平时完全隐藏底角热区与竖条；仅在本设置页内高亮显示 R 角触发范围。超过 5 个快捷应用时自动切换为双行扇形（最多 12 个）。"
-		    : @"Corner zones and edge indicators stay hidden during normal use and only appear while adjusting here. More than 5 apps automatically form a staggered 2-row fan (up to 12).";
-	case HKFFSecWindow:
-		return _zh
-		    ? @"Flyme 极简无边框：去掉上下实体条与顶栏按钮；拖动顶部微条移动、上甩关闭；拖动内嵌小白条上/下滑全屏、横滑挂起；底角手柄外拉全屏、内推挂起；点击窗外空白收起。"
-		    : @"Minimal frameless Flyme card: no solid bars or top buttons; drag the top strip to move or flick up to close; drag the embedded home indicator up/down for fullscreen or sideways to dock; pull bottom corners out for fullscreen or push in to dock; tap outside to close.";
-	case HKFFSecDiag:
-		return _zh
-		    ? @"「测试小窗」立即呼出示例小窗；「小窗探针与日志」直达诊断页的小窗交互分类，可运行探针、查看探针/运行日志与配置。"
-		    : @"Test Floating Window launches the demo card; Freeform Probe & Logs opens Diagnostics on the Freeform category with probe runner, logs and prefs.";
-	default:
-		return nil;
-	}
+	(void)section;
+	/* r101: clean minimal settings page — no verbose section footers. */
+	return nil;
 }
 
 - (UISwitch *)makeSwitchForKey:(NSString *)key
@@ -591,7 +633,86 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 		return;
 	}
 	NSInteger val = seg.prefValues[(NSUInteger)idx].integerValue;
+	_prefs[seg.prefKey] = @(val);
+	if ([seg.prefKey isEqualToString:@"cornerPreset"]) {
+		hk_freeform_apply_corner_preset(_prefs, val);
+		_prefs[@"cornerPresetVer"] = @1;
+		[_prefs writeToFile:HK_FREEFORM_PREFS_PATH atomically:YES];
+		notify_post(HK_FREEFORM_NOTIFY_RELOAD);
+		return;
+	}
 	[self setPref:seg.prefKey value:@(val)];
+}
+
+- (UITableViewCell *)sliderCellWithTitle:(NSString *)title key:(NSString *)key min:(float)minV max:(float)maxV scale:(double)scale unit:(NSString *)unit
+{
+	UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+	cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+	NSInteger cur = [_prefs[key] integerValue];
+	UILabel *lbl = [UILabel new];
+	lbl.text = title;
+	lbl.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+
+	UILabel *valLbl = [UILabel new];
+	valLbl.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
+	valLbl.textColor = UIColor.systemBlueColor;
+	valLbl.textAlignment = NSTextAlignmentRight;
+	valLbl.text = (scale < 1.0)
+	    ? [NSString stringWithFormat:@"%.1f%@", cur * scale, unit]
+	    : [NSString stringWithFormat:@"%ld%@", (long)cur, unit];
+
+	UIStackView *topRow = [[UIStackView alloc] initWithArrangedSubviews:@[ lbl, valLbl ]];
+	topRow.axis = UILayoutConstraintAxisHorizontal;
+	topRow.distribution = UIStackViewDistributionEqualSpacing;
+
+	HKFFPrefSlider *sl = [HKFFPrefSlider new];
+	sl.minimumValue = minV;
+	sl.maximumValue = maxV;
+	sl.value = (float)MIN(MAX(cur, (NSInteger)minV), (NSInteger)maxV);
+	sl.prefKey = key;
+	sl.displayScale = scale;
+	sl.unit = unit;
+	sl.valueLabel = valLbl;
+	[sl addTarget:self action:@selector(onSliderChanged:) forControlEvents:UIControlEventValueChanged];
+	[sl addTarget:self action:@selector(onSliderFinished:) forControlEvents:(UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel)];
+
+	UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[ topRow, sl ]];
+	stack.axis = UILayoutConstraintAxisVertical;
+	stack.spacing = 4;
+	stack.translatesAutoresizingMaskIntoConstraints = NO;
+	[cell.contentView addSubview:stack];
+	[NSLayoutConstraint activateConstraints:@[
+		[stack.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor constant:16],
+		[stack.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor constant:-16],
+		[stack.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8],
+		[stack.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8],
+	]];
+	return cell;
+}
+
+- (void)onSliderChanged:(HKFFPrefSlider *)sl
+{
+	NSInteger v = (NSInteger)llroundf(sl.value);
+	_prefs[sl.prefKey] = @(v);
+	sl.valueLabel.text = (sl.displayScale < 1.0)
+	    ? [NSString stringWithFormat:@"%.1f%@", v * sl.displayScale, sl.unit]
+	    : [NSString stringWithFormat:@"%ld%@", (long)v, sl.unit];
+	CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+	if (now - _lastSliderPostAt >= 0.065) {
+		_lastSliderPostAt = now;
+		[_prefs writeToFile:HK_FREEFORM_PREFS_PATH atomically:YES];
+		notify_post(HK_FREEFORM_NOTIFY_RELOAD);
+	}
+}
+
+- (void)onSliderFinished:(HKFFPrefSlider *)sl
+{
+	NSInteger v = (NSInteger)llroundf(sl.value);
+	sl.value = (float)v;
+	_prefs[sl.prefKey] = @(v);
+	[_prefs writeToFile:HK_FREEFORM_PREFS_PATH atomically:YES];
+	notify_post(HK_FREEFORM_NOTIFY_RELOAD);
 }
 
 - (UITableViewCell *)segCellWithTitle:(NSString *)title seg:(UISegmentedControl *)seg
@@ -625,57 +746,64 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 {
 	(void)tableView;
 	if ([self isSegRowAtIndexPath:indexPath]) {
-	 if (indexPath.section == HKFFSecTrigger && indexPath.row == 2) {
-		HKFFPrefSeg *seg = [self makeSegWithItems:@[
-			_zh ? @"混合" : @"Hybrid", _zh ? @"扇形" : @"Fan", _zh ? @"当前应用" : @"Current App" ]
-		                                   values:@[ @(HKFreeformTriggerHybrid), @(HKFreeformTriggerFanDock), @(HKFreeformTriggerCurrentApp) ]
-		                                      key:@"triggerMode"
-		                                  current:[_prefs[@"triggerMode"] integerValue]];
-		return [self segCellWithTitle:_zh ? @"呼出模式" : @"Trigger Mode" seg:seg];
-	 }
-	 if (indexPath.section == HKFFSecTrigger && indexPath.row == 3) {
-		HKFFPrefSeg *seg = [self makeSegWithItems:@[
-			_zh ? @"紧凑 48pt" : @"Compact 48pt", _zh ? @"标准 56pt" : @"Standard 56pt", _zh ? @"宽松 64pt" : @"Wide 64pt" ]
-		                                   values:@[ @48, @56, @64 ]
-		                                      key:@"cornerSizePt"
-		                                  current:[_prefs[@"cornerSizePt"] integerValue]];
-		return [self segCellWithTitle:_zh ? @"R角热区大小" : @"R-Corner Hit-Zone Size" seg:seg];
-	 }
-	 if (indexPath.section == HKFFSecTrigger && indexPath.row == 4) {
-		HKFFPrefSeg *seg = [self makeSegWithItems:@[
-			_zh ? @"紧凑 34pt" : @"Compact 34pt", _zh ? @"标准 40pt" : @"Standard 40pt", _zh ? @"大号 46pt" : @"Large 46pt" ]
-		                                   values:@[ @34, @40, @46 ]
-		                                      key:@"fanIconSizePt"
-		                                  current:[_prefs[@"fanIconSizePt"] integerValue]];
-		return [self segCellWithTitle:_zh ? @"扇形图标大小" : @"Fan Icon Size" seg:seg];
-	 }
-	 if (indexPath.section == HKFFSecWindow && indexPath.row == 0) {
-		HKFFPrefSeg *seg = [self makeSegWithItems:@[
-			_zh ? @"紧凑 56%" : @"Compact 56%", _zh ? @"标准 64%" : @"Standard 64%", _zh ? @"偏大 72%" : @"Large 72%" ]
-		                                   values:@[ @(HKFreeformScaleCompact), @(HKFreeformScaleStandard), @(HKFreeformScaleLarge) ]
-		                                      key:@"defaultScale"
-		                                  current:[_prefs[@"defaultScale"] integerValue]];
-		return [self segCellWithTitle:_zh ? @"默认小窗尺寸（宽度）" : @"Default Window Width" seg:seg];
-	 }
-	 if (indexPath.section == HKFFSecWindow && indexPath.row == 1) {
-		HKFFPrefSeg *seg = [self makeSegWithItems:@[ @"3:4", (_zh ? @"标准" : @"Std"), @"16:9", (_zh ? @"同屏" : @"Screen") ]
-		                                   values:@[ @(HKFreeformAspect3x4), @(HKFreeformAspectPhone), @(HKFreeformAspect16x9), @(HKFreeformAspectScreen) ]
-		                                      key:@"contentAspectMode"
-		                                  current:[_prefs[@"contentAspectMode"] integerValue]];
-		return [self segCellWithTitle:_zh ? @"小窗内容比例（高:宽）" : @"Content Aspect (H:W)" seg:seg];
-	 }
-	 if (indexPath.section == HKFFSecWindow && indexPath.row == 6) {
-		HKFFPrefSeg *seg = [self makeSegWithItems:@[
-			_zh ? @"关闭" : @"Off", _zh ? @"轻柔" : @"Light", _zh ? @"适中" : @"Medium", _zh ? @"清脆" : @"Crisp" ]
-		                                   values:@[ @(HKFreeformHapticOff), @(HKFreeformHapticLight), @(HKFreeformHapticMedium), @(HKFreeformHapticCrisp) ]
-		                                      key:@"hapticStrength"
-		                                  current:[_prefs[@"hapticStrength"] integerValue]];
-		return [self segCellWithTitle:_zh ? @"触感反馈" : @"Haptic Feedback" seg:seg];
-	 }
+		if (indexPath.section == HKFFSecTrigger && indexPath.row == HKFFTrigPreset) {
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[
+				_zh ? @"小" : @"Small", _zh ? @"中" : @"Medium", _zh ? @"大" : @"Large" ]
+			                                   values:@[ @(HKFreeformCornerPresetCompact), @(HKFreeformCornerPresetStandard), @(HKFreeformCornerPresetWide) ]
+			                                      key:@"cornerPreset"
+			                                  current:[_prefs[@"cornerPreset"] integerValue]];
+			return [self segCellWithTitle:_zh ? @"底部呼出范围" : @"Bottom-Corner Range" seg:seg];
+		}
+		if (indexPath.section == HKFFSecTrigger && indexPath.row == HKFFTrigFanIconSize) {
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[
+				_zh ? @"小" : @"Small", _zh ? @"中" : @"Medium", _zh ? @"大" : @"Large" ]
+			                                   values:@[ @34, @40, @46 ]
+			                                      key:@"fanIconSizePt"
+			                                  current:[_prefs[@"fanIconSizePt"] integerValue]];
+			return [self segCellWithTitle:_zh ? @"扇形图标大小" : @"Fan Icon Size" seg:seg];
+		}
+		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinScale) {
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[ @"70%", @"85%", @"90%" ]
+			                                   values:@[ @(HKFreeformScaleCompact), @(HKFreeformScaleStandard), @(HKFreeformScaleLarge) ]
+			                                      key:@"defaultScale"
+			                                  current:[_prefs[@"defaultScale"] integerValue]];
+			return [self segCellWithTitle:_zh ? @"默认小窗尺寸（宽度）" : @"Default Window Width" seg:seg];
+		}
+		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinAspect) {
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[ @"5:7", @"4:6" ]
+			                                   values:@[ @(HKFreeformAspect5x7), @(HKFreeformAspect4x6) ]
+			                                      key:@"contentAspectMode"
+			                                  current:[_prefs[@"contentAspectMode"] integerValue]];
+			return [self segCellWithTitle:_zh ? @"小窗内容比例（高:宽）" : @"Content Aspect (H:W)" seg:seg];
+		}
+		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinHomeBarMode) {
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[
+				_zh ? @"贴边隐藏" : @"Edge Hide", _zh ? @"直接关闭" : @"Close" ]
+			                                   values:@[ @(HKFreeformHomeInterruptHide), @(HKFreeformHomeInterruptClose) ]
+			                                      key:@"homeBarInterruptMode"
+			                                  current:[_prefs[@"homeBarInterruptMode"] integerValue]];
+			return [self segCellWithTitle:_zh ? @"系统小白条上滑打断小窗" : @"Home Bar Interrupts Window" seg:seg];
+		}
+		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinHaptics) {
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[
+				_zh ? @"关闭" : @"Off", _zh ? @"轻柔" : @"Light", _zh ? @"适中" : @"Medium", _zh ? @"清脆" : @"Crisp" ]
+			                                   values:@[ @(HKFreeformHapticOff), @(HKFreeformHapticLight), @(HKFreeformHapticMedium), @(HKFreeformHapticCrisp) ]
+			                                      key:@"hapticStrength"
+			                                  current:[_prefs[@"hapticStrength"] integerValue]];
+			return [self segCellWithTitle:_zh ? @"触感反馈" : @"Haptic Feedback" seg:seg];
+		}
+		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinMultiMode) {
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[
+				_zh ? @"单活+多挂" : @"1 Active", _zh ? @"双窗并行" : @"2 Active" ]
+			                                   values:@[ @1, @2 ]
+			                                      key:@"maxNormalWindows"
+			                                  current:[_prefs[@"maxNormalWindows"] integerValue]];
+			return [self segCellWithTitle:_zh ? @"多小窗并发模式（默认单活省电）" : @"Multi-Window Mode" seg:seg];
+		}
 	}
 
-	BOOL isDisclosure = (indexPath.section == HKFFSecTrigger && indexPath.row == 5)
-	    || (indexPath.section == HKFFSecDiag && indexPath.row == 1);
+	BOOL isDisclosure = (indexPath.section == HKFFSecTrigger && indexPath.row == HKFFTrigFanApps)
+	    || (indexPath.section == HKFFSecDiag && indexPath.row == HKFFDiagProbe);
 	UITableViewCell *cell = [[UITableViewCell alloc]
 	    initWithStyle:isDisclosure ? UITableViewCellStyleValue1 : UITableViewCellStyleDefault
 	  reuseIdentifier:nil];
@@ -689,16 +817,16 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	}
 
 	if (indexPath.section == HKFFSecTrigger) {
-		switch (indexPath.row) {
-		case 0:
+		switch ((HKFFTrigRow)indexPath.row) {
+		case HKFFTrigRight:
 			cell.textLabel.text = _zh ? @"右下角内滑呼出" : @"Bottom-Right Corner Swipe";
 			cell.accessoryView = [self makeSwitchForKey:@"bottomRightTrigger"];
 			break;
-		case 1:
+		case HKFFTrigLeft:
 			cell.textLabel.text = _zh ? @"左下角内滑呼出" : @"Bottom-Left Corner Swipe";
 			cell.accessoryView = [self makeSwitchForKey:@"bottomLeftTrigger"];
 			break;
-		case 5: {
+		case HKFFTrigFanApps: {
 			NSArray *apps = _prefs[@"fanApps"];
 			cell.textLabel.text = _zh ? @"扇形快捷应用" : @"Fan Dock Apps";
 			cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu / %d", (unsigned long)apps.count, HK_FREEFORM_MAX_FAN_APPS];
@@ -713,20 +841,16 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	}
 
 	if (indexPath.section == HKFFSecWindow) {
-		switch (indexPath.row) {
-		case 2:
+		switch ((HKFFWinRow)indexPath.row) {
+		case HKFFWinEdgeDock:
 			cell.textLabel.text = _zh ? @"允许贴边迷你挂起" : @"Edge Mini-Dock";
 			cell.accessoryView = [self makeSwitchForKey:@"edgeDockEnabled"];
 			break;
-		case 3:
+		case HKFFWinTapOutside:
 			cell.textLabel.text = _zh ? @"点击小窗外空白处关闭" : @"Tap Outside to Close";
 			cell.accessoryView = [self makeSwitchForKey:@"tapOutsideCloses"];
 			break;
-		case 4:
-			cell.textLabel.text = _zh ? @"非焦点轻微半透明" : @"Dim When Unfocused";
-			cell.accessoryView = [self makeSwitchForKey:@"dimWhenUnfocused"];
-			break;
-		case 5:
+		case HKFFWinAvoidLandscape:
 			cell.textLabel.text = _zh ? @"横屏防误触" : @"Suppress In Landscape";
 			cell.accessoryView = [self makeSwitchForKey:@"avoidLandscape"];
 			break;
@@ -738,19 +862,21 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 
 	/* HKFFSecDiag */
 	cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-	switch (indexPath.row) {
-	case 0:
+	switch ((HKFFDiagRow)indexPath.row) {
+	case HKFFDiagDemo:
 		cell.textLabel.text = _zh ? @"测试小窗（呼出示例浮窗）" : @"Test Floating Window";
 		cell.textLabel.textColor = UIColor.systemBlueColor;
 		break;
-	case 1:
+	case HKFFDiagProbe:
 		cell.textLabel.text = _zh ? @"小窗探针与日志" : @"Freeform Probe & Logs";
 		cell.detailTextLabel.text = @"";
 		cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 		break;
-	case 2:
+	case HKFFDiagReset:
 		cell.textLabel.text = _zh ? @"恢复默认设置并重置位置" : @"Restore Defaults & Reset Position";
 		cell.textLabel.textColor = UIColor.systemRedColor;
+		break;
+	default:
 		break;
 	}
 	return cell;
@@ -759,7 +885,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	if (indexPath.section == HKFFSecTrigger && indexPath.row == 5) {
+	if (indexPath.section == HKFFSecTrigger && indexPath.row == HKFFTrigFanApps) {
 		__weak HKFreeformPrefsController *me = self;
 		HKFreeformAppsController *vc = [[HKFreeformAppsController alloc] initWithChinese:_zh onChange:^{
 			HKFreeformPrefsController *s = me;
@@ -773,12 +899,12 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	}
 
 	if (indexPath.section == HKFFSecDiag) {
-		if (indexPath.row == 0) {
+		if (indexPath.row == HKFFDiagDemo) {
 			notify_post(HK_FREEFORM_NOTIFY_DEMO);
-		} else if (indexPath.row == 1) {
+		} else if (indexPath.row == HKFFDiagProbe) {
 			HKDiagController *diag = [[HKDiagController alloc] initWithChinese:_zh initialCategory:@"freeform"];
 			[self.navigationController pushViewController:diag animated:YES];
-		} else if (indexPath.row == 2) {
+		} else if (indexPath.row == HKFFDiagReset) {
 			unlink(HK_FREEFORM_PREFS_PATH.UTF8String);
 			unlink(HK_FREEFORM_STATE_PATH.UTF8String);
 			_prefs = hk_freeform_load_prefs();

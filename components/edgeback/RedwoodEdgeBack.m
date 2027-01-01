@@ -808,6 +808,20 @@ eb_pref_value(NSString *key, NSDictionary *fileFallback)
     hk_edge_tools_context((flags & (RW_EB_CTX_SCREEN_OFF | RW_EB_CTX_LOCKED | RW_EB_CTX_OVERLAY_OPEN)) != 0u ||
                           orient != RW_EB_ORIENT_PORTRAIT);
     uint32_t zones = hk_edge_tools_zones();
+    {
+        static int ffZoneTok = -1;
+        if (ffZoneTok < 0) {
+            (void)notify_register_check("com.hakios.freeform/edgezone", &ffZoneTok);
+        }
+        uint64_t ffZone = 0;
+        if (ffZoneTok >= 0 && notify_get_state(ffZoneTok, &ffZone) == NOTIFY_STATUS_OK && (ffZone & 0x8000u) != 0u) {
+            if ((zones & 0x0000ffffu) == 0u) {
+                zones |= (uint32_t)(ffZone & 0x0000ffffu);
+            } else if ((zones & 0xffff0000u) == 0u) {
+                zones |= (uint32_t)((ffZone & 0x0000ffffu) << 16);
+            }
+        }
+    }
     if (orient == self.lastPushedOrient && flags == self.lastPushedFlags && zones == self.lastPushedZones) {
         return;
     }

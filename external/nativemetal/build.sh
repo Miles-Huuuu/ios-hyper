@@ -95,6 +95,7 @@ cat > "$SHIM/ios16-compat-nm.h" <<'EOF'
 
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
+#include "mtlb_llvm35_upgrade.h"
 static inline kern_return_t nm_ios_IORegistryEntrySetCFProperties(io_registry_entry_t entry, CFTypeRef properties) {
     typedef kern_return_t (*fn_t)(io_registry_entry_t, CFTypeRef);
     static fn_t fn = (fn_t)dlsym(RTLD_DEFAULT, "IORegistryEntrySetCFProperties");
@@ -232,12 +233,21 @@ done
 	cargo build --release --target aarch64-apple-ios -p native-metal-v2-ffi
 )
 
-# 4. Objective-C++ NativeAdrenoMetalV2 frontend
+# 4. Objective-C++ NativeAdrenoMetalV2 frontend + zero-dep LLVM 3.5 / MTLB 2.2 upgrader
+MTLB_UP_SRC="$RECIPE_DIR/../../components/metal/plugin/plugin/mtlb_llvm35_upgrade.c"
+MTLB_UP_OBJ="$NM_BLD/objc/mtlb_llvm35_upgrade.o"
+if [ ! -f "$MTLB_UP_OBJ" ] || [ "$MTLB_UP_SRC" -nt "$MTLB_UP_OBJ" ] || [ "$RECIPE_DIR/build.sh" -nt "$MTLB_UP_OBJ" ]; then
+	"$LLVM/clang" -target arm64-apple-ios16.0 -isysroot "$SDK" -O2 -DNDEBUG -std=c11 \
+		-I"$RECIPE_DIR/../../components/metal/plugin/plugin" \
+		-c "$MTLB_UP_SRC" -o "$MTLB_UP_OBJ"
+fi
+
 OBJC_SRC="$NM_SRC/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm"
 OBJC_OBJ="$NM_BLD/objc/NativeAdrenoMetalV2.o"
 if [ ! -f "$OBJC_OBJ" ] || [ "$OBJC_SRC" -nt "$OBJC_OBJ" ] || [ "$PATCH_STAMP" -nt "$OBJC_OBJ" ]; then
 	"$LLVM/clang++" "${COMMON_CXX[@]}" -fobjc-arc -x objective-c++ \
 		-I"$SHIM" \
+		-I"$RECIPE_DIR/../../components/metal/plugin/plugin" \
 		-I"$NM_SRC/schema/include" \
 		-I"$NM_SRC/objc/NativeAdrenoMetalV2" \
 		-I"$NM_SRC/cpp/pm4-a740/include" \
@@ -260,6 +270,7 @@ OUT_DYLIB="$OBJ/libNativeAdrenoMetalV2.dylib"
 	-lobjc -lc++ -lz \
 	-o "$OUT_DYLIB" \
 	"$OBJC_OBJ" \
+	"$MTLB_UP_OBJ" \
 	"$NM_BLD/target/aarch64-apple-ios/release/libnative_metal_v2_ffi.a" \
 	"$NM_BLD/libpm4_a740.a" \
 	"$NM_BLD/libair_to_nir.a" \

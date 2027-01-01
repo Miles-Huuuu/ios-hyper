@@ -24,6 +24,8 @@
 #define HK_FREEFORM_NOTIFY_RESET    "com.hakios.freeform/reset"
 #define HK_FREEFORM_NOTIFY_PREVIEW_ON  "com.hakios.freeform/preview_on"
 #define HK_FREEFORM_NOTIFY_PREVIEW_OFF "com.hakios.freeform/preview_off"
+#define HK_FREEFORM_NOTIFY_EDGEZONE    "com.hakios.freeform/edgezone"
+#define HK_FREEFORM_NOTIFY_LAST_TOUCH  "com.hakios.freeform/last_touch" /* packed (x<<16)|y */
 
 /* Trigger modes for bottom-corner diagonal swipe */
 typedef NS_ENUM(NSInteger, HKFreeformTriggerMode) {
@@ -32,20 +34,65 @@ typedef NS_ENUM(NSInteger, HKFreeformTriggerMode) {
 	HKFreeformTriggerHybrid      = 2,  /* Fan Dock with quick "Current App" inner action */
 };
 
-/* Default floating window scale presets (r91: 60 / 68 / 76 % of the screen width) */
-typedef NS_ENUM(NSInteger, HKFreeformScalePreset) {
-	HKFreeformScaleCompact  = 0,  /* 60% screen width */
-	HKFreeformScaleStandard = 1,  /* 68% screen width (default) */
-	HKFreeformScaleLarge    = 2,  /* 76% screen width */
+/* R-corner trigger region shape presets (aligned to Xiaomi 17 Pro Max super-ellipse R-corner, n=2.84). */
+typedef NS_ENUM(NSInteger, HKFreeformCornerRegion) {
+	HKFreeformCornerRegionTight    = 0,  /* Tightly hugs the physical R-corner curve (default) */
+	HKFreeformCornerRegionStandard = 1,  /* Classic 1/4-circle corner pocket */
+	HKFreeformCornerRegionExtended = 2,  /* Slightly wider elliptical R-corner pocket (no side strip) */
 };
 
-/* Floating window content aspect presets (r91, researched against phone floating-window
- * standards: HarmonyOS phone float 3:4.575, Flyme/MIUI compact card ~3:4, video 16:9). */
+/* r102: simplified 3-tier bottom-corner gesture range presets replacing 5 raw sliders. */
+typedef NS_ENUM(NSInteger, HKFreeformCornerPreset) {
+	HKFreeformCornerPresetCompact  = 0,  /* 紧凑: rx=72 ry=58 strip=0 pull=16 p=1.30 */
+	HKFreeformCornerPresetStandard = 1,  /* 标准: rx=90 ry=73 strip=0 pull=14 p=1.20 (user r101 sweet spot) */
+	HKFreeformCornerPresetWide     = 2,  /* 宽松: rx=108 ry=88 strip=0 pull=12 p=1.10 */
+};
+
+static inline void
+hk_freeform_apply_corner_preset(NSMutableDictionary *d, NSInteger preset)
+{
+	if (!d) return;
+	if (preset == HKFreeformCornerPresetCompact) {
+		d[@"cornerPreset"] = @(HKFreeformCornerPresetCompact);
+		d[@"cornerWidthPt"] = @72;
+		d[@"cornerHeightPt"] = @58;
+		d[@"cornerBottomStripPt"] = @0;
+		d[@"cornerPullDistPt"] = @16;
+		d[@"cornerCurveP10"] = @13; /* 1.30 */
+	} else if (preset == HKFreeformCornerPresetWide) {
+		d[@"cornerPreset"] = @(HKFreeformCornerPresetWide);
+		d[@"cornerWidthPt"] = @108;
+		d[@"cornerHeightPt"] = @88;
+		d[@"cornerBottomStripPt"] = @0;
+		d[@"cornerPullDistPt"] = @12;
+		d[@"cornerCurveP10"] = @11; /* 1.10 */
+	} else {
+		d[@"cornerPreset"] = @(HKFreeformCornerPresetStandard);
+		d[@"cornerWidthPt"] = @90;
+		d[@"cornerHeightPt"] = @73;
+		d[@"cornerBottomStripPt"] = @0;
+		d[@"cornerPullDistPt"] = @14;
+		d[@"cornerCurveP10"] = @12; /* 1.20 */
+	}
+}
+
+/* Default floating window scale presets (r100: 70 / 85 / 90 % of the screen width) */
+typedef NS_ENUM(NSInteger, HKFreeformScalePreset) {
+	HKFreeformScaleCompact  = 0,  /* 70% screen width */
+	HKFreeformScaleStandard = 1,  /* 85% screen width (default) */
+	HKFreeformScaleLarge    = 2,  /* 90% screen width */
+};
+
+/* Floating window content aspect presets (r101: H:W portrait ratios 5:7, 4:6 only) */
 typedef NS_ENUM(NSInteger, HKFreeformAspectPreset) {
-	HKFreeformAspect3x4    = 0,  /* content height/width = 4/3 = 1.333 (compact card) */
-	HKFreeformAspectPhone  = 1,  /* 4.575/3 = 1.525 (default: phone floating-window ratio) */
-	HKFreeformAspect16x9   = 2,  /* 1.78 */
-	HKFreeformAspectScreen = 3,  /* same aspect as the display */
+	HKFreeformAspect5x7 = 0,  /* content height/width = 7/5 = 1.400 */
+	HKFreeformAspect4x6 = 1,  /* content height/width = 6/4 = 1.500 (default) */
+};
+
+/* r100: action when system Home Bar interrupts a Normal floating window */
+typedef NS_ENUM(NSInteger, HKFreeformHomeInterruptMode) {
+	HKFreeformHomeInterruptHide  = 0,  /* Edge-hide into frosted ear (default) */
+	HKFreeformHomeInterruptClose = 1,  /* Close floating window */
 };
 
 /* Haptic feedback presets */
@@ -78,34 +125,51 @@ hk_freeform_load_prefs(void)
 	NSMutableDictionary *d = [raw isKindOfClass:[NSDictionary class]]
 	    ? [raw mutableCopy] : [NSMutableDictionary dictionary];
 
-	/* r91 migration: r90 stored 0=16:9, 1=18:9, 2=screen. Map them to the new 4-way enum before
-	 * applying defaults so an already-saved plist keeps the look the user chose. */
-	if (![d[@"aspectEnumVer"] isKindOfClass:[NSNumber class]]) {
+	/* r101 migration: 2-way aspect enum (0=5:7, 1=4:6 default). Map/clamp all legacy values cleanly. */
+	NSInteger aspectVer = [d[@"aspectEnumVer"] isKindOfClass:[NSNumber class]]
+	    ? [d[@"aspectEnumVer"] integerValue] : 0;
+	if (aspectVer < 4) {
 		NSInteger old = [d[@"contentAspectMode"] isKindOfClass:[NSNumber class]]
-		    ? [d[@"contentAspectMode"] integerValue] : HKFreeformAspectPhone;
-		NSInteger mapped = HKFreeformAspect16x9;
-		if (old == 0) mapped = HKFreeformAspect16x9;        /* r90 16:9 */
-		else if (old == 1) mapped = HKFreeformAspectScreen; /* r90 18:9 -> tall screen-like card */
-		else if (old == 2) mapped = HKFreeformAspectScreen; /* r90 screen */
-		if ([d[@"contentAspectMode"] isKindOfClass:[NSNumber class]]) {
-			d[@"contentAspectMode"] = @(mapped);
-		}
-		d[@"aspectEnumVer"] = @2;
+		    ? [d[@"contentAspectMode"] integerValue] : HKFreeformAspect4x6;
+		/* r100 stored 1=5:7, 2=4:6; map anything else to 4:6 default */
+		d[@"contentAspectMode"] = (aspectVer == 3 && old == 1) ? @(HKFreeformAspect5x7) : @(HKFreeformAspect4x6);
+		d[@"aspectEnumVer"] = @4;
+	} else if (![d[@"contentAspectMode"] isKindOfClass:[NSNumber class]] ||
+	           [d[@"contentAspectMode"] integerValue] < 0 ||
+	           [d[@"contentAspectMode"] integerValue] > HKFreeformAspect4x6) {
+		d[@"contentAspectMode"] = @(HKFreeformAspect4x6);
 	}
 
 	if (![d[@"enabled"] isKindOfClass:[NSNumber class]])            d[@"enabled"] = @YES;
 	if (![d[@"bottomRightTrigger"] isKindOfClass:[NSNumber class]]) d[@"bottomRightTrigger"] = @YES;
 	if (![d[@"bottomLeftTrigger"] isKindOfClass:[NSNumber class]])  d[@"bottomLeftTrigger"] = @YES;
-	if (![d[@"triggerMode"] isKindOfClass:[NSNumber class]])        d[@"triggerMode"] = @(HKFreeformTriggerHybrid);
-	if (![d[@"cornerSizePt"] isKindOfClass:[NSNumber class]])       d[@"cornerSizePt"] = @56;
+	/* r100: locked to Hybrid mode (Fan Dock + Current App floating window action). */
+	d[@"triggerMode"] = @(HKFreeformTriggerHybrid);
+	/* r102: migrate 5 raw R-corner sliders into 3 clean presets (default Standard = r101 user sweet spot). */
+	NSInteger presetVer = [d[@"cornerPresetVer"] isKindOfClass:[NSNumber class]]
+	    ? [d[@"cornerPresetVer"] integerValue] : 0;
+	if (presetVer < 1) {
+		hk_freeform_apply_corner_preset(d, HKFreeformCornerPresetStandard);
+		d[@"cornerPresetVer"] = @1;
+	} else {
+		NSInteger p = [d[@"cornerPreset"] isKindOfClass:[NSNumber class]]
+		    ? [d[@"cornerPreset"] integerValue] : HKFreeformCornerPresetStandard;
+		if (p < HKFreeformCornerPresetCompact || p > HKFreeformCornerPresetWide) {
+			p = HKFreeformCornerPresetStandard;
+		}
+		hk_freeform_apply_corner_preset(d, p);
+	}
 	if (![d[@"fanIconSizePt"] isKindOfClass:[NSNumber class]])      d[@"fanIconSizePt"] = @40;
 	if (![d[@"defaultScale"] isKindOfClass:[NSNumber class]])       d[@"defaultScale"] = @(HKFreeformScaleStandard);
-	if (![d[@"contentAspectMode"] isKindOfClass:[NSNumber class]]) d[@"contentAspectMode"] = @(HKFreeformAspectPhone);
 	if (![d[@"edgeDockEnabled"] isKindOfClass:[NSNumber class]])    d[@"edgeDockEnabled"] = @YES;
-	if (![d[@"dimWhenUnfocused"] isKindOfClass:[NSNumber class]])   d[@"dimWhenUnfocused"] = @NO;
+	d[@"dimWhenUnfocused"] = @NO;
 	if (![d[@"avoidLandscape"] isKindOfClass:[NSNumber class]])     d[@"avoidLandscape"] = @YES;
 	if (![d[@"tapOutsideCloses"] isKindOfClass:[NSNumber class]])   d[@"tapOutsideCloses"] = @YES;
+	if (![d[@"homeBarInterruptMode"] isKindOfClass:[NSNumber class]]) d[@"homeBarInterruptMode"] = @(HKFreeformHomeInterruptHide);
 	if (![d[@"hapticStrength"] isKindOfClass:[NSNumber class]])     d[@"hapticStrength"] = @(HKFreeformHapticMedium);
+	if (![d[@"maxNormalWindows"] isKindOfClass:[NSNumber class]])   d[@"maxNormalWindows"] = @1;
+	if (![d[@"bannerOpensFreeform"] isKindOfClass:[NSNumber class]]) d[@"bannerOpensFreeform"] = @YES;
+	if (![d[@"bannerExcludeApps"] isKindOfClass:[NSArray class]])   d[@"bannerExcludeApps"] = @[];
 	if (![d[@"fanApps"] isKindOfClass:[NSArray class]])             d[@"fanApps"] = hk_freeform_default_fan_apps();
 
 	return d;
@@ -115,22 +179,21 @@ static inline CGFloat
 hk_freeform_scale_ratio(NSInteger preset)
 {
 	switch (preset) {
-	case HKFreeformScaleCompact:  return 0.56;
-	case HKFreeformScaleLarge:    return 0.72;
+	case HKFreeformScaleCompact:  return 0.70;
+	case HKFreeformScaleLarge:    return 0.90;
 	case HKFreeformScaleStandard:
-	default:                      return 0.64;
+	default:                      return 0.85;
 	}
 }
 
 static inline CGFloat
 hk_freeform_content_aspect(NSInteger preset, CGSize scr)
 {
+	(void)scr;
 	switch (preset) {
-	case HKFreeformAspect3x4:    return 4.0 / 3.0;      /* 1.333 (compact card) */
-	case HKFreeformAspect16x9:   return 1.78;           /* 9:16 tall video */
-	case HKFreeformAspectScreen: return MAX(scr.height / MAX(scr.width, 1.0), 1.30);
-	case HKFreeformAspectPhone:
-	default:                     return 1.56;           /* r93: Flyme-style portrait ratio (~3:4.68) */
+	case HKFreeformAspect5x7: return 7.0 / 5.0;  /* 1.400 */
+	case HKFreeformAspect4x6:
+	default:                  return 6.0 / 4.0;  /* 1.500 */
 	}
 }
 

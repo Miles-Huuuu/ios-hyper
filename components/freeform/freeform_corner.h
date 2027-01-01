@@ -15,13 +15,17 @@
 @optional
 /* r90: checked live at touch-down (Control Center / Lock Screen / landscape) instead of tearing down the trigger window */
 - (BOOL)freeformCornerShouldAcceptTouch;
+- (NSString *)freeformFrontmostBundleID;
+- (void)freeformCornerDidDetectHomeBarSwipe;
 @end
 
 @interface HKFreeformCornerManager : NSObject
 @property (nonatomic, weak) id<HKFreeformCornerDelegate> delegate;
+@property (nonatomic, copy, readonly) NSString *capturedFrontBundleID;
 
 - (void)applyPrefs:(NSDictionary *)prefs hidden:(BOOL)hidden;
 - (void)setPreviewVisible:(BOOL)visible;
+- (void)updateKernelContextBlocked:(BOOL)blocked;
 - (void)dismissFanDockAnimated:(BOOL)animated;
 - (void)teardown;
 @end

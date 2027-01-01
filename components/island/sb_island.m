@@ -101,8 +101,10 @@ static NSHashTable *all_containers;
 static unsigned pill_unhide_gen;
 static BOOL pill_recheck_pending;
 static char lock_state_key, lock_again_key;
+static char dup_suppressed_key, dup_win_suppressed_key;
 
 static BOOL not_hidden(UIView *v);
+static BOOL on_screen(UIView *v);
 static CGFloat seen_alpha(UIView *v);
 static UIColor *island_color(void);
 
@@ -206,12 +208,99 @@ set_container_paint(UIView *v, UIColor *color)
 }
 
 static BOOL
-container_hides_pill(UIView *v)
+container_is_split_satellite(UIView *v)
 {
-	if (v == nil || v.window == nil || !not_hidden(v) || seen_alpha(v) <= 0.1) {
+	if (v == nil || v.window == nil) {
+		return NO;
+	}
+	CGSize sz = v.bounds.size;
+	if (sz.width <= 0 || sz.height <= 0 || sz.width > 48.0) {
+		return NO;
+	}
+	CGRect r = [v convertRect:v.bounds toCoordinateSpace:v.window.screen.coordinateSpace];
+	CGFloat W = v.window.screen.bounds.size.width;
+	return fabs(CGRectGetMidX(r) - W / 2.0) >= 50.0 && container_has_active_elem(v);
+}
+
+static BOOL
+container_is_top_island_candidate(UIView *v)
+{
+	if (v == nil || v.window == nil || !not_hidden(v) || seen_alpha(v) <= 0.5) {
+		return NO;
+	}
+	if (container_is_ghost_lower(v) || container_is_split_satellite(v)) {
+		return NO;
+	}
+	CGSize sz = v.bounds.size;
+	if (sz.width < 60.0 || sz.height < 18.0) {
+		return NO;
+	}
+	CGRect r = [v convertRect:v.bounds toCoordinateSpace:v.window.screen.coordinateSpace];
+	CGFloat W = v.window.screen.bounds.size.width;
+	return fabs(CGRectGetMidX(r) - W / 2.0) < 90.0 && r.origin.y > -40.0 && r.origin.y < 120.0;
+}
+
+static UIView *
+primary_visible_top_container(void)
+{
+	if (all_containers == nil) {
+		return nil;
+	}
+	UIView *best = nil;
+	BOOL best_active = NO;
+	CGFloat best_w = 0;
+	CGFloat best_y = CGFLOAT_MAX;
+	for (UIView *v in all_containers.allObjects) {
+		if (!container_is_top_island_candidate(v) || !on_screen(v)) {
+			continue;
+		}
+		BOOL act = container_has_active_elem(v);
+		CGRect r = [v convertRect:v.bounds toCoordinateSpace:v.window.screen.coordinateSpace];
+		CGFloat w = v.bounds.size.width;
+		BOOL better = (best == nil) ||
+		    (act && !best_active) ||
+		    (act == best_active && w > best_w + 1.0) ||
+		    (act == best_active && fabs(w - best_w) <= 1.0 && r.origin.y < best_y);
+		if (better) {
+			best = v;
+			best_active = act;
+			best_w = w;
+			best_y = r.origin.y;
+		}
+	}
+	return best;
+}
+
+static BOOL
+container_is_secondary_duplicate(UIView *v)
+{
+	if (v == nil || v.window == nil) {
 		return NO;
 	}
 	if (container_is_ghost_lower(v)) {
+		return YES;
+	}
+	if (container_is_split_satellite(v)) {
+		return NO;
+	}
+	if (!container_is_top_island_candidate(v)) {
+		return NO;
+	}
+	UIView *primary = primary_visible_top_container();
+	return (primary != nil && primary != v);
+}
+
+static BOOL
+container_hides_pill(UIView *v)
+{
+	/* r104: do NOT unconditionally hide the fallback pill for an idle top-center container —
+	 * on iOS 27 the idle container paints no black background (sb_island.m:13-14), so hiding
+	 * pill_view for 96.5x36.5 alpha=1.00 permanently erased the idle island. Hide only when
+	 * genuinely active/expanded (or when holding visible content/padlock). */
+	if (v == nil || v.window == nil || !not_hidden(v) || seen_alpha(v) <= 0.5) {
+		return NO;
+	}
+	if (container_is_ghost_lower(v) || container_is_split_satellite(v)) {
 		return NO;
 	}
 	CGSize sz = v.bounds.size;
@@ -225,36 +314,73 @@ container_hides_pill(UIView *v)
 	if (!in_band) {
 		return NO;
 	}
-	if (sz.width > 127.0 || sz.height > 38.5 || container_has_active_elem(v)) {
-		return YES;
+	return (sz.width > 127.0 || sz.height > 38.5 || container_has_active_elem(v) || subtree_has_visible_padlock(v, 0) || r.origin.y > 22.0);
+}
+
+static void
+set_layer_opacity_now(CALayer *layer, float op)
+{
+	if (layer == nil || fabsf(layer.opacity - op) < 0.001f) {
+		return;
 	}
-	/* r79: Lock Screen / unlock padlock and slight transition shifts already draw a solid native island. */
-	if (subtree_has_visible_padlock(v, 0) || r.origin.y > 22.0) {
-		return YES;
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	layer.opacity = op;
+	[CATransaction commit];
+}
+
+static void
+sync_dup_suppression_for_primary(UIView *primary)
+{
+	if (all_containers == nil) {
+		return;
 	}
-	/* r95: AMapiPhone mic/location privacy indicators can keep the native island at <=127x38.5;
-	 * detect any visible compact-indicator element/sensor dot so our pill never draws a second island. */
-	for (UIView *sub in v.subviews) {
-		if (!not_hidden(sub) || seen_alpha(sub) <= 0.15) continue;
-		const char *cn = object_getClassName(sub);
-		if (cn != NULL && (strstr(cn, "Sensor") != NULL || strstr(cn, "Indicator") != NULL ||
-		    strstr(cn, "Element") != NULL || strstr(cn, "Activity") != NULL)) {
-			return YES;
-		}
-		for (UIView *s2 in sub.subviews) {
-			if (!not_hidden(s2) || seen_alpha(s2) <= 0.15) continue;
-			const char *c2 = object_getClassName(s2);
-			if (c2 != NULL && (strstr(c2, "Sensor") != NULL || strstr(c2, "Indicator") != NULL ||
-			    strstr(c2, "Privacy") != NULL || strstr(c2, "Recording") != NULL)) {
-				return YES;
+	static int dup_said;
+	NSHashTable *dup_wins = [NSHashTable weakObjectsHashTable];
+	UIWindow *prim_win = primary != nil ? primary.window : nil;
+	for (UIView *v in all_containers.allObjects) {
+		BOOL is_dup = (primary != nil && v != primary && container_is_secondary_duplicate(v));
+		if (is_dup) {
+			set_container_paint(v, [UIColor clearColor]);
+			set_layer_opacity_now(v.layer, 0.0f);
+			objc_setAssociatedObject(v, &dup_suppressed_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+			if (v.window != nil && v.window != prim_win) {
+				[dup_wins addObject:v.window];
 			}
-			if ([s2 isKindOfClass:[UIImageView class]] && ((UIImageView *)s2).image != nil) {
-				CGSize isz = s2.bounds.size;
-				if (isz.width >= 4.0 && isz.height >= 4.0) return YES;
+			if (dup_said < 12) {
+				dup_said++;
+				CGRect dr = v.window != nil ? [v convertRect:v.bounds toCoordinateSpace:v.window.screen.coordinateSpace] : v.frame;
+				CGRect pr = (primary != nil && prim_win != nil) ? [primary convertRect:primary.bounds toCoordinateSpace:prim_win.screen.coordinateSpace] : CGRectZero;
+				say("secondary container suppressed (dupWin=%p %.1fx%.1f@%.1f,%.1f primWin=%p %.1fx%.1f@%.1f,%.1f)",
+				    (__bridge void *)v.window, dr.size.width, dr.size.height, dr.origin.x, dr.origin.y,
+				    (__bridge void *)prim_win, pr.size.width, pr.size.height, pr.origin.x, pr.origin.y);
+			}
+		} else {
+			if ([objc_getAssociatedObject(v, &dup_suppressed_key) boolValue]) {
+				objc_setAssociatedObject(v, &dup_suppressed_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+				set_layer_opacity_now(v.layer, 1.0f);
 			}
 		}
 	}
-	return NO;
+	if (primary != nil) {
+		set_layer_opacity_now(primary.layer, 1.0f);
+		set_container_paint(primary, island_color());
+	}
+	/* Hide duplicate SBSystemApertureWindow layers (never altering u.hidden/u.alpha so
+	 * primary_visible_top_container() keeps tracking candidates safely). */
+	for (UIView *v in all_containers.allObjects) {
+		UIWindow *w = v.window;
+		if (w == nil) continue;
+		if ([dup_wins containsObject:w]) {
+			set_layer_opacity_now(w.layer, 0.0f);
+			objc_setAssociatedObject(w, &dup_win_suppressed_key, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+		} else if (w == prim_win || primary == nil) {
+			if ([objc_getAssociatedObject(w, &dup_win_suppressed_key) boolValue] || w.layer.opacity < 0.99f) {
+				objc_setAssociatedObject(w, &dup_win_suppressed_key, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+				set_layer_opacity_now(w.layer, 1.0f);
+			}
+		}
+	}
 }
 
 static BOOL
@@ -272,9 +398,10 @@ any_island_wants_pill_hidden(void)
 		}
 	}
 	if (all_containers != nil) {
+		UIView *primary = primary_visible_top_container();
+		sync_dup_suppression_for_primary(primary);
 		for (UIView *v in all_containers.allObjects) {
-			if (container_is_ghost_lower(v)) {
-				set_container_paint(v, [UIColor clearColor]);
+			if (container_is_secondary_duplicate(v)) {
 				continue;
 			}
 			if (container_hides_pill(v)) {
@@ -499,21 +626,21 @@ my_gain_layout(UIView *self, SEL cmd)
 static void
 my_content_layout(UIView *self, SEL cmd)
 {
-	BOOL ghost = NO;
+	BOOL drop_paint = NO;
 	for (UIView *u = self.superview; u != nil; u = u.superview) {
 		const char *cn = object_getClassName(u);
 		if (cn != NULL && strcmp(cn, "SBSystemApertureContainerView") == 0) {
-			ghost = container_is_ghost_lower(u);
+			drop_paint = container_is_secondary_duplicate(u);
 			break;
 		}
 	}
-	if (ghost) {
+	if (drop_paint) {
 		self.backgroundColor = [UIColor clearColor];
 	} else if (self.backgroundColor == nil || [self.backgroundColor isEqual:[UIColor clearColor]]) {
 		self.backgroundColor = island_color();
 	}
 	((void (*)(id, SEL))orig_content_layout)(self, cmd);
-	if (ghost) {
+	if (drop_paint) {
 		self.backgroundColor = [UIColor clearColor];
 	}
 }
@@ -533,7 +660,27 @@ my_pass_layout(UIView *self, SEL cmd)
 
 /* ---- the container: black, round, unclipped; the pill follows it at rest ------------------------------------------- */
 
-static IMP orig_container_layout;
+static IMP orig_container_layout, orig_container_set_hidden, orig_container_set_alpha;
+
+static void
+my_container_set_hidden(UIView *self, SEL cmd, BOOL hidden)
+{
+	BOOL old = self.hidden;
+	((void (*)(id, SEL, BOOL))orig_container_set_hidden)(self, cmd, hidden);
+	if (old != hidden) {
+		update_pill_visibility(hidden ? "container hidden" : "container shown", self.bounds.size);
+	}
+}
+
+static void
+my_container_set_alpha(UIView *self, SEL cmd, CGFloat alpha)
+{
+	CGFloat old = self.alpha;
+	((void (*)(id, SEL, CGFloat))orig_container_set_alpha)(self, cmd, alpha);
+	if ((old > 0.5) != (alpha > 0.5)) {
+		update_pill_visibility(alpha > 0.5 ? "container alpha up" : "container alpha down", self.bounds.size);
+	}
+}
 
 /* the class names under `v' that are not UIKit's / Core Animation's own, once each, into `out' (to name what the island
  * shows) */
@@ -839,9 +986,14 @@ my_container_layout(UIView *self, SEL cmd)
 	if (size.width <= 0 || size.height <= 0) {
 		return;
 	}
-	/* r79: never paint a lower-down idle-sized lock-transition phantom container (or its content view) solid black */
-	BOOL ghost_lower = container_is_ghost_lower(self);
-	set_container_paint(self, ghost_lower ? [UIColor clearColor] : island_color());
+	/* r105: suppress both secondary duplicate containers AND their separate SBSystemApertureWindow
+	 * layers (prevents idle 94.5x36.5 window at lvl=1055 from covering the 128x36.5 location island). */
+	UIView *primary = primary_visible_top_container();
+	sync_dup_suppression_for_primary(primary);
+	BOOL drop_paint = (primary != nil && self != primary && container_is_secondary_duplicate(self));
+	if (!drop_paint) {
+		set_container_paint(self, island_color());
+	}
 	self.layer.cornerCurve = kCACornerCurveContinuous;
 	self.layer.cornerRadius = MIN(size.width, size.height) / 2;
 	self.layer.masksToBounds = NO;
@@ -1348,6 +1500,8 @@ hakios_island_init(void)
 		{ "_SBSystemApertureContainerViewContentView", "layoutSubviews", (IMP)my_content_layout, &orig_content_layout },
 		{ "SBFTouchPassThroughView", "layoutSubviews", (IMP)my_pass_layout, &orig_pass_layout },
 		{ "SBSystemApertureContainerView", "layoutSubviews", (IMP)my_container_layout, &orig_container_layout },
+		{ "SBSystemApertureContainerView", "setHidden:", (IMP)my_container_set_hidden, &orig_container_set_hidden },
+		{ "SBSystemApertureContainerView", "setAlpha:", (IMP)my_container_set_alpha, &orig_container_set_alpha },
 		{ "SBUIProudLockIconContentView", "_fileNameForCurrentDevice", (IMP)my_lock_name, &orig_lock_name },
 		{ "SBUIProudLockIconContentView", "_updateContentViews", (IMP)my_lock_update, &orig_lock_update },
 		{ "SBUIProudLockIconContentView", "setState:animated:transitionSpeed:completion:", (IMP)my_lock_state, &orig_lock_state },

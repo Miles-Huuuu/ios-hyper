@@ -135,6 +135,8 @@ ff_resolve_display_name(NSString *bid)
 	BOOL _createdOwnScene;
 	BOOL _observerAttached;
 	BOOL _applyingSettings;
+	BOOL _suspended;
+	BOOL _deepBackgrounded;
 	BOOL _invalidated;
 	CGSize _targetLogicalSize;
 	NSUInteger _reassertBurstCount;
@@ -613,7 +615,7 @@ ff_resolve_display_name(NSString *bid)
 - (void)scene:(id)scene didUpdateSettings:(id)update
 {
 	(void)update;
-	if (_invalidated || _applyingSettings || scene != _scene) {
+	if (_invalidated || _applyingSettings || _suspended || scene != _scene) {
 		return;
 	}
 	id settings = ff_msg0(scene, "settings");
@@ -645,7 +647,7 @@ ff_resolve_display_name(NSString *bid)
 	__weak HKFreeformSceneSession *me = self;
 	dispatch_async(dispatch_get_main_queue(), ^{
 		HKFreeformSceneSession *s = me;
-		if (s && !s->_invalidated && s->_scene) {
+		if (s && !s->_invalidated && !s->_suspended && s->_scene) {
 			[s applySceneFrame:s->_targetLogicalSize restoreMode:NO];
 		}
 	});
@@ -848,6 +850,7 @@ ff_resolve_display_name(NSString *bid)
 			return NO;
 		}
 		v.frame = CGRectMake(0, 0, logicalSize.width, logicalSize.height);
+		_targetLogicalSize = logicalSize;
 		_hostingController = hc;
 		_presentationView = v;
 		_isHostingLiveScene = YES;
@@ -868,6 +871,7 @@ ff_resolve_display_name(NSString *bid)
 		return;
 	}
 	hk_freeform_log(@"attachWithLogicalSize: %@ (%.0fx%.0f)", _bundleID, logicalSize.width, logicalSize.height);
+	_targetLogicalSize = logicalSize;
 
 	/* Strategy 1: Attach to already-existing FBScene */
 	id sc = [self findExistingSceneForBundleID:_bundleID];
@@ -943,9 +947,19 @@ ff_resolve_display_name(NSString *bid)
 	});
 }
 
+- (id)effectiveScene
+{
+	if (_scene) return _scene;
+	if (_hostingController) {
+		id hcScene = ff_msg0(_hostingController, "scene");
+		if (hcScene) return hcScene;
+	}
+	return nil;
+}
+
 - (void)updateLogicalSize:(CGSize)logicalSize
 {
-	if (!_invalidated && _scene) {
+	if (!_invalidated && [self effectiveScene]) {
 		[self applySceneFrame:logicalSize restoreMode:NO];
 	}
 }
@@ -954,7 +968,22 @@ ff_resolve_display_name(NSString *bid)
 
 - (void)acquireKeyboardFocus
 {
-	if (_invalidated || !_scene) return;
+	if (_invalidated) return;
+	/* r105: on iOS 27 _UISceneHostingController fallback paths _scene is nil while
+	 * _hostingController.scene is populated — resolve it so keyboard focus reaches
+	 * the hosted app (fixes IME not popping up in mini-window). */
+	id targetScene = [self effectiveScene];
+	if (!targetScene) {
+		if (_hostingController) {
+			SEL actSel = sel_registerName("setActivationState:");
+			if ([_hostingController respondsToSelector:actSel]) {
+				((void (*)(id, SEL, NSInteger))objc_msgSend)(_hostingController, actSel, 2);
+			}
+		}
+		hk_freeform_log(@"Keyboard defer skipped for %@: no effectiveScene (hc=%s)",
+		    _bundleID, _hostingController ? object_getClassName(_hostingController) : "nil");
+		return;
+	}
 	[self releaseKeyboardFocus];
 
 	@try {
@@ -976,11 +1005,18 @@ ff_resolve_display_name(NSString *bid)
 		SEL deferSel = sel_registerName("deferEventsMatchingPredicate:toTarget:withReason:");
 		if (!mgr || ![mgr respondsToSelector:deferSel]) return;
 
-		id proc = ff_msg0(_scene, "clientProcess");
+		id proc = ff_msg0(targetScene, "clientProcess");
 		SEL pidSel = sel_registerName("pid");
-		if (!proc || ![proc respondsToSelector:pidSel]) return;
+		if (!proc || ![proc respondsToSelector:pidSel]) {
+			hk_freeform_log(@"Keyboard defer skipped for %@: no clientProcess on %s",
+			    _bundleID, object_getClassName(targetScene));
+			return;
+		}
 		pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(proc, pidSel);
-		if (pid <= 0) return;
+		if (pid <= 0) {
+			hk_freeform_log(@"Keyboard defer skipped for %@: pid=%d", _bundleID, (int)pid);
+			return;
+		}
 
 		id env = ff_msg0(envCls, "keyboardFocusEnvironment");
 		if (!env) return;
@@ -1000,7 +1036,7 @@ ff_resolve_display_name(NSString *bid)
 			return;
 		}
 		((void (*)(id, SEL, pid_t))objc_msgSend)(target, setPidSel, pid);
-		id sceneToken = ff_msg0(_scene, "identityToken");
+		id sceneToken = ff_msg0(targetScene, "identityToken");
 		NSString *tokenStr = ff_msg0(sceneToken, "stringRepresentation");
 		if (tokCls && tokenStr.length > 0 && [tokCls respondsToSelector:sel_registerName("tokenForString:")]) {
 			id bksTok = ff_msg1(tokCls, "tokenForString:", tokenStr);
@@ -1011,7 +1047,8 @@ ff_resolve_display_name(NSString *bid)
 
 		_kbDeferRule = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
 		    mgr, deferSel, pred, target, @"HyperIOS-FreeformKeyboardFocus");
-		hk_freeform_log(@"Keyboard defer acquired for %@ (pid=%d): %@", _bundleID, (int)pid, _kbDeferRule ? @"OK" : @"nil");
+		hk_freeform_log(@"Keyboard defer acquired for %@ (pid=%d, src=%s): %@",
+		    _bundleID, (int)pid, _scene ? "scene" : "uishost", _kbDeferRule ? @"OK" : @"nil");
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"acquireKeyboardFocus exception: %@", ex.reason);
 	}
@@ -1057,6 +1094,77 @@ ff_resolve_display_name(NSString *bid)
 	[self invalidateBackgrounding:NO];
 	[self openAppViaWorkspace:bid];
 	hk_freeform_log(@"Promoted %@ back to fullscreen (%.0fx%.0f)", bid, restore.size.width, restore.size.height);
+}
+
+- (BOOL)isSuspended
+{
+	return _suspended;
+}
+
+- (void)setSceneSuspended:(BOOL)suspended deepBackground:(BOOL)deepBackground
+{
+	if (_invalidated) return;
+	if (!_scene && !_hostingController) return;
+	if (suspended == _suspended && (!suspended || deepBackground == _deepBackgrounded)) {
+		return;
+	}
+	_suspended = suspended;
+	_deepBackgrounded = suspended ? deepBackground : NO;
+	_applyingSettings = YES;
+	@try {
+		id targetScene = _scene;
+		if (!targetScene && _hostingController) {
+			id hcScene = ff_msg0(_hostingController, "scene");
+			if (hcScene) targetScene = hcScene;
+		}
+		if (targetScene) {
+			SEL updSel = sel_registerName("updateSettingsWithBlock:");
+			if ([targetScene respondsToSelector:updSel]) {
+				BOOL wantFg = suspended ? !deepBackground : YES;
+				BOOL wantOcc = suspended ? YES : NO;
+				void (^blk)(id) = ^(id s) {
+					SEL fgSel = sel_registerName("setForeground:");
+					if ([s respondsToSelector:fgSel]) {
+						((void (*)(id, SEL, BOOL))objc_msgSend)(s, fgSel, wantFg);
+					}
+					SEL occSel = sel_registerName("setOccluded:");
+					if ([s respondsToSelector:occSel]) {
+						((void (*)(id, SEL, BOOL))objc_msgSend)(s, occSel, wantOcc);
+					}
+				};
+				((void (*)(id, SEL, id))objc_msgSend)(targetScene, updSel, blk);
+			}
+		} else if (_hostingController) {
+			SEL actSel = sel_registerName("setActivationState:");
+			if ([_hostingController respondsToSelector:actSel]) {
+				/* Best-effort suspend for _UISceneHostingController fallback (0=unhosted/bg, 2=active) */
+				NSInteger st = suspended ? 0 : 2;
+				((void (*)(id, SEL, NSInteger))objc_msgSend)(_hostingController, actSel, st);
+			}
+		}
+		if (suspended) {
+			[self releaseKeyboardFocus];
+			if (_presenter && [_presenter respondsToSelector:sel_registerName("deactivate")]) {
+				((void (*)(id, SEL))objc_msgSend)(_presenter, sel_registerName("deactivate"));
+			}
+			if (_keepAliveAssertion && [_keepAliveAssertion respondsToSelector:sel_registerName("invalidate")]) {
+				((void (*)(id, SEL))objc_msgSend)(_keepAliveAssertion, sel_registerName("invalidate"));
+				_keepAliveAssertion = nil;
+			}
+			hk_freeform_log(@"scene suspended %@ (deepBg=%d hc=%d)", _bundleID, deepBackground ? 1 : 0, (_scene == nil) ? 1 : 0);
+		} else {
+			if (_presenter && [_presenter respondsToSelector:sel_registerName("activate")]) {
+				((void (*)(id, SEL))objc_msgSend)(_presenter, sel_registerName("activate"));
+			}
+			if (_scene) {
+				[self acquireKeepAliveForScene:_scene];
+			}
+			hk_freeform_log(@"scene resumed %@", _bundleID);
+		}
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"setSceneSuspended exception for %@: %@", _bundleID, ex.reason);
+	}
+	_applyingSettings = NO;
 }
 
 - (void)invalidate

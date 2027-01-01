@@ -40,7 +40,7 @@ esac
 [ -z "$SB_SNAPSHOT_FORMAT" ] || sed_inplace -e "s/0x1f1c91480UL/${SB_SNAPSHOT_FORMAT}UL/" "$O/src/inject_sb.c"
 [ -z "$SB_LONG_PRESS" ] || sed_inplace -e "s/0x1c4f6ab44UL/${SB_LONG_PRESS}UL/" "$O/src/inject_sb.c"
 [ -z "$SB_POSTER" ] || sed_inplace -e "s/0x1c507e0fcUL/${SB_POSTER}UL/" -e 's/"SBMainDisplayPolicyAggregator"/"SBPolicyAggregator"/' "$O/src/inject_sb.c"
-$DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -lobjc -o "$O/libhakios.dylib" "$O/src/inject.c"
+$DYN -dynamiclib -install_name /hakios/lib/libhakios.dylib -framework CoreFoundation -framework IOKit -framework IOSurface -lobjc -o "$O/libhakios.dylib" "$O/src/inject.c"
 # the status bar's clock past the hole punch: components/statusbar/inject_statusbar.c (16.5's statusbar.c checks 16.5's addresses)
 # (what it knows of each board, user_boards.h, is made from the device packages that are there now)
 "$RN/../tools/boards.py" gen --out "$O/boards" > /dev/null
@@ -260,13 +260,14 @@ $DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-edgeback.dylib -
 	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
 	-o "$O/libhakios-edgeback.dylib" "$RN/../components/edgeback/RedwoodEdgeBack.m" "$RN/../components/edgeback/edge_tools.m"
 # Flyme-style Floating Window & bottom-corner Fan Dock (components/freeform; Settings > Xiaomi > 小窗, off unless turned on)
-$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-freeform.dylib -I"$RN/../components/freeform" \
+$DYN -fobjc-arc -dynamiclib -install_name /hakios/lib/libhakios-freeform.dylib -I"$RN/../include" -I"$RN/../components/freeform" \
 	-framework Foundation -framework UIKit -framework CoreGraphics -framework QuartzCore -lobjc \
 	-o "$O/libhakios-freeform.dylib" \
 	"$RN/../components/freeform/freeform_probe.m" \
 	"$RN/../components/freeform/freeform_corner.m" \
 	"$RN/../components/freeform/freeform_scene.m" \
 	"$RN/../components/freeform/freeform_window.m" \
+	"$RN/../components/freeform/freeform_manager.m" \
 	"$RN/../components/freeform/freeform_main.m"
 # Swift's timers at the phone's own clock (24 MHz is a constant in them: components/clock/swift_clock.c)
 $DYN -Wall -Wextra -dynamiclib -install_name /hakios/lib/libhakios-clock.dylib -o "$O/libhakios-clock.dylib" \
