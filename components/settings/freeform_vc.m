@@ -417,6 +417,18 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	[self.tableView reloadData];
 }
 
+- (void)viewDidAppear:(BOOL)animated
+{
+	[super viewDidAppear:animated];
+	notify_post(HK_FREEFORM_NOTIFY_PREVIEW_ON);
+}
+
+- (void)viewWillDisappear:(BOOL)animated
+{
+	[super viewWillDisappear:animated];
+	notify_post(HK_FREEFORM_NOTIFY_PREVIEW_OFF);
+}
+
 - (void)setPref:(NSString *)key value:(id)val
 {
 	_prefs[key] = val;
@@ -437,7 +449,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 - (BOOL)isSegRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	if (indexPath.section == HKFFSecTrigger) {
-		return indexPath.row == 2 || indexPath.row == 3;
+		return indexPath.row == 2 || indexPath.row == 3 || indexPath.row == 4;
 	}
 	if (indexPath.section == HKFFSecWindow) {
 		return indexPath.row == 0 || indexPath.row == 1 || indexPath.row == 6;
@@ -456,7 +468,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	(void)tableView;
 	switch (section) {
 	case HKFFSecMaster:  return 1;
-	case HKFFSecTrigger: return 5;  /* right, left, trigger mode, hit-zone size, fan apps */
+	case HKFFSecTrigger: return 6;  /* right, left, trigger mode, hit-zone size, fan icon size, fan apps */
 	case HKFFSecWindow:  return 7;  /* size, aspect, edge dock, tap-outside, dim, landscape, haptics */
 	case HKFFSecDiag:    return 3;  /* demo window, diag page, reset */
 	default:             return 0;
@@ -485,8 +497,8 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 		    : @"Flyme-style floating window and bottom-corner Fan Dock launcher. On by default; create /var/jb/.freeform_disabled to disable safely.";
 	case HKFFSecTrigger:
 		return _zh
-		    ? @"从屏幕左右下角上方侧边条（避开底部 36 pt 系统手势区）向中央斜滑即可拉出扇形应用栏。"
-		    : @"Swipe diagonally inward from the raised lower-side grip strips (clear of the bottom 36 pt system-gesture zone) to open the Fan Dock.";
+		    ? @"平时完全隐藏底角热区与竖条；仅在本设置页内高亮显示 R 角触发范围。超过 5 个快捷应用时自动切换为双行扇形（最多 12 个）。"
+		    : @"Corner zones and edge indicators stay hidden during normal use and only appear while adjusting here. More than 5 apps automatically form a staggered 2-row fan (up to 12).";
 	case HKFFSecWindow:
 		return _zh
 		    ? @"Flyme 极简无边框：去掉上下实体条与顶栏按钮；拖动顶部微条移动、上甩关闭；拖动内嵌小白条上/下滑全屏、横滑挂起；底角手柄外拉全屏、内推挂起；点击窗外空白收起。"
@@ -598,7 +610,15 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 		                                   values:@[ @48, @56, @64 ]
 		                                      key:@"cornerSizePt"
 		                                  current:[_prefs[@"cornerSizePt"] integerValue]];
-		return [self segCellWithTitle:_zh ? @"角区热区大小" : @"Corner Hit-Zone Size" seg:seg];
+		return [self segCellWithTitle:_zh ? @"R角热区大小" : @"R-Corner Hit-Zone Size" seg:seg];
+	 }
+	 if (indexPath.section == HKFFSecTrigger && indexPath.row == 4) {
+		HKFFPrefSeg *seg = [self makeSegWithItems:@[
+			_zh ? @"紧凑 34pt" : @"Compact 34pt", _zh ? @"标准 40pt" : @"Standard 40pt", _zh ? @"大号 46pt" : @"Large 46pt" ]
+		                                   values:@[ @34, @40, @46 ]
+		                                      key:@"fanIconSizePt"
+		                                  current:[_prefs[@"fanIconSizePt"] integerValue]];
+		return [self segCellWithTitle:_zh ? @"扇形图标大小" : @"Fan Icon Size" seg:seg];
 	 }
 	 if (indexPath.section == HKFFSecWindow && indexPath.row == 0) {
 		HKFFPrefSeg *seg = [self makeSegWithItems:@[
@@ -625,7 +645,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	 }
 	}
 
-	BOOL isDisclosure = (indexPath.section == HKFFSecTrigger && indexPath.row == 4)
+	BOOL isDisclosure = (indexPath.section == HKFFSecTrigger && indexPath.row == 5)
 	    || (indexPath.section == HKFFSecDiag && indexPath.row == 1);
 	UITableViewCell *cell = [[UITableViewCell alloc]
 	    initWithStyle:isDisclosure ? UITableViewCellStyleValue1 : UITableViewCellStyleDefault
@@ -649,10 +669,10 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 			cell.textLabel.text = _zh ? @"左下角内滑呼出" : @"Bottom-Left Corner Swipe";
 			cell.accessoryView = [self makeSwitchForKey:@"bottomLeftTrigger"];
 			break;
-		case 4: {
+		case 5: {
 			NSArray *apps = _prefs[@"fanApps"];
 			cell.textLabel.text = _zh ? @"扇形快捷应用" : @"Fan Dock Apps";
-			cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu", (unsigned long)apps.count];
+			cell.detailTextLabel.text = [NSString stringWithFormat:@"%lu / %d", (unsigned long)apps.count, HK_FREEFORM_MAX_FAN_APPS];
 			cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
 			cell.selectionStyle = UITableViewCellSelectionStyleDefault;
 			break;
@@ -710,7 +730,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
-	if (indexPath.section == HKFFSecTrigger && indexPath.row == 4) {
+	if (indexPath.section == HKFFSecTrigger && indexPath.row == 5) {
 		__weak HKFreeformPrefsController *me = self;
 		HKFreeformAppsController *vc = [[HKFreeformAppsController alloc] initWithChinese:_zh onChange:^{
 			HKFreeformPrefsController *s = me;

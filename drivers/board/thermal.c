@@ -269,7 +269,7 @@ static int poke;
 /* (2026-12-11, owner for the calls default kernel: "back to 80/70" -- 85/77 gave no gain in the bench; th_gtrip=850 th_gclear=770
  * still picks the 12-10 values) */
 /* (2026-12-18, local tuning) 82/74 C balanced guard: cooler than 85/77 while recovering cleanly without sticky 422 MHz lock; 100 C critical and hardware LMh intact. */
-static struct th_policy guard_policy = { 800, 730, 980 }; /* 2026-12-31 r76: step 1-2 gentle ramp at 80/73C to avoid 90.7C overshoot & prime-core lock; th_gtrip=/th_gclear= overrides */
+static struct th_policy guard_policy = { 840, 780, 980 }; /* 2027-01-01 r94: break r93's 74-76C permanent step-7 deadlock (clear 73C unreachable -> stuck at 1.226GHz); 98C critical & hardware LMh intact */
 static TUNABLE(uint32_t, guard_on, "th_guard", 1);
 static volatile uint32_t guard;                 /* 0 to TH_GUARD_MOST */
 static bool guard_may_park, guard_parked;
@@ -321,6 +321,7 @@ guard_park(bool park)
 #define TH_GUARD_PARK_S         18 /* 2027-01-01 r91: r89's 12s let the phone go 92.7 C park -> 12s -> 92.7 C (2027-01-01 logs); 18s holds the prime cores out until really cool (still 8s when cooled <= clear-10) */
 static uint64_t guard_parked_at;
 static uint32_t guard_crit_streak;
+static uint32_t guard_hot_streak;
 
 static void
 guard_unpark_when_due(int32_t t)
@@ -373,10 +374,21 @@ guard_look(int32_t t, unsigned silent)
 	if (guard_crit_streak == 1 || guard_crit_streak == 2) {
 		/* Brief 1-2 look junction spike (e.g. cold app launch): step normally rather than jumping to step 9 & parking prime cores */
 		next = guard < TH_GUARD_MOST ? guard + 1 : TH_GUARD_MOST;
+		guard_hot_streak = 0;
 	} else {
 		next = th_next_step(guard, TH_GUARD_MOST, t, &guard_policy);
-		/* Fast recovery once clearly cool (>= 7 C below clear) so a transient spike does not hold clocks for 10 s */
-		if (silent == 0 && t != TH_NONE && t <= guard_policy.clear - 70 && guard > 1 && next == guard - 1) {
+		/* r94: require 2 consecutive hot looks before stepping up (non-critical), avoiding 1s cold-launch spikes */
+		if (next > guard && t < guard_policy.critical) {
+			if (++guard_hot_streak < 2) {
+				next = guard;
+			} else {
+				guard_hot_streak = 0;
+			}
+		} else {
+			guard_hot_streak = 0;
+		}
+		/* Fast recovery once clearly cool (>= 6 C below clear) so a transient spike does not hold clocks for 10 s */
+		if (silent == 0 && t != TH_NONE && t <= guard_policy.clear - 60 && guard > 1 && next == guard - 1) {
 			next = guard - 2;
 		}
 	}

@@ -124,6 +124,7 @@ ff_resolve_display_name(NSString *bid)
 @implementation HKFreeformSceneSession {
 	id _scene;
 	id _presenter;
+	id _hostingController;
 	id _keepAliveAssertion;
 	id _launchAssertion;
 	id _kbDeferRule;
@@ -165,7 +166,36 @@ ff_resolve_display_name(NSString *bid)
 {
 	Class mgrCls = objc_getClass("FBSceneManager");
 	id mgr = ff_msg0(mgrCls, "sharedInstance");
+	/* r94: iOS 27 FBSceneManager may drop -scenes; try direct sceneWithIdentifier: first. */
+	NSArray<NSString *> *directIds = @[
+		[NSString stringWithFormat:@"sceneID:%@-default", bid],
+		[NSString stringWithFormat:@"sceneID:%@-freeform", bid],
+		bid,
+	];
+	for (NSString *cand in directIds) {
+		id sc = ff_msg1(mgr, "sceneWithIdentifier:", cand);
+		if (sc) {
+			hk_freeform_log(@"findExistingScene hit direct id=%@", cand);
+			return sc;
+		}
+	}
 	NSSet *scenes = ff_msg0(mgr, "scenes");
+	if (![scenes isKindOfClass:[NSSet class]]) {
+		scenes = ff_msg0(mgr, "allScenes");
+	}
+	if (![scenes isKindOfClass:[NSSet class]]) {
+		SEL passSel = sel_registerName("scenesPassingTest:");
+		if (mgr && [mgr respondsToSelector:passSel]) {
+			BOOL (^pred)(id) = ^BOOL(id sc) {
+				NSString *ident = ff_msg0(sc, "identifier");
+				id cp = ff_msg0(sc, "clientProcess");
+				NSString *pbid = ff_msg0(cp, "bundleIdentifier");
+				return ([pbid isKindOfClass:[NSString class]] && [pbid isEqualToString:bid]) ||
+				    ([ident isKindOfClass:[NSString class]] && [ident containsString:bid]);
+			};
+			scenes = ((id (*)(id, SEL, id))objc_msgSend)(mgr, passSel, pred);
+		}
+	}
 	if (![scenes isKindOfClass:[NSSet class]]) {
 		return nil;
 	}
@@ -432,6 +462,18 @@ ff_resolve_display_name(NSString *bid)
 		Class coordCls = objc_getClass("SBSceneManagerCoordinator");
 		id coord = ff_msg0(coordCls, "sharedInstance");
 		id sceneMgr = ff_msg0(coord, "mainDisplaySceneManager");
+		if (!sceneMgr && coord && display) {
+			sceneMgr = ff_msg1(coord, "sceneManagerForDisplayIdentity:", display);
+		}
+		if (!sceneMgr) {
+			Class mdCls = objc_getClass("SBMainDisplaySceneManager");
+			sceneMgr = ff_msg0(mdCls, "sharedInstance");
+		}
+		if (!sceneMgr) {
+			Class wsCls = objc_getClass("SBMainWorkspace");
+			id ws = ff_msg0(wsCls, "sharedInstance");
+			sceneMgr = ff_msg0(ws, "sceneManager");
+		}
 		if (!sceneMgr) {
 			sceneMgr = ff_msg0(coordCls, "mainDisplaySceneManager");
 		}
@@ -767,6 +809,58 @@ ff_resolve_display_name(NSString *bid)
 	}
 }
 
+- (BOOL)tryAttachViaSceneHostingControllerForBundleID:(NSString *)bid logicalSize:(CGSize)logicalSize
+{
+	/* r94: iOS 27 probe confirmed _UISceneHostingController (initWithProcessIdentity:sceneSpecification:
+	 * + sceneViewController) is available even when FBSceneManager/-scenes and SBSceneManagerCoordinator
+	 * are unavailable. Use it to host headless apps so they render instead of showing a white placeholder. */
+	@try {
+		Class hostCls = objc_getClass("_UISceneHostingController");
+		Class rbsIdCls = objc_getClass("RBSProcessIdentity");
+		Class specCls = objc_getClass("UIApplicationSceneSpecification");
+		SEL initSel = sel_registerName("initWithProcessIdentity:sceneSpecification:");
+		if (!hostCls || !rbsIdCls || !specCls) {
+			hk_freeform_log(@"uishost: missing classes (host=%d rbs=%d spec=%d)",
+			    hostCls ? 1 : 0, rbsIdCls ? 1 : 0, specCls ? 1 : 0);
+			return NO;
+		}
+		id procId = ff_msg1(rbsIdCls, "identityForEmbeddedApplicationIdentifier:", bid);
+		id spec = ff_msg0(specCls, "specification");
+		if (!procId || !spec) {
+			hk_freeform_log(@"uishost: missing inputs (procId=%d spec=%d)", procId ? 1 : 0, spec ? 1 : 0);
+			return NO;
+		}
+		id raw = [hostCls alloc];
+		if (!raw || ![raw respondsToSelector:initSel]) {
+			hk_freeform_log(@"uishost: initWithProcessIdentity:sceneSpecification: missing");
+			return NO;
+		}
+		id hc = ((id (*)(id, SEL, id, id))objc_msgSend)(raw, initSel, procId, spec);
+		if (!hc) {
+			hk_freeform_log(@"uishost: init returned nil for %@", bid);
+			return NO;
+		}
+		UIViewController *svc = ff_msg0(hc, "sceneViewController");
+		UIView *v = ([svc isKindOfClass:[UIViewController class]]) ? svc.view : nil;
+		if (![v isKindOfClass:[UIView class]]) {
+			hk_freeform_log(@"uishost: sceneViewController.view nil for %@ (svc=%s)",
+			    bid, svc ? object_getClassName(svc) : "nil");
+			return NO;
+		}
+		v.frame = CGRectMake(0, 0, logicalSize.width, logicalSize.height);
+		_hostingController = hc;
+		_presentationView = v;
+		_isHostingLiveScene = YES;
+		_statusText = @"Live _UISceneHostingController";
+		hk_freeform_log(@"uishost: bound _UISceneHostingController for %@ (%.0fx%.0f)",
+		    bid, logicalSize.width, logicalSize.height);
+		return YES;
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"uishost exception for %@: %@", bid, ex.reason);
+		return NO;
+	}
+}
+
 - (void)attachWithLogicalSize:(CGSize)logicalSize completion:(void (^)(BOOL live, NSString *status))completion
 {
 	if (_invalidated) {
@@ -804,6 +898,10 @@ ff_resolve_display_name(NSString *bid)
 			}
 			hk_freeform_log(@"bind after create failed for %@: %@", _bundleID, err);
 		}
+		if ([self tryAttachViaSceneHostingControllerForBundleID:_bundleID logicalSize:logicalSize]) {
+			if (completion) completion(YES, _statusText);
+			return;
+		}
 	}
 
 	/* Strategy 3: Retry locating/creating scene after brief process startup settle (0.40s) */
@@ -823,6 +921,10 @@ ff_resolve_display_name(NSString *bid)
 		NSString *err = nil;
 		if (sc2 && [s bindPresenterForScene:sc2 logicalSize:logicalSize ownedScene:owned errorOut:&err]) {
 			s->_statusText = owned ? @"Live FBScene (headless-delayed)" : @"Live FBScene (settled)";
+			if (completion) completion(YES, s->_statusText);
+			return;
+		}
+		if ([s tryAttachViaSceneHostingControllerForBundleID:s->_bundleID logicalSize:logicalSize]) {
 			if (completion) completion(YES, s->_statusText);
 			return;
 		}
@@ -999,6 +1101,17 @@ ff_resolve_display_name(NSString *bid)
 
 	[_presentationView removeFromSuperview];
 	_presentationView = nil;
+	if (_hostingController) {
+		@try {
+			SEL invSel = sel_registerName("invalidate");
+			if ([_hostingController respondsToSelector:invSel]) {
+				((void (*)(id, SEL))objc_msgSend)(_hostingController, invSel);
+			}
+		} @catch (NSException *ex) {
+			(void)ex;
+		}
+		_hostingController = nil;
+	}
 	_scene = nil;
 	_isHostingLiveScene = NO;
 }

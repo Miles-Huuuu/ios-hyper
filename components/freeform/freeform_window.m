@@ -120,16 +120,9 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}
 
 	if (!inside) {
-		/* r91: tapping the blank area (or the app behind the card) dismisses the floating
-		 * window like Flyme does, and the tap is swallowed so the app underneath is not
-		 * activated accidentally. Touches over the system keyboard are never swallowed (typing
-		 * into the floating app must work); with the pref off / while docked the touch falls
-		 * through to the fullscreen app as before. */
-		if (inKeyboard || !self.swallowOutsideTouch) {
-			return nil;
-		}
-		UIView *root = self.rootViewController.view;
-		return (root.userInteractionEnabled && !root.hidden) ? root : self;
+		/* r94: outside taps are now caught cleanly by _outsideTapBackdrop (alpha 0.004 +
+		 * hitTestsAsOpaque:YES, cropped above keyboardTop) instead of re-entering from hitTest:. */
+		return nil;
 	}
 	return [super hitTest:point withEvent:event];
 }
@@ -151,6 +144,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	HKFreeformSceneSession *_session;
 
 	/* Floating card hierarchy */
+	UIControl *_outsideTapBackdrop;
 	UIView *_cardShadow;
 	UIView *_cardClip;
 	UIView *_topBar;
@@ -234,12 +228,23 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	return (_hostWin != nil && !_hostWin.hidden);
 }
 
+- (void)updateOutsideBackdrop
+{
+	if (!_outsideTapBackdrop || !_hostWin) return;
+	CGSize scr = _hostWin.bounds.size;
+	BOOL active = (!_isDocked && [_prefs[@"tapOutsideCloses"] boolValue]);
+	_outsideTapBackdrop.hidden = !active;
+	CGFloat h = MIN(scr.height, _kbTop > 10.0 ? _kbTop : scr.height);
+	_outsideTapBackdrop.frame = CGRectMake(0, 0, scr.width, MAX(h, 0.0));
+}
+
 - (void)applyPrefs:(NSDictionary *)prefs
 {
 	_prefs = [prefs copy] ?: hk_freeform_load_prefs();
 	if (_hostWin && !_isDocked) {
 		_hostWin.swallowOutsideTouch = [_prefs[@"tapOutsideCloses"] boolValue];
 	}
+	[self updateOutsideBackdrop];
 	[self updateFocusAppearance];
 }
 
@@ -353,6 +358,18 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_hostWin.onTouchOutside = ^{ [me handleOutsideTouch]; };
 
 	UIView *root = _hostWin.rootViewController.view;
+
+	/* r94: real hit-testable transparent backdrop behind the card so backboardd routes
+	 * outside taps to SpringBoard instead of culling clearColor and passing them through. */
+	_outsideTapBackdrop = [[UIControl alloc] initWithFrame:root.bounds];
+	_outsideTapBackdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.004];
+	SEL hitSel = sel_registerName("setHitTestsAsOpaque:");
+	if ([_outsideTapBackdrop.layer respondsToSelector:hitSel]) {
+		((void (*)(id, SEL, BOOL))objc_msgSend)(_outsideTapBackdrop.layer, hitSel, YES);
+	}
+	[_outsideTapBackdrop addTarget:self action:@selector(handleOutsideTouch) forControlEvents:UIControlEventTouchDown];
+	[root addSubview:_outsideTapBackdrop];
+	[self updateOutsideBackdrop];
 
 	/* Live drag-zone preview layer (behind floating card) */
 	_zonePreviewLayer = [CAShapeLayer layer];
@@ -898,6 +915,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_dockOnRight = right;
 	_savedCardFrame = _cardShadow.frame;
 	_hostWin.swallowOutsideTouch = NO; /* docked pill must never swallow the rest of the screen */
+	[self updateOutsideBackdrop];
 	[_session releaseKeyboardFocus];
 
 	/* r91: mini-dock pill = frozen snapshot of the floating app (falls back to the app icon),
@@ -989,6 +1007,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	if (!_isDocked || !_cardShadow) return;
 	_isDocked = NO;
 	_hostWin.swallowOutsideTouch = [_prefs[@"tapOutsideCloses"] boolValue];
+	[self updateOutsideBackdrop];
 	[self.delegate freeformFireHapticSelection:NO];
 
 	_cardShadow.hidden = NO;
@@ -1148,6 +1167,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	if (_hostWin) {
 		_hostWin.keyboardTop = (top < scr0.height - 10.0) ? top : CGFLOAT_MAX;
 	}
+	[self updateOutsideBackdrop];
 	if (!_cardShadow || !_cardClip || _isDocked) return;
 	CGSize scr = scr0;
 	if (fabs(top - _kbTop) < 1.0) return;
@@ -1317,6 +1337,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 {
 	HKFreeformPassThroughWindow *w = _hostWin;
 	_hostWin = nil;
+	_outsideTapBackdrop = nil;
 	_cardShadow = nil;
 	_cardClip = nil;
 	_topBar = nil;

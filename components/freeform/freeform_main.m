@@ -65,6 +65,8 @@ ffm_bool(id obj, const char *selName)
 	int _probeToken;
 	int _demoToken;
 	int _resetToken;
+	int _previewOnToken;
+	int _previewOffToken;
 	int _blankToken;
 	int _lockToken;
 	BOOL _started;
@@ -82,7 +84,7 @@ ffm_bool(id obj, const char *selName)
 {
 	self = [super init];
 	if (self) {
-		_reloadToken = _probeToken = _demoToken = _resetToken = _blankToken = _lockToken = -1;
+		_reloadToken = _probeToken = _demoToken = _resetToken = _previewOnToken = _previewOffToken = _blankToken = _lockToken = -1;
 	}
 	return self;
 }
@@ -239,6 +241,18 @@ ffm_bool(id obj, const char *selName)
 		unlink(HK_FREEFORM_STATE_PATH.UTF8String);
 		[s->_cornerMgr dismissFanDockAnimated:YES];
 		[s->_winCtrl dismissAnimated:YES];
+	});
+
+	notify_register_dispatch(HK_FREEFORM_NOTIFY_PREVIEW_ON, &_previewOnToken, dispatch_get_main_queue(), ^(int t) {
+		(void)t;
+		HKFreeformCoordinator *s = me;
+		if (s) [s->_cornerMgr setPreviewVisible:YES];
+	});
+
+	notify_register_dispatch(HK_FREEFORM_NOTIFY_PREVIEW_OFF, &_previewOffToken, dispatch_get_main_queue(), ^(int t) {
+		(void)t;
+		HKFreeformCoordinator *s = me;
+		if (s) [s->_cornerMgr setPreviewVisible:NO];
 	});
 
 	notify_register_dispatch("com.apple.springboard.hasBlankedScreen", &_blankToken, dispatch_get_main_queue(), ^(int t) {

@@ -22,6 +22,8 @@
 #define HK_FREEFORM_NOTIFY_PROBE    "com.hakios.freeform/probe"
 #define HK_FREEFORM_NOTIFY_DEMO     "com.hakios.freeform/demo"
 #define HK_FREEFORM_NOTIFY_RESET    "com.hakios.freeform/reset"
+#define HK_FREEFORM_NOTIFY_PREVIEW_ON  "com.hakios.freeform/preview_on"
+#define HK_FREEFORM_NOTIFY_PREVIEW_OFF "com.hakios.freeform/preview_off"
 
 /* Trigger modes for bottom-corner diagonal swipe */
 typedef NS_ENUM(NSInteger, HKFreeformTriggerMode) {
@@ -54,7 +56,7 @@ typedef NS_ENUM(NSInteger, HKFreeformHapticLevel) {
 	HKFreeformHapticCrisp  = 3,
 };
 
-#define HK_FREEFORM_MAX_FAN_APPS    7
+#define HK_FREEFORM_MAX_FAN_APPS    12
 
 static inline NSArray<NSString *> *
 hk_freeform_default_fan_apps(void)
@@ -96,6 +98,7 @@ hk_freeform_load_prefs(void)
 	if (![d[@"bottomLeftTrigger"] isKindOfClass:[NSNumber class]])  d[@"bottomLeftTrigger"] = @YES;
 	if (![d[@"triggerMode"] isKindOfClass:[NSNumber class]])        d[@"triggerMode"] = @(HKFreeformTriggerHybrid);
 	if (![d[@"cornerSizePt"] isKindOfClass:[NSNumber class]])       d[@"cornerSizePt"] = @56;
+	if (![d[@"fanIconSizePt"] isKindOfClass:[NSNumber class]])      d[@"fanIconSizePt"] = @40;
 	if (![d[@"defaultScale"] isKindOfClass:[NSNumber class]])       d[@"defaultScale"] = @(HKFreeformScaleStandard);
 	if (![d[@"contentAspectMode"] isKindOfClass:[NSNumber class]]) d[@"contentAspectMode"] = @(HKFreeformAspectPhone);
 	if (![d[@"edgeDockEnabled"] isKindOfClass:[NSNumber class]])    d[@"edgeDockEnabled"] = @YES;

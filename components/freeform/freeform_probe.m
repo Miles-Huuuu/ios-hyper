@@ -149,6 +149,14 @@ hk_freeform_run_runtime_probe(void)
 		probe_check_class(out, "_UISceneHostingController",
 		    @[],
 		    @[ @"initWithProcessIdentity:sceneSpecification:", @"sceneViewController", @"activationState" ]);
+		probe_scan_methods(out, "_UISceneHostingController", @[ @"init", @"scene", @"activate", @"invalidate" ], 20);
+		probe_check_class(out, "SBSceneManagerCoordinator",
+		    @[ @"sharedInstance" ],
+		    @[ @"mainDisplaySceneManager", @"sceneManagerForDisplayIdentity:" ]);
+		probe_scan_methods(out, "SBSceneManagerCoordinator", @[ @"scene", @"manager", @"display" ], 20);
+		probe_check_class(out, "SBMainDisplaySceneManager",
+		    @[ @"sharedInstance" ],
+		    @[ @"fetchOrCreateApplicationSceneHandleForRequest:" ]);
 
 		[out appendString:@"\n--- 3. SpringBoard App, Workspace & Headless Launch ---\n"];
 		probe_check_class(out, "SBApplicationController",

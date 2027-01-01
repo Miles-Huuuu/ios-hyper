@@ -2011,15 +2011,35 @@ IOSurfaceRootUserClient::methodLookupFromPort(IOExternalMethodArguments * args)
 	ret = copyObjectForPortNameInTask(fTask, (mach_port_name_t) args->scalarInput[0], &obj);
 	right = OSDynamicCast(IOSurfaceSendRight, obj);
 	if (ret != kIOReturnSuccess || right == NULL || right->surface == NULL) {
-		static unsigned said;
+		static unsigned said, zero_total;
+		static uint64_t zero_last_ns;
+		bool is_zero = (args->scalarInput[0] == 0);
+		uint64_t now_ns = 0;
+		bool log_it = false;
 
-		if (said++ < 48) {
+		if (is_zero) {
+			zero_total++;
+			absolutetime_to_nanoseconds(mach_absolute_time(), &now_ns);
+			if (zero_total <= 16 || now_ns - zero_last_ns >= 1000000000ULL) {
+				zero_last_ns = now_ns;
+				log_it = true;
+			}
+		} else if (said++ < 48) {
+			log_it = true;
+		}
+		if (log_it) {
 			char procname[32] = "?";
 
 			proc_selfname(procname, sizeof(procname));
-			traceLine("MiniIOSurface: %s[%d] looked up a surface from port %#llx: %s\n", procname, proc_selfpid(),
-			    args->scalarInput[0], ret != kIOReturnSuccess ? "no object behind the port" : obj ? "not a surface's port" :
-			    "no surface");
+			if (is_zero) {
+				traceLine("MiniIOSurface: %s[%d] looked up a surface from port 0: %s (total=%u)\n", procname,
+				    proc_selfpid(), ret != kIOReturnSuccess ? "no object behind the port" : obj ? "not a surface's port" :
+				    "no surface", zero_total);
+			} else {
+				traceLine("MiniIOSurface: %s[%d] looked up a surface from port %#llx: %s\n", procname, proc_selfpid(),
+				    args->scalarInput[0], ret != kIOReturnSuccess ? "no object behind the port" : obj ? "not a surface's port" :
+				    "no surface");
+			}
 		}
 		OSSafeReleaseNULL(obj);
 		return kIOReturnBadArgument;
@@ -2107,12 +2127,12 @@ IOSurfaceRootUserClient::methodCreatePort(IOExternalMethodArguments * args)
 		static unsigned missed;
 
 		/* backboardd looked up port 0 for the wallpaper's surfaces: a maker's port that was never made */
-		if (missed++ < 32) {
+		if (missed++ < 64 || (missed % 32) == 0) {
 			char procname[32] = "?";
 
 			proc_selfname(procname, sizeof(procname));
-			traceLine("MiniIOSurface: %s[%d] asked a port for surface %llu, which is not there\n", procname, proc_selfpid(),
-			    args->scalarInput[0]);
+			traceLine("MiniIOSurface: %s[%d] asked a port for surface %llu, which is not there (missed=%u)\n", procname,
+			    proc_selfpid(), args->scalarInput[0], missed);
 		}
 		return kIOReturnNotFound;
 	}
@@ -2604,9 +2624,12 @@ IOSurfaceRootUserClient::method(uint32_t selector, IOExternalMethodArguments * a
 	}
 
 	if (selector < 128 && !(gSurfaceLogged[selector / 64] & (1ULL << (selector % 64)))) {
+		char procname[32] = "?";
 		gSurfaceLogged[selector / 64] |= 1ULL << (selector % 64);
-		IOLog("MiniIOSurface: selector %u not implemented (scalars %u in, %u out; structure %u in, %u out)\n", selector,
-		    args->scalarInputCount, args->scalarOutputCount, args->structureInputSize, args->structureOutputSize);
+		proc_selfname(procname, sizeof(procname));
+		traceLine("MiniIOSurface: %s[%d] selector %u not implemented (scalars %u in, %u out; structure %u in, %u out)\n",
+		    procname, proc_selfpid(), selector, args->scalarInputCount, args->scalarOutputCount,
+		    args->structureInputSize, args->structureOutputSize);
 	}
 	return kIOReturnUnsupported;
 }

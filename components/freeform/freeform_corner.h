@@ -21,6 +21,7 @@
 @property (nonatomic, weak) id<HKFreeformCornerDelegate> delegate;
 
 - (void)applyPrefs:(NSDictionary *)prefs hidden:(BOOL)hidden;
+- (void)setPreviewVisible:(BOOL)visible;
 - (void)dismissFanDockAnimated:(BOOL)animated;
 - (void)teardown;
 @end

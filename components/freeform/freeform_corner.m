@@ -161,6 +161,7 @@ ff_installed_app_names(void)
 @property (nonatomic, assign) BOOL isRightCorner;
 @property (nonatomic, assign) CGFloat rx;
 @property (nonatomic, assign) CGFloat ry;
+@property (nonatomic, assign) BOOL previewVisible;
 @property (nonatomic, strong) HKCornerOverlayWindow *windowHost;
 @property (nonatomic, weak) id<HKCornerTriggerViewDelegate> triggerDelegate;
 
@@ -169,6 +170,7 @@ ff_installed_app_names(void)
 
 @implementation HKCornerTriggerView {
 	CAShapeLayer *_arcHint;
+	CAShapeLayer *_previewFill;
 	CFAbsoluteTime _lastHitLogAt;
 }
 
@@ -179,35 +181,66 @@ ff_installed_app_names(void)
 		_isRightCorner = right;
 		_rx = rx;
 		_ry = ry;
-		/* r92: alpha 0.0018 quantized to 0 in 8-bit compositing and got 0 touches in r91;
-		 * match edge_tools.m's proven 0.03 backdrop alpha for reliable hit-testing. */
-		self.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.03];
+		/* r94: visually invisible trigger (~1/255 alpha avoids 0-alpha compositor culling
+		 * without showing a dark corner box like r92/r93's 0.03 gray tint). */
+		self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.004];
 		SEL hitSel = sel_registerName("setHitTestsAsOpaque:");
 		if ([self.layer respondsToSelector:hitSel]) {
 			((void (*)(id, SEL, BOOL))objc_msgSend)(self.layer, hitSel, YES);
 		}
 
+		_previewFill = [CAShapeLayer layer];
+		_previewFill.fillColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.18].CGColor;
+		_previewFill.strokeColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.55].CGColor;
+		_previewFill.lineWidth = 1.5;
+		_previewFill.hidden = YES;
+		[self.layer addSublayer:_previewFill];
+
 		_arcHint = [CAShapeLayer layer];
 		_arcHint.fillColor = UIColor.clearColor.CGColor;
-		_arcHint.strokeColor = [UIColor colorWithWhite:0.85 alpha:0.52].CGColor;
-		_arcHint.lineWidth = 2.5;
+		_arcHint.strokeColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.85].CGColor;
+		_arcHint.lineWidth = 3.0;
 		_arcHint.lineCap = kCALineCapRound;
+		_arcHint.hidden = YES; /* r94: never show permanent corner bars; only visible in Settings preview mode */
 		[self.layer addSublayer:_arcHint];
 		[self updateArcHintPathWithScale:1.0];
 	}
 	return self;
 }
 
+- (void)setPreviewVisible:(BOOL)previewVisible
+{
+	_previewVisible = previewVisible;
+	[CATransaction begin];
+	[CATransaction setDisableActions:YES];
+	_previewFill.hidden = !previewVisible;
+	_arcHint.hidden = !previewVisible;
+	if (previewVisible) {
+		[self updateArcHintPathWithScale:1.0];
+	}
+	[CATransaction commit];
+}
+
 - (void)updateArcHintPathWithScale:(CGFloat)s
 {
-	/* r93: place visible hint along the raised outer-bezel edge above the bottom 36 pt system-gesture zone. */
-	UIBezierPath *p = [UIBezierPath bezierPath];
-	CGFloat yTop = MAX(22.0, _ry - 96.0);
-	CGFloat yBot = MAX(yTop + 26.0, _ry - 46.0);
-	CGFloat x = _isRightCorner ? (_rx - 4.0) : 4.0;
-	CGFloat bulge = (_isRightCorner ? -3.0 : 3.0) * (s - 1.0) * 2.0;
-	[p moveToPoint:CGPointMake(x, yTop)];
-	[p addQuadCurveToPoint:CGPointMake(x, yBot) controlPoint:CGPointMake(x + bulge, (yTop + yBot) * 0.5)];
+	/* r94: quarter-circle arc hugged tightly to the screen R-corner for Settings preview / pull glow. */
+	CGPoint anchor = CGPointMake(_isRightCorner ? _rx : 0.0, _ry);
+	CGFloat r = MIN(_rx, _ry);
+	CGFloat startA = _isRightCorner ? (CGFloat)M_PI : (CGFloat)(-M_PI_2);
+	CGFloat endA   = _isRightCorner ? (CGFloat)(M_PI * 1.5) : 0.0;
+
+	UIBezierPath *fp = [UIBezierPath bezierPath];
+	[fp moveToPoint:anchor];
+	[fp addArcWithCenter:anchor radius:r startAngle:startA endAngle:endA clockwise:YES];
+	[fp closePath];
+	_previewFill.path = fp.CGPath;
+
+	CGFloat arcR = MAX(r - 4.0, 24.0) * MIN(MAX(s, 0.9), 1.18);
+	UIBezierPath *p = [UIBezierPath bezierPathWithArcCenter:anchor
+	                                                 radius:arcR
+	                                             startAngle:startA + 0.14
+	                                               endAngle:endA - 0.14
+	                                              clockwise:YES];
 	_arcHint.path = p.CGPath;
 }
 
@@ -216,15 +249,21 @@ ff_installed_app_names(void)
 	CGFloat p = MIN(MAX(progress, 0.0), 1.0);
 	[CATransaction begin];
 	[CATransaction setDisableActions:YES];
-	_arcHint.lineWidth = 2.5 + 2.0 * p;
-	_arcHint.strokeColor = (p > 0.05)
-	    ? [UIColor colorWithRed:0.20 green:0.56 blue:0.98 alpha:(0.36 + 0.58 * p)].CGColor
-	    : [UIColor colorWithWhite:0.75 alpha:0.32].CGColor;
-	[self updateArcHintPathWithScale:(1.0 + 0.28 * p)];
+	if (_previewVisible) {
+		_arcHint.hidden = NO;
+		_arcHint.lineWidth = 3.0;
+		_arcHint.strokeColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.85].CGColor;
+		[self updateArcHintPathWithScale:1.0];
+	} else {
+		_arcHint.hidden = (p <= 0.12);
+		_arcHint.lineWidth = 2.5 + 1.5 * p;
+		_arcHint.strokeColor = [UIColor colorWithRed:0.20 green:0.56 blue:0.98 alpha:(0.24 + 0.56 * p)].CGColor;
+		[self updateArcHintPathWithScale:(1.0 + 0.12 * p)];
+	}
 	[CATransaction commit];
 }
 
-/* 1/4-ellipse mask anchored at the screen corner pixel */
+/* 1/4-ellipse R-corner mask anchored tightly at the bottom corner pixel */
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event
 {
 	(void)event;
@@ -236,14 +275,12 @@ ff_installed_app_names(void)
 	if (dx < 0 || dy < 0 || _rx <= 1 || _ry <= 1) {
 		return NO;
 	}
+	/* r94: hug the R-corner tightly (symmetric quarter-circle + narrow outer bezel edge),
+	 * avoiding the oversized 64x150 side rectangle from r93. */
 	CGFloat norm = (dx * dx) / (_rx * _rx) + (dy * dy) / (_ry * _ry);
-	/* r93: log revealed r92 bottom 34 pt touches were stolen by Home-bar system gesture gate
-	 * (haptic 55 Hz buzz, 0 touchesBegan). Extend an outer-edge strip up to y = H-150 (above the
-	 * 36 pt bottom gesture zone) and attach a non-delaying UIPanGestureRecognizer alongside touches. */
-	BOOL inside = (dy >= 36.0 && dx <= 28.0 && dy <= _ry) || (norm <= 1.0 && dy >= 28.0);
+	BOOL inside = (norm <= 1.0) && (dx <= _rx) && (dy <= _ry);
 	BOOL accept = NO;
 	if (inside) {
-		/* H1: reject here (not in touchesBegan) so Control Center / Lock Screen / landscape touches pass through */
 		accept = ![self.triggerDelegate respondsToSelector:@selector(cornerViewShouldAcceptTouch:)] ||
 		    [self.triggerDelegate cornerViewShouldAcceptTouch:self];
 	}
@@ -307,6 +344,7 @@ ff_installed_app_names(void)
 @implementation HKFreeformCornerManager {
 	NSDictionary *_prefs;
 	BOOL _hidden;
+	BOOL _previewVisible;
 	HKCornerOverlayWindow *_triggerWin;
 	HKCornerTriggerView *_rightTrigger;
 	HKCornerTriggerView *_leftTrigger;
@@ -315,6 +353,7 @@ ff_installed_app_names(void)
 	BOOL _activeRight;
 	CGPoint _startPt;
 	BOOL _fanOpen;
+	BOOL _fanHapticFired;
 	BOOL _directArmed;
 
 	HKCornerOverlayWindow *_fanWin;
@@ -324,6 +363,11 @@ ff_installed_app_names(void)
 	CAShapeLayer *_pullHintLayer;
 	NSMutableArray<HKFanSlotItem *> *_slots;
 	NSInteger _highlightedIndex;
+	BOOL _slotsDirty;
+	BOOL _cachedRight;
+	BOOL _cachedIncludeCurrent;
+	NSDictionary<NSString *, NSString *> *_cachedNames;
+	NSMutableDictionary<NSString *, UIImage *> *_cachedIcons;
 }
 
 - (instancetype)init
@@ -332,6 +376,8 @@ ff_installed_app_names(void)
 	if (self) {
 		_highlightedIndex = -1;
 		_slots = [NSMutableArray array];
+		_cachedIcons = [NSMutableDictionary dictionary];
+		_slotsDirty = YES;
 	}
 	return self;
 }
@@ -352,50 +398,56 @@ ff_installed_app_names(void)
 	return w;
 }
 
-- (void)handleTriggerPan:(UIPanGestureRecognizer *)gr
-{
-	HKCornerTriggerView *v = (HKCornerTriggerView *)gr.view;
-	if (![v isKindOfClass:[HKCornerTriggerView class]]) return;
-	CGPoint pt = [gr locationInView:v.windowHost];
-	CGPoint o = v.windowHost.frame.origin;
-	CGPoint sp = CGPointMake(pt.x + o.x, pt.y + o.y);
-	if (gr.state == UIGestureRecognizerStateBegan) {
-		hk_freeform_log(@"corner pan began right=%d x=%.0f y=%.0f", v.isRightCorner ? 1 : 0, sp.x, sp.y);
-		if (!_tracking) {
-			[self cornerView:v beganAtScreenPoint:sp];
-		}
-	} else if (gr.state == UIGestureRecognizerStateChanged) {
-		if (_tracking) {
-			[self cornerView:v movedToScreenPoint:sp];
-		}
-	} else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
-		if (_tracking) {
-			[self cornerView:v endedAtScreenPoint:sp cancelled:(gr.state == UIGestureRecognizerStateCancelled)];
-		}
-	}
-}
-
 - (HKCornerTriggerView *)attachTriggerOnRight:(BOOL)right cornerSize:(CGFloat)sz inWindow:(HKCornerOverlayWindow *)win
 {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	/* r93: extend height up to 150 pt along the outer edge so the active grip starts clearly above the Home-bar zone. */
-	CGFloat rx = MIN(MAX(sz, 44.0), 76.0);
-	CGFloat ry = 150.0;
+	/* r94: compact symmetric R-corner quarter-circle only (no 150 pt vertical side strip),
+	 * single touches* input channel (no duplicate UIPanGestureRecognizer). */
+	CGFloat rx = MIN(MAX(sz, 44.0), 72.0);
+	CGFloat ry = rx + 6.0;
 	HKCornerTriggerView *v = [[HKCornerTriggerView alloc] initWithRightCorner:right rx:rx ry:ry];
 	CGRect vf = CGRectMake(right ? (scr.width - rx) : 0.0, scr.height - ry, rx, ry);
 	v.frame = vf;
 	v.autoresizingMask = UIViewAutoresizingNone;
 	v.windowHost = win;
 	v.triggerDelegate = self;
-	UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleTriggerPan:)];
-	pan.delaysTouchesBegan = NO;
-	pan.cancelsTouchesInView = NO;
-	[v addGestureRecognizer:pan];
+	v.previewVisible = _previewVisible;
 	[win.rootViewController.view addSubview:v];
-	hk_freeform_log(@"trigger attached right=%d win=%.0fx%.0f view=%.0f,%.0f %.0fx%.0f (single-win)",
+	hk_freeform_log(@"trigger attached right=%d win=%.0fx%.0f view=%.0f,%.0f %.0fx%.0f (r-corner)",
 	    right ? 1 : 0, win.frame.size.width, win.frame.size.height, v.frame.origin.x, v.frame.origin.y,
 	    v.frame.size.width, v.frame.size.height);
 	return v;
+}
+
+- (void)setPreviewVisible:(BOOL)visible
+{
+	_previewVisible = visible;
+	_rightTrigger.previewVisible = visible;
+	_leftTrigger.previewVisible = visible;
+	hk_freeform_log(@"trigger preview=%d", visible ? 1 : 0);
+}
+
+- (void)prewarmFanAssetsAsync
+{
+	NSArray<NSString *> *configured = [_prefs[@"fanApps"] isKindOfClass:[NSArray class]]
+	    ? [_prefs[@"fanApps"] copy] : hk_freeform_default_fan_apps();
+	__weak HKFreeformCornerManager *me = self;
+	dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+		NSDictionary<NSString *, NSString *> *names = ff_installed_app_names();
+		NSMutableDictionary<NSString *, UIImage *> *icons = [NSMutableDictionary dictionary];
+		for (NSString *bid in configured) {
+			if (![bid isKindOfClass:[NSString class]] || bid.length == 0) continue;
+			UIImage *img = ff_app_icon(bid);
+			if (img) icons[bid] = img;
+		}
+		dispatch_async(dispatch_get_main_queue(), ^{
+			HKFreeformCornerManager *s = me;
+			if (!s) return;
+			s->_cachedNames = names;
+			[s->_cachedIcons addEntriesFromDictionary:icons];
+			s->_slotsDirty = YES;
+		});
+	});
 }
 
 - (void)removeAllTriggers
@@ -416,6 +468,7 @@ ff_installed_app_names(void)
 	CGFloat sz = (CGFloat)[_prefs[@"cornerSizePt"] integerValue];
 	if (sz < 28.0) sz = 56.0;
 
+	_slotsDirty = YES;
 	if (hidden || !enabled) {
 		[self dismissFanDockAnimated:NO];
 	}
@@ -437,6 +490,7 @@ ff_installed_app_names(void)
 			_triggerWin.hidden = NO;
 			_triggerWin.frame = full;
 		}
+		[self prewarmFanAssetsAsync];
 	}
 	if (enabled && !hidden) {
 		hk_freeform_log(@"triggers attached: right=%d left=%d size=%.0fpt", _rightTrigger != nil, _leftTrigger != nil, sz);
@@ -472,6 +526,7 @@ ff_installed_app_names(void)
 	_activeRight = view.isRightCorner;
 	_startPt = pt;
 	_fanOpen = NO;
+	_fanHapticFired = NO;
 	_directArmed = NO;
 	_highlightedIndex = -1;
 	[view setPullGlowProgress:0.25];
@@ -506,11 +561,15 @@ ff_installed_app_names(void)
 						[self showDirectPullFeedbackAtPoint:pt armed:_directArmed];
 					}
 				} else {
-					_fanOpen = YES;
+					if (!_fanHapticFired) {
+						_fanHapticFired = YES;
+						[self.delegate freeformFireHapticSelection:YES];
+					}
 					[view setPullGlowProgress:0.0];
-					[self.delegate freeformFireHapticSelection:YES];
 					hk_freeform_log(@"Fan Dock opened right=%d angle=%.0f dist=%.0f",
 					    _activeRight ? 1 : 0, angleDeg, dist);
+					/* r94: openFanDockFromRight: sets _fanOpen = YES AFTER hiding any stale dock so
+					 * movedToScreenPoint: never re-triggers the open+haptic loop (r93 161x vibration bug). */
 					[self openFanDockFromRight:_activeRight includeCurrent:(mode == HKFreeformTriggerHybrid)];
 					[self updateFanHoverAtScreenPoint:pt];
 				}
@@ -618,163 +677,205 @@ ff_installed_app_names(void)
 
 - (void)openFanDockFromRight:(BOOL)right includeCurrent:(BOOL)includeCurrent
 {
-	[self dismissFanDockAnimated:NO];
 	CGSize scr = UIScreen.mainScreen.bounds.size;
 	CGFloat u = MIN(scr.width, scr.height) / 400.0;
 
-	_fanWin = [self makeWindowWithFrame:(CGRect){ CGPointZero, scr } levelOffset:3];
+	/* r94: reuse _fanWin and only rebuild slots when prefs/corner changed (fast launch). */
+	BOOL needRebuild = (_fanWin == nil || _pullHintLayer != nil || _slotsDirty ||
+	    _cachedRight != right || _cachedIncludeCurrent != includeCurrent);
+	if (_pullHintLayer != nil) {
+		[_pullHintLayer removeFromSuperlayer];
+		_pullHintLayer = nil;
+	}
 	if (_fanWin == nil) {
-		return;
+		_fanWin = [self makeWindowWithFrame:(CGRect){ CGPointZero, scr } levelOffset:3];
+		if (_fanWin == nil) {
+			_fanOpen = NO;
+			return;
+		}
+		UIView *root = _fanWin.rootViewController.view;
+		UIControl *bg = [[UIControl alloc] initWithFrame:root.bounds];
+		bg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.26];
+		bg.alpha = 0.0;
+		[bg addTarget:self action:@selector(backdropTapped) forControlEvents:UIControlEventTouchDown];
+		[root addSubview:bg];
+		_backdrop = bg;
+
+		_arcBlurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
+		_arcBlurView.frame = root.bounds;
+		_arcBlurView.userInteractionEnabled = NO;
+		_arcBlurView.alpha = 0.0;
+		[root addSubview:_arcBlurView];
+
+		_hoverPill = [self makeHoverPill];
+		_hoverPill.alpha = 0.0;
+		[root addSubview:_hoverPill];
+		needRebuild = YES;
 	}
+
 	UIView *root = _fanWin.rootViewController.view;
-
-	/* Dimmed tap-to-dismiss backdrop */
-	UIControl *bg = [[UIControl alloc] initWithFrame:root.bounds];
-	bg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.26];
-	bg.alpha = 0.0;
-	[bg addTarget:self action:@selector(backdropTapped) forControlEvents:UIControlEventTouchDown];
-	[root addSubview:bg];
-	_backdrop = bg;
-
-	/* Anchor point at bottom corner */
 	CGPoint anchor = CGPointMake(right ? (scr.width - 14.0 * u) : 14.0 * u, scr.height - 18.0 * u);
-	CGFloat outerR = 166.0 * u;
-	CGFloat innerR = 88.0 * u;
+	CGFloat prefIcon = (CGFloat)[_prefs[@"fanIconSizePt"] integerValue];
+	if (prefIcon < 30.0) prefIcon = 40.0;
+	CGFloat iconSize = MIN(MAX(prefIcon, 32.0), 52.0);
+	CGFloat rInner = MAX(108.0 * u, iconSize * 2.55);
+	CGFloat rOuter = rInner + iconSize + 16.0 * u;
 
-	/* Frosted quarter-ring glass track masked by a smooth stroked arc */
-	_arcBlurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
-	_arcBlurView.frame = root.bounds;
-	_arcBlurView.userInteractionEnabled = NO;
-	_arcBlurView.alpha = 0.0;
-
-	CAShapeLayer *maskArc = [CAShapeLayer layer];
-	maskArc.frame = root.bounds;
-	maskArc.fillColor = UIColor.clearColor.CGColor;
-	maskArc.strokeColor = UIColor.blackColor.CGColor;
-	maskArc.lineWidth = 64.0 * u;
-	maskArc.lineCap = kCALineCapRound;
-	CGFloat trackStart = right ? (CGFloat)(M_PI + 0.12) : (CGFloat)(-M_PI_2 + 0.12);
-	CGFloat trackEnd   = right ? (CGFloat)(M_PI * 1.5 - 0.12) : (CGFloat)(-0.12);
-	maskArc.path = [UIBezierPath bezierPathWithArcCenter:anchor radius:outerR startAngle:trackStart endAngle:trackEnd clockwise:YES].CGPath;
-	_arcBlurView.layer.mask = maskArc;
-	[root addSubview:_arcBlurView];
-
-	/* Build Fan Dock items */
-	[_slots removeAllObjects];
-	NSDictionary<NSString *, NSString *> *names = ff_installed_app_names();
-	NSArray<NSString *> *configured = [_prefs[@"fanApps"] isKindOfClass:[NSArray class]]
-	    ? _prefs[@"fanApps"] : hk_freeform_default_fan_apps();
-	NSMutableArray<NSString *> *apps = [NSMutableArray array];
-	for (NSString *bid in configured) {
-		if ([bid isKindOfClass:[NSString class]] && bid.length > 0 && apps.count < HK_FREEFORM_MAX_FAN_APPS) {
-			[apps addObject:bid];
+	if (needRebuild) {
+		for (HKFanSlotItem *old in _slots) {
+			[old.view removeFromSuperview];
 		}
-	}
-	if (apps.count == 0) {
-		[apps addObjectsFromArray:hk_freeform_default_fan_apps()];
-	}
+		[_slots removeAllObjects];
 
-	CGFloat iconSize = 48.0 * u;
-	NSUInteger count = apps.count;
-	/* Dynamically tighten arc span when fewer apps are configured so icons stay ergonomic */
-	CGFloat span = (count <= 3) ? 44.0 : (count <= 4 ? 56.0 : 68.0);
-	CGFloat startDeg = 46.0 - span / 2.0;
-	CGFloat endDeg   = 46.0 + span / 2.0;
-
-	for (NSUInteger i = 0; i < count; i++) {
-		NSString *bid = apps[i];
-		double t = (count == 1) ? 0.5 : ((double)i / (double)(count - 1));
-		double deg = startDeg + t * (endDeg - startDeg);
-		double rad = deg * (M_PI / 180.0);
-		CGFloat cx = right ? (anchor.x - outerR * (CGFloat)cos(rad)) : (anchor.x + outerR * (CGFloat)cos(rad));
-		CGFloat cy = anchor.y - outerR * (CGFloat)sin(rad);
-
-		UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
-		btn.frame = CGRectMake(0, 0, iconSize, iconSize);
-		btn.center = anchor;
-		btn.layer.cornerRadius = 12.0 * u;
-		btn.layer.cornerCurve = kCACornerCurveContinuous;
-		btn.clipsToBounds = YES;
-		btn.backgroundColor = ff_dyn_color([UIColor colorWithWhite:0.94 alpha:1], [UIColor colorWithWhite:0.22 alpha:1]);
-		UIImage *ico = ff_app_icon(bid);
-		if (ico) {
-			[btn setBackgroundImage:ico forState:UIControlStateNormal];
-		} else {
-			[btn setImage:[UIImage systemImageNamed:@"app.fill"] forState:UIControlStateNormal];
-			btn.tintColor = UIColor.systemBlueColor;
+		NSDictionary<NSString *, NSString *> *names = _cachedNames ?: @{};
+		NSArray<NSString *> *configured = [_prefs[@"fanApps"] isKindOfClass:[NSArray class]]
+		    ? _prefs[@"fanApps"] : hk_freeform_default_fan_apps();
+		NSMutableArray<NSString *> *apps = [NSMutableArray array];
+		for (NSString *bid in configured) {
+			if ([bid isKindOfClass:[NSString class]] && bid.length > 0 && apps.count < HK_FREEFORM_MAX_FAN_APPS) {
+				[apps addObject:bid];
+			}
 		}
-		btn.alpha = 0.0;
-		btn.transform = CGAffineTransformMakeScale(0.32, 0.32);
+		if (apps.count == 0) {
+			[apps addObjectsFromArray:hk_freeform_default_fan_apps()];
+		}
 
-		HKFanSlotItem *slot = [HKFanSlotItem new];
-		slot.bundleID = bid;
-		slot.title = names[bid] ?: bid.pathExtension ?: bid;
-		slot.targetCenter = CGPointMake(cx, cy);
-		slot.view = btn;
+		NSUInteger count = apps.count;
+		/* r94: dual-row staggered Fan Dock when count > 5. */
+		BOOL twoRows = (count > 5);
+		NSUInteger innerCount = twoRows ? MIN(MAX((NSUInteger)3, count / 2), (NSUInteger)4) : count;
+		NSUInteger outerCount = twoRows ? (count - innerCount) : 0;
 
-		NSUInteger idx = _slots.count;
-		__weak HKFreeformCornerManager *me = self;
-		[btn addAction:[UIAction actionWithHandler:^(UIAction *a) {
-			(void)a;
-			[me activateSlotAtIndex:(NSInteger)idx];
-		}] forControlEvents:UIControlEventTouchUpInside];
+		CGFloat blurR = twoRows ? ((rInner + rOuter) * 0.5) : rInner;
+		CGFloat blurW = twoRows ? ((rOuter - rInner) + iconSize + 24.0 * u) : (iconSize + 26.0 * u);
+		CAShapeLayer *maskArc = [CAShapeLayer layer];
+		maskArc.frame = root.bounds;
+		maskArc.fillColor = UIColor.clearColor.CGColor;
+		maskArc.strokeColor = UIColor.blackColor.CGColor;
+		maskArc.lineWidth = blurW;
+		maskArc.lineCap = kCALineCapRound;
+		CGFloat trackStart = right ? (CGFloat)(M_PI + 0.12) : (CGFloat)(-M_PI_2 + 0.12);
+		CGFloat trackEnd   = right ? (CGFloat)(M_PI * 1.5 - 0.12) : (CGFloat)(-0.12);
+		maskArc.path = [UIBezierPath bezierPathWithArcCenter:anchor radius:blurR startAngle:trackStart endAngle:trackEnd clockwise:YES].CGPath;
+		_arcBlurView.layer.mask = maskArc;
 
-		[_slots addObject:slot];
-		[root addSubview:btn];
+		for (NSUInteger i = 0; i < count; i++) {
+			NSString *bid = apps[i];
+			BOOL isOuter = (twoRows && i >= innerCount);
+			NSUInteger rowIdx = isOuter ? (i - innerCount) : i;
+			NSUInteger rowCnt = isOuter ? outerCount : innerCount;
+			CGFloat radius = isOuter ? rOuter : rInner;
+			CGFloat span = (rowCnt <= 3) ? 46.0 : (rowCnt <= 4 ? 58.0 : (rowCnt <= 6 ? 68.0 : 74.0));
+			CGFloat startDeg = 46.0 - span * 0.5 + (isOuter ? 2.0 : 0.0);
+			CGFloat endDeg   = 46.0 + span * 0.5 - (isOuter ? 2.0 : 0.0);
+			double t = (rowCnt <= 1) ? 0.5 : ((double)rowIdx / (double)(rowCnt - 1));
+			double deg = startDeg + t * (endDeg - startDeg);
+			double rad = deg * (M_PI / 180.0);
+			CGFloat cx = right ? (anchor.x - radius * (CGFloat)cos(rad)) : (anchor.x + radius * (CGFloat)cos(rad));
+			CGFloat cy = anchor.y - radius * (CGFloat)sin(rad);
+
+			UIButton *btn = [UIButton buttonWithType:UIButtonTypeCustom];
+			btn.frame = CGRectMake(0, 0, iconSize, iconSize);
+			btn.center = anchor;
+			btn.layer.cornerRadius = iconSize * 0.24;
+			btn.layer.cornerCurve = kCACornerCurveContinuous;
+			btn.clipsToBounds = YES;
+			btn.backgroundColor = ff_dyn_color([UIColor colorWithWhite:0.94 alpha:1], [UIColor colorWithWhite:0.22 alpha:1]);
+			UIImage *ico = _cachedIcons[bid] ?: ff_app_icon(bid);
+			if (ico) {
+				_cachedIcons[bid] = ico;
+				[btn setBackgroundImage:ico forState:UIControlStateNormal];
+			} else {
+				[btn setImage:[UIImage systemImageNamed:@"app.fill"] forState:UIControlStateNormal];
+				btn.tintColor = UIColor.systemBlueColor;
+			}
+
+			HKFanSlotItem *slot = [HKFanSlotItem new];
+			slot.bundleID = bid;
+			slot.title = names[bid] ?: bid.pathExtension ?: bid;
+			slot.targetCenter = CGPointMake(cx, cy);
+			slot.view = btn;
+
+			NSUInteger idx = _slots.count;
+			__weak HKFreeformCornerManager *me = self;
+			[btn addAction:[UIAction actionWithHandler:^(UIAction *a) {
+				(void)a;
+				[me activateSlotAtIndex:(NSInteger)idx];
+			}] forControlEvents:UIControlEventTouchUpInside];
+
+			[_slots addObject:slot];
+			[root addSubview:btn];
+		}
+
+		if (includeCurrent) {
+			CGFloat curSize = MIN(MAX(iconSize * 0.90, 32.0), 42.0);
+			CGFloat curR = MAX(62.0 * u, rInner - iconSize - 8.0 * u);
+			double rad = 45.0 * (M_PI / 180.0);
+			CGFloat cx = right ? (anchor.x - curR * (CGFloat)cos(rad)) : (anchor.x + curR * (CGFloat)cos(rad));
+			CGFloat cy = anchor.y - curR * (CGFloat)sin(rad);
+
+			UIButton *curBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+			curBtn.frame = CGRectMake(0, 0, curSize, curSize);
+			curBtn.center = anchor;
+			curBtn.layer.cornerRadius = curSize * 0.5;
+			curBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.95];
+			curBtn.tintColor = UIColor.whiteColor;
+			UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:curSize * 0.42 weight:UIImageSymbolWeightSemibold];
+			[curBtn setImage:[UIImage systemImageNamed:@"pip.enter" withConfiguration:cfg] forState:UIControlStateNormal];
+
+			HKFanSlotItem *slot = [HKFanSlotItem new];
+			slot.isCurrentAppAction = YES;
+			slot.title = ff_is_chinese() ? @"当前应用小窗" : @"Float Current App";
+			slot.targetCenter = CGPointMake(cx, cy);
+			slot.view = curBtn;
+
+			NSUInteger idx = _slots.count;
+			__weak HKFreeformCornerManager *me = self;
+			[curBtn addAction:[UIAction actionWithHandler:^(UIAction *a) {
+				(void)a;
+				[me activateSlotAtIndex:(NSInteger)idx];
+			}] forControlEvents:UIControlEventTouchUpInside];
+
+			[_slots addObject:slot];
+			[root addSubview:curBtn];
+		}
+
+		[root bringSubviewToFront:_hoverPill];
+		_slotsDirty = NO;
+		_cachedRight = right;
+		_cachedIncludeCurrent = includeCurrent;
 	}
 
-	if (includeCurrent) {
-		double rad = 45.0 * (M_PI / 180.0);
-		CGFloat cx = right ? (anchor.x - innerR * (CGFloat)cos(rad)) : (anchor.x + innerR * (CGFloat)cos(rad));
-		CGFloat cy = anchor.y - innerR * (CGFloat)sin(rad);
-
-		UIButton *curBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-		curBtn.frame = CGRectMake(0, 0, 44.0 * u, 44.0 * u);
-		curBtn.center = anchor;
-		curBtn.layer.cornerRadius = 22.0 * u;
-		curBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.95];
-		curBtn.tintColor = UIColor.whiteColor;
-		UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:18 * u weight:UIImageSymbolWeightSemibold];
-		[curBtn setImage:[UIImage systemImageNamed:@"pip.enter" withConfiguration:cfg] forState:UIControlStateNormal];
-		curBtn.alpha = 0.0;
-		curBtn.transform = CGAffineTransformMakeScale(0.32, 0.32);
-
-		HKFanSlotItem *slot = [HKFanSlotItem new];
-		slot.isCurrentAppAction = YES;
-		slot.title = ff_is_chinese() ? @"当前应用小窗" : @"Float Current App";
-		slot.targetCenter = CGPointMake(cx, cy);
-		slot.view = curBtn;
-
-		NSUInteger idx = _slots.count;
-		__weak HKFreeformCornerManager *me = self;
-		[curBtn addAction:[UIAction actionWithHandler:^(UIAction *a) {
-			(void)a;
-			[me activateSlotAtIndex:(NSInteger)idx];
-		}] forControlEvents:UIControlEventTouchUpInside];
-
-		[_slots addObject:slot];
-		[root addSubview:curBtn];
-	}
-
-	_hoverPill = [self makeHoverPill];
+	/* Reset positions to anchor & show cleanly */
+	_fanOpen = YES;
+	_highlightedIndex = -1;
 	_hoverPill.text = ff_is_chinese() ? @"滑到应用松手打开 · 空白处松手关闭" : @"Slide to an app & release (release elsewhere to close)";
 	[self layoutHoverPillForScreen:scr];
+	_fanWin.userInteractionEnabled = YES;
+	_fanWin.alpha = 1.0;
+	_backdrop.alpha = 0.0;
+	_arcBlurView.alpha = 0.0;
 	_hoverPill.alpha = 0.0;
-	[root addSubview:_hoverPill];
-
+	for (HKFanSlotItem *s in _slots) {
+		s.view.center = anchor;
+		s.view.alpha = 0.0;
+		s.view.transform = CGAffineTransformMakeScale(0.32, 0.32);
+		s.view.layer.borderWidth = 0.0;
+		s.view.layer.borderColor = nil;
+	}
 	_fanWin.hidden = NO;
 
-	[UIView animateWithDuration:0.24 animations:^{
-		bg.alpha = 1.0;
+	[UIView animateWithDuration:0.18 animations:^{
+		self->_backdrop.alpha = 1.0;
 		self->_arcBlurView.alpha = 1.0;
 		self->_hoverPill.alpha = 1.0;
 	}];
 
-	/* Staggered radial Flyme spring fan-out */
+	/* Fast staggered radial spring fan-out */
 	for (NSUInteger i = 0; i < _slots.count; i++) {
 		HKFanSlotItem *s = _slots[i];
-		NSTimeInterval delay = 0.014 * (double)i;
-		[UIView animateWithDuration:0.34 delay:delay usingSpringWithDamping:0.76 initialSpringVelocity:0.45
+		NSTimeInterval delay = 0.006 * (double)i;
+		[UIView animateWithDuration:0.22 delay:delay usingSpringWithDamping:0.80 initialSpringVelocity:0.55
 		                    options:UIViewAnimationOptionAllowUserInteraction animations:^{
 			s.view.center = s.targetCenter;
 			s.view.alpha = 1.0;
@@ -792,8 +893,10 @@ ff_installed_app_names(void)
 
 - (void)updateFanHoverAtScreenPoint:(CGPoint)pt
 {
+	CGFloat prefIcon = (CGFloat)[_prefs[@"fanIconSizePt"] integerValue];
+	if (prefIcon < 30.0) prefIcon = 40.0;
 	NSInteger bestIdx = -1;
-	CGFloat bestDist = 42.0;
+	CGFloat bestDist = MAX(prefIcon * 0.72, 28.0);
 	for (NSUInteger i = 0; i < _slots.count; i++) {
 		HKFanSlotItem *s = _slots[i];
 		CGFloat d = hypot(pt.x - s.targetCenter.x, pt.y - s.targetCenter.y);
@@ -848,30 +951,45 @@ ff_installed_app_names(void)
 
 - (void)dismissFanDockAnimated:(BOOL)animated
 {
-	HKCornerOverlayWindow *w = _fanWin;
-	_fanWin = nil;
-	_backdrop = nil;
-	_arcBlurView = nil;
-	_hoverPill = nil;
-	_pullHintLayer = nil;
 	_fanOpen = NO;
 	_directArmed = NO;
 	_highlightedIndex = -1;
-	[_slots removeAllObjects];
 
+	HKCornerOverlayWindow *w = _fanWin;
 	if (w == nil) {
 		return;
 	}
+	if (_pullHintLayer != nil) {
+		/* direct-pull overlay is lightweight and non-reused: tear down cleanly */
+		_fanWin = nil;
+		_backdrop = nil;
+		_arcBlurView = nil;
+		_hoverPill = nil;
+		_pullHintLayer = nil;
+		[_slots removeAllObjects];
+		if (!animated) {
+			w.hidden = YES;
+			return;
+		}
+		w.userInteractionEnabled = NO;
+		[UIView animateWithDuration:0.15 animations:^{ w.alpha = 0.0; } completion:^(BOOL f) { (void)f; w.hidden = YES; }];
+		return;
+	}
+	/* r94: keep cached Fan Dock window & buttons alive for instant next open. */
 	if (!animated) {
 		w.hidden = YES;
+		w.alpha = 1.0;
 		return;
 	}
 	w.userInteractionEnabled = NO;
-	[UIView animateWithDuration:0.18 animations:^{
+	[UIView animateWithDuration:0.14 animations:^{
 		w.alpha = 0.0;
 	} completion:^(BOOL finished) {
 		(void)finished;
-		w.hidden = YES;
+		if (!self->_fanOpen) {
+			w.hidden = YES;
+			w.alpha = 1.0;
+		}
 	}];
 }
 @end
