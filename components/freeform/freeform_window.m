@@ -149,6 +149,12 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	if (!target || target.hidden || target.alpha < 0.02) {
 		return nil;
 	}
+	/* r115 cross-review: in keyboard-overlap mode the card sits at the screen bottom,
+	 * so anything below keyboardTop belongs to the system keyboard window (level 815
+	 * < UIRemoteKeyboardWindow). Pass it through instead of swallowing it into the card. */
+	if (self.keyboardTop < bsz.height - 10.0 && point.y >= self.keyboardTop - 1.0) {
+		return nil;
+	}
 	CGPoint local = [target convertPoint:point fromView:self];
 	BOOL inside = [target pointInside:local withEvent:event];
 	BOOL inKeyboard = (!inside && self.keyboardTop < bsz.height - 10.0 &&
@@ -837,6 +843,10 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_contentHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
 	_contentHost.backgroundColor = ffw_dyn(UIColor.systemBackgroundColor, [UIColor colorWithWhite:0.08 alpha:1]);
 	_contentHost.clipsToBounds = YES;
+	/* r115: give the direct parent of the cross-process CALayerHost the same continuous corner
+	 * clip, so a 1-frame geometry mismatch cannot tear the top R corners during IME changes. */
+	_contentHost.layer.cornerRadius = initCornerR;
+	_contentHost.layer.cornerCurve = kCACornerCurveContinuous;
 	[_cardClip addSubview:_contentHost];
 
 	/* r101: transparent SpringBoard tap shield over cross-process CALayerHost while unfocused,
@@ -1102,6 +1112,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		CGFloat cr = hk_freeform_card_corner_radius(
 		    ffw_device_corner_radius(scrNow), _cardShadow.bounds.size.width, scrNow.width);
 		_cardClip.layer.cornerRadius = cr;
+		_contentHost.layer.cornerRadius = cr; /* r115: keep the direct CALayerHost parent in sync */
 		[self updateCardShadowPathForCornerRadius:cr];
 		[self updateResizeBracketArcsForCornerRadius:cr];
 		[self layoutBottomBarForCardSize:_cardShadow.bounds.size];
@@ -1321,7 +1332,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		[_zoneHintBadge sizeToFit];
 		CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 		_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, scr.height - 110.0, bw, 30.0);
-		_zoneHintBadge.alpha = 1.0;
+		_zoneHintBadge.alpha = 0.0; /* r115: runtime hint pills removed per user request */
 		[self layoutPresentationView];
 		return;
 	}
@@ -1413,7 +1424,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 	CGFloat by = (hint == HKFFDragHintClose) ? 104.0 : (scr.height - 110.0);
 	_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, by, bw, 30.0);
-	[UIView animateWithDuration:0.14 animations:^{ self->_zoneHintBadge.alpha = 1.0; }];
+	[UIView animateWithDuration:0.14 animations:^{ self->_zoneHintBadge.alpha = 0.0; /* r115: runtime hint pills removed per user request */ }];
 }
 
 /* ---------- Move, Edge-Dock, Flick-Dismiss, Pull-Expand ---------- */
@@ -1851,7 +1862,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			[_zoneHintBadge sizeToFit];
 			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, 104.0, bw, 30.0);
-			_zoneHintBadge.alpha = 1.0;
+			_zoneHintBadge.alpha = 0.0; /* r115: runtime hint pills removed per user request */
 		} else if (nearRight || nearLeft) {
 			CGRect earR = [self edgeEarFrameForRight:nearRight yRatio:MIN(MAX(c.y / MAX(scr.height, 1.0), 0.14), 0.80) screen:scr];
 			_zonePreviewLayer.fillColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.18].CGColor;
@@ -1862,7 +1873,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			[_zoneHintBadge sizeToFit];
 			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, scr.height - 110.0, bw, 30.0);
-			_zoneHintBadge.alpha = 1.0;
+			_zoneHintBadge.alpha = 0.0; /* r115: runtime hint pills removed per user request */
 		} else {
 			_zonePreviewLayer.opacity = 0.0;
 			_zoneHintBadge.alpha = 0.0;
@@ -1954,7 +1965,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			[_zoneHintBadge sizeToFit];
 			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, scr.height - 110.0, bw, 30.0);
-			_zoneHintBadge.alpha = 1.0;
+			_zoneHintBadge.alpha = 0.0; /* r115: runtime hint pills removed per user request */
 		} else {
 			CGFloat ny = MIN(MAX(loc.y, 128.0), scr.height - 142.0);
 			_edgeEarView.center = CGPointMake(_earDragStartCenter.x, ny);
@@ -2037,7 +2048,15 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		return;
 	}
 	CGRect kbEnd = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-	BOOL kbVisible = (kbEnd.origin.y < scr.height - 10.0) && (kbEnd.size.height > 60.0);
+	/* r116: ignore transient full-screen host frames (y=0, h>=65% screen); these are
+	 * handed out during the app-switch/fullscreen transition, not real keyboards. */
+	if (isfinite(kbEnd.origin.y) && kbEnd.origin.y < 120.0 &&
+	    isfinite(kbEnd.size.height) && kbEnd.size.height >= scr.height * 0.65) {
+		return;
+	}
+	BOOL kbVisible = isfinite(kbEnd.origin.y) && isfinite(kbEnd.size.height) &&
+	    kbEnd.origin.y >= 120.0 && kbEnd.origin.y < scr.height - 10.0 &&
+	    kbEnd.size.height > 60.0 && kbEnd.size.height < scr.height * 0.65;
 	_kbFromNotification = kbVisible;
 	_kbMissTicks = 0;
 	[self applyKeyboardTop:(kbVisible ? kbEnd.origin.y : scr.height)];
@@ -2109,7 +2128,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		CGSize scr = UIScreen.mainScreen.bounds.size;
 		if (top < scr.height - 10.0 && _cardShadow && CGRectGetMaxY(_cardShadow.frame) > top - 8.0) {
 			CGRect t = _cardShadow.frame;
-			t.origin.y = MAX(58.0, top - 8.0 - t.size.height);
+			CGFloat wantY = MAX(58.0, top - 8.0 - t.size.height);
+			t.origin.y = MIN(t.origin.y, wantY); /* r116: never move a card downward */
 			[UIView animateWithDuration:0.22 animations:^{
 				self->_cardShadow.frame = t;
 				self->_cardShadow.alpha = 0.78;
@@ -2154,8 +2174,22 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 	CGRect target = base;
 	CGFloat gap = 8.0;
-	CGFloat minY = 58.0; /* r95: keep top drag strip clear of Dynamic Island */
-	if (top < scr.height - 10.0) {
+	CGFloat minY = 58.0; /* r95/r116: pin top edge under Dynamic Island, never shift down */
+	/* r116: Top-Anchor No-Resize mode (default on; plist "keyboardOverlapMode"=0 = old shrink).
+	 * r115's 2A "drop card to screen bottom" (y = scr.height - base.height = 336) moved the
+	 * whole window 270pt DOWN every time the IME appeared, which the user rejected. The four
+	 * r115 anti-flash mechanisms (constant size, continuous corner clip, immediate show
+	 * animation, keyboard-band hitTest pass-through) never required that downward shift.
+	 * Now: keep width/height 100% constant, and slide UP ONLY toward minY=58 when needed. */
+	BOOL topAnchorMode = YES;
+	id ov = _prefs[@"keyboardOverlapMode"];
+	if ([ov isKindOfClass:[NSNumber class]]) topAnchorMode = [(NSNumber *)ov boolValue];
+	if (top < scr.height - 10.0 && topAnchorMode) {
+		if (CGRectGetMaxY(base) > top - gap) {
+			CGFloat wantY = MAX(minY, top - gap - base.size.height);
+			target.origin.y = MIN(base.origin.y, wantY);
+		}
+	} else if (top < scr.height - 10.0) {
 		CGFloat availH = MAX(top - gap - minY, 200.0);
 		if (base.size.height <= availH) {
 			/* Card fits above the keyboard: slide it up just enough. */
@@ -2186,16 +2220,35 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	void (^applyBlock)(void) = ^{
 		HKFreeformWindowController *s = me;
 		if (!s || s->_kbApplyGen != gen || !s->_cardShadow || s->_mode != HKFFWindowModeNormal) return;
-		hk_freeform_log(@"keyboard top=%.0f -> card %.0fx%.0f at %.0f,%.0f (base %.0fx%.0f%s)",
+		CGRect curF = s->_cardShadow.frame;
+		BOOL sameSize = (fabs(curF.size.width - finalTarget.size.width) < 0.5 &&
+		                 fabs(curF.size.height - finalTarget.size.height) < 0.5);
+		BOOL sameRect = sameSize &&
+		                (fabs(curF.origin.x - finalTarget.origin.x) < 0.5 &&
+		                 fabs(curF.origin.y - finalTarget.origin.y) < 0.5);
+		hk_freeform_log(@"keyboard top=%.0f -> card %.0fx%.0f at %.0f,%.0f (base %.0fx%.0f%s%s)",
 		    top, finalTarget.size.width, finalTarget.size.height, finalTarget.origin.x, finalTarget.origin.y,
-		    base.size.width, base.size.height, restoreSync ? ", restore-kb-sync" : "");
-		[UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction animations:^{
+		    base.size.width, base.size.height,
+		    topAnchorMode ? ", r116-kb-top-anchor" : "",
+		    restoreSync ? ", restore-kb-sync" : "");
+		/* r116: pure translation must not rebuild shadowPath / CALayerHost transform. */
+		if (sameRect) return;
+		[UIView animateWithDuration:0.22 delay:0
+		                    options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+		                 animations:^{
 			s->_cardShadow.frame = finalTarget;
-			[s->_cardShadow layoutIfNeeded];
-			[s layoutPresentationView];
+			if (!sameSize) {
+				[s->_cardShadow layoutIfNeeded];
+				[s layoutPresentationView];
+			}
 		} completion:nil];
 	};
-	if (restoreSync) {
+	/* r115: only the keyboard-HIDE path keeps the 120ms debounce (absorbs the
+	 * 591 -> 956 IME flicker at L9103->L9104). Showing the keyboard must start the
+	 * card animation immediately with BeginFromCurrentState, otherwise the card
+	 * lags 120ms behind the system keyboard and produces a visible two-step flash. */
+	BOOL hiding = (top >= scr.height - 10.0);
+	if (restoreSync || !hiding) {
 		applyBlock();
 	} else {
 		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), applyBlock);
@@ -2294,7 +2347,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 				[_zoneHintBadge sizeToFit];
 				CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 				_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, scr.height - 110.0, bw, 30.0);
-				_zoneHintBadge.alpha = 1.0;
+				_zoneHintBadge.alpha = 0.0; /* r115: runtime hint pills removed per user request */
 				return;
 			}
 
@@ -2328,7 +2381,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			[_zoneHintBadge sizeToFit];
 			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, armed ? 104.0 : (scr.height - 110.0), bw, 30.0);
-			_zoneHintBadge.alpha = 1.0;
+			_zoneHintBadge.alpha = 0.0; /* r115: runtime hint pills removed per user request */
 			return;
 		}
 		if (t.y > 4.0 && fabs(t.y) >= fabs(t.x)) {
@@ -2364,7 +2417,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 			CGFloat by = armed ? 104.0 : (scr.height - 110.0);
 			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, by, bw, 30.0);
-			_zoneHintBadge.alpha = 1.0;
+			_zoneHintBadge.alpha = 0.0; /* r115: runtime hint pills removed per user request */
 			_zonePreviewLayer.opacity = 0.0;
 			return;
 		}
@@ -2535,56 +2588,46 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_kbTimer = nil;
 
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	CGFloat devR = ffw_device_corner_radius(scr);
-	/* Gentle width-ratio scale only (~1.12x) prevents aspect-fill clipping/stretching. */
-	CGFloat widthScale = scr.width / MAX(card.bounds.size.width, 1.0);
-	widthScale = MIN(MAX(widthScale, 1.0), 1.35);
-
 	w.userInteractionEnabled = NO;
 	w.allowKeyWindow = NO;
 	if (w.isKeyWindow) [w resignKeyWindow];
 
-	/* 100% opaque themed backdrop inside clip so port-0 / unmapped surfaces never flash black through! */
+	/* r116: pure cross-fade (no zoom/scale transform). A subtle themed full-screen veil
+	 * bridges the 440x956 handoff so the fullscreen app fades in cleanly. */
+	UIView *fullVeil = [[UIView alloc] initWithFrame:(CGRect){ CGPointZero, scr }];
+	fullVeil.backgroundColor = ffw_dyn(UIColor.systemBackgroundColor, [UIColor colorWithWhite:0.08 alpha:1.0]);
+	fullVeil.alpha = 0.0;
+	UIView *cardParent = card.superview ?: w.rootViewController.view ?: w;
+	[cardParent insertSubview:fullVeil belowSubview:card];
+
 	UIView *veilBase = [[UIView alloc] initWithFrame:clip.bounds];
 	veilBase.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-	veilBase.backgroundColor = ffw_dyn(UIColor.systemBackgroundColor, [UIColor colorWithWhite:0.08 alpha:1.0]);
+	veilBase.backgroundColor = fullVeil.backgroundColor;
 	[clip addSubview:veilBase];
 
-	/* r111: true GPU-only affine transform expand-to-fullscreen:
-	 *   1. Kill shadow immediately (no animated blur/shadowPath cost) and use ScaleAspectFill snap
-	 *      (eliminates 148pt letterbox bars at top/bottom!).
-	 *   2. Animate card.transform ONLY over 0.26s (damping 0.92, v0=0.30) — NO card.bounds, NO
-	 *      clip.cornerRadius, NO [card layoutIfNeeded] inside the animation block!
-	 *   3. Trigger prepareFullscreenHandoff AFTER the expand animation finishes (t=260ms) so the
-	 *      app's heavy 440x956 relayout / Metal swapchain rebuild never stalls the expand spring. */
 	if (snap) {
 		snap.frame = clip.bounds;
 		snap.contentMode = UIViewContentModeScaleAspectFill;
 		snap.clipsToBounds = YES;
-		snap.autoresizingMask = UIViewAutoresizingNone;
 		snap.alpha = 1.0;
 		[clip addSubview:snap];
 	} else if (pv && pv.superview == ch) {
 		ch.frame = clip.bounds;
-		ch.autoresizingMask = UIViewAutoresizingNone;
 		ch.alpha = 1.0;
 		[clip addSubview:ch];
 	}
 
-	/* Immediately drop shadow & hide chrome so expansion is 100% pure GPU transform */
 	card.layer.shadowOpacity = 0.0f;
 	card.layer.shadowPath = NULL;
 	for (UIView *sub in card.subviews) {
 		if (sub != clip) sub.alpha = 0.0;
 	}
 	for (UIView *sub in clip.subviews) {
-		if (sub != veilBase && sub != snap && sub != ch) {
-			sub.alpha = 0.0;
-		}
+		if (sub != veilBase && sub != snap && sub != ch) sub.alpha = 0.0;
 	}
 
 	__block BOOL fadedOut = NO;
-	__block BOOL expandDone = NO;
+	__block BOOL fadeInDone = NO;
 	__block BOOL frontSeen = NO;
 	__block id frontObs = nil;
 	CFAbsoluteTime startTS = CFAbsoluteTimeGetCurrent();
@@ -2597,9 +2640,9 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			[NSNotificationCenter.defaultCenter removeObserver:frontObs];
 			frontObs = nil;
 		}
-		hk_freeform_log(@"fullscreen veil fade-out (%s, %.0fms) for %@",
+		hk_freeform_log(@"r116-fullscreen-crossfade fade-out (%s, %.0fms) for %@",
 		    reason, (CFAbsoluteTimeGetCurrent() - startTS) * 1000.0, targetBid ?: @"?");
-		[UIView animateWithDuration:0.20 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
+		[UIView animateWithDuration:0.22 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
 			w.alpha = 0.0;
 		} completion:^(BOOL done) {
 			(void)done;
@@ -2615,7 +2658,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		NSString *nbid = note.userInfo[@"bundleID"];
 		if (targetBid.length > 0 && [nbid isEqualToString:targetBid]) {
 			frontSeen = YES;
-			if (expandDone) {
+			if (fadeInDone) {
 				dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(settleSec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
 					doFadeOut("frontmost-settled");
 				});
@@ -2623,36 +2666,27 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		}
 	}];
 
-	CGSize curSz = card.bounds.size;
-	CGFloat fillScale = MAX(scr.width / MAX(curSz.width, 1.0), scr.height / MAX(curSz.height, 1.0));
-	fillScale = MIN(MAX(fillScale, 1.0), 2.2);
-	CGFloat dx = scr.width * 0.5 - card.center.x;
-	CGFloat dy = scr.height * 0.5 - card.center.y;
-	CGAffineTransform endTx = CGAffineTransformConcat(
-	    CGAffineTransformMakeScale(fillScale, fillScale),
-	    CGAffineTransformMakeTranslation(dx, dy));
-
 	[card.layer removeAllAnimations];
-	[UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:0.92 initialSpringVelocity:0.30
+	[sess prepareFullscreenHandoff];
+	[UIView animateWithDuration:0.16 delay:0
 	                    options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
-		card.transform = endTx;
+		card.alpha = 0.0;
+		fullVeil.alpha = 1.0;
 	} completion:^(BOOL finished) {
 		(void)finished;
-		expandDone = YES;
-		[sess prepareFullscreenHandoff];
+		fadeInDone = YES;
 		if (frontSeen) {
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(settleSec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-				doFadeOut("post-expand-front");
+				doFadeOut("post-fade-front");
 			});
 		}
 	}];
 
 	/* Hard upper bound so the veil can never get stuck */
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.72 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
 		doFadeOut("max-timeout");
 	});
-	(void)widthScale;
-	(void)devR;
+	(void)logical;
 
 	[self notifyDismissed];
 }

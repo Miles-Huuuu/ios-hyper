@@ -111,7 +111,8 @@ typedef NS_ENUM(NSInteger, HKFreeformHapticLevel) {
 	HKFreeformHapticCrisp  = 3,
 };
 
-#define HK_FREEFORM_MAX_FAN_APPS    12
+/* r115: three-ring Fan Dock (4 + 6 + 8 = 18 slots). */
+#define HK_FREEFORM_MAX_FAN_APPS    18
 
 static inline NSArray<NSString *> *
 hk_freeform_default_fan_apps(void)
@@ -124,6 +125,88 @@ hk_freeform_default_fan_apps(void)
 		@"com.apple.mobilecal",
 		@"com.apple.Preferences",
 	];
+}
+
+/* r115: Fan Dock URL-scheme shortcuts.
+ * A `fanApps` entry carrying this prefix is a shortcut action instead of a bundle ID.
+ * Encoding it as a prefixed NSString keeps the existing `fanApps` plist array a plain
+ * string list -- no schema migration, no QuartzCore dependency, old entries untouched.
+ * Schemes cross-checked against multiple public references on 2027-01-01. */
+#define HK_FREEFORM_SHORTCUT_PREFIX  @"hkff-shortcut:"
+
+static inline NSDictionary<NSString *, NSDictionary *> *
+hk_freeform_shortcut_items(void)
+{
+	return @{
+		@"hkff-shortcut:wechat.scan": @{
+			@"zh": @"微信扫一扫", @"en": @"WeChat Scan",
+			@"url": @"weixin://scanqrcode", @"symbol": @"qrcode.viewfinder",
+		},
+		@"hkff-shortcut:alipay.scan": @{
+			@"zh": @"支付宝扫一扫", @"en": @"Alipay Scan",
+			@"url": @"alipayqr://platformapi/startapp?saId=10000007", @"symbol": @"qrcode.viewfinder",
+		},
+		@"hkff-shortcut:alipay.pay": @{
+			@"zh": @"支付宝付款码", @"en": @"Alipay Pay Code",
+			@"url": @"alipayqr://platformapi/startapp?saId=20000056", @"symbol": @"barcode",
+		},
+		@"hkff-shortcut:alipay.collect": @{
+			@"zh": @"支付宝收款码", @"en": @"Alipay Collect Code",
+			@"url": @"alipayqr://platformapi/startapp?saId=20000123", @"symbol": @"qrcode",
+		},
+		/* Low confidence: public references disagree between weixin://dl/pay,
+		 * weixin://pay/ and weixin://wxpay/paymoney. Keep as a candidate but
+		 * mark 待真机验证; replace once popsicle proves which one lands on 收付款. */
+		@"hkff-shortcut:wechat.pay": @{
+			@"zh": @"微信收付款（待验证）", @"en": @"WeChat Pay (unverified)",
+			@"url": @"weixin://dl/pay", @"symbol": @"creditcard",
+		},
+		/* r116: more no-argument deep links, aggregated from multi-source public
+		 * scheme collections (IT之家/腾讯新闻, 爱思助手, 脚本之家, AScript scheme
+		 * list, url-scheme-collection repos, 捷径库). Deliberately NOT included:
+		 * plain `xxx://` openers (already covered by fanApps bundle IDs) and
+		 * links requiring a {query}/ticket parameter (cannot be a static slot). */
+		@"hkff-shortcut:alipay.transit": @{
+			@"zh": @"支付宝乘车码", @"en": @"Alipay Transit Code",
+			@"url": @"alipayqr://platformapi/startapp?saId=200011235", @"symbol": @"tram",
+		},
+		@"hkff-shortcut:alipay.transfer": @{
+			@"zh": @"支付宝转账", @"en": @"Alipay Transfer",
+			@"url": @"alipays://platformapi/startapp?appId=20000116", @"symbol": @"arrow.left.arrow.right",
+		},
+		@"hkff-shortcut:alipay.forest": @{
+			@"zh": @"蚂蚁森林", @"en": @"Ant Forest",
+			@"url": @"alipays://platformapi/startapp?appId=60000002", @"symbol": @"leaf.fill",
+		},
+		@"hkff-shortcut:alipay.express": @{
+			@"zh": @"支付宝查快递", @"en": @"Alipay Parcel",
+			@"url": @"alipays://platformapi/startapp?appId=20000754", @"symbol": @"shippingbox",
+		},
+		@"hkff-shortcut:wechat.moments": @{
+			@"zh": @"微信朋友圈", @"en": @"WeChat Moments",
+			@"url": @"weixin://dl/moments", @"symbol": @"circle.grid.2x2",
+		},
+		@"hkff-shortcut:xhs.scan": @{
+			@"zh": @"小红书扫一扫", @"en": @"RedNote Scan",
+			@"url": @"xhsdiscover://scan", @"symbol": @"qrcode.viewfinder",
+		},
+		@"hkff-shortcut:netease.recognize": @{
+			@"zh": @"网易云听歌识曲", @"en": @"NetEase Shazam",
+			@"url": @"orpheus://recognize", @"symbol": @"waveform",
+		},
+		@"hkff-shortcut:qqmusic.recognize": @{
+			@"zh": @"QQ音乐听歌识曲", @"en": @"QQ Music Shazam",
+			@"url": @"qqmusic://qq.com/ui/recognize", @"symbol": @"music.note",
+		},
+		@"hkff-shortcut:system.wifi": @{
+			@"zh": @"Wi-Fi 设置（待验证）", @"en": @"Wi-Fi Settings (unverified)",
+			@"url": @"App-Prefs:root=WIFI", @"symbol": @"wifi",
+		},
+		@"hkff-shortcut:system.location": @{
+			@"zh": @"定位服务设置（待验证）", @"en": @"Location Settings (unverified)",
+			@"url": @"App-Prefs:root=Privacy&path=LOCATION", @"symbol": @"location",
+		},
+	};
 }
 
 static inline NSMutableDictionary *
@@ -198,6 +281,10 @@ hk_freeform_load_prefs(void)
 	if (![d[@"bannerOpensFreeform"] isKindOfClass:[NSNumber class]]) d[@"bannerOpensFreeform"] = @YES;
 	if (![d[@"bannerExcludeApps"] isKindOfClass:[NSArray class]])   d[@"bannerExcludeApps"] = @[];
 	if (![d[@"fanApps"] isKindOfClass:[NSArray class]])             d[@"fanApps"] = hk_freeform_default_fan_apps();
+	/* r116: hidden setting, always enabled (user asked for it to be on by default).
+	 * Unconditional so an old plist with registerInSwitcher=NO cannot silently disable
+	 * it after the row was hidden; the guarded runtime path in freeform_main.m stays. */
+	d[@"registerInSwitcher"] = @YES;
 
 	return d;
 }

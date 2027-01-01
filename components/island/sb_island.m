@@ -86,10 +86,13 @@ replace(Class cls, SEL sel, IMP mine, IMP *orig)
 
 /* ---- settings (as the tweak's) ----------------------------------------------------------------------------------- */
 
-static CGFloat island_x = 0, island_y = -2.0, island_scale = 1.0; /* 2026-12-26: -2.0 pt (moved down 1.0 pt from -3.0) */
+/* r116: reverted the 2026-12-26 1.0pt down-shift (user asked to move it back), AND
+ * aligned the fallback pill_y to the real island's on-screen y (14.0 - 3.0 = 11.0),
+ * eliminating the 3.5pt vertical gap that made the two islands look unaligned. */
+static CGFloat island_x = 0, island_y = -3.0, island_scale = 1.0;
 static CGFloat island_red = 0, island_green = 0, island_blue = 0, island_alpha = 1;
 static BOOL island_line_hidden = YES, island_curtain_hidden = NO;
-static CGFloat pill_width = 125.5, pill_height = 37.5, pill_y = 8.5; /* 2026-12-26: 8.5 pt (moved down 1.0 pt from 7.5) */
+static CGFloat pill_width = 125.5, pill_height = 37.5, pill_y = 11.0;
 static BOOL pill_hidden = NO, pill_fixed = NO;
 static BOOL island_in_captures = NO;
 static BOOL siri_active = NO;
@@ -314,7 +317,21 @@ container_hides_pill(UIView *v)
 	if (!in_band) {
 		return NO;
 	}
-	return (sz.width > 127.0 || sz.height > 38.5 || container_has_active_elem(v) || subtree_has_visible_padlock(v, 0) || r.origin.y > 22.0);
+	/* r115: a compact location indicator (AMapiPhone 95.5~96.5x36.5) is NOT idle. Keeping the
+	 * fallback pill visible while the primary container is painted black produced two
+	 * overlapping islands (224543.txt:L9395/L9555/L9995-11009). Anything wider than 105pt
+	 * counts as active; the genuine idle container (96.5x36.5) still keeps its pill. */
+	return (sz.width > 105.0 || sz.height > 38.5 || container_has_active_elem(v) || subtree_has_visible_padlock(v, 0) || r.origin.y > 22.0);
+}
+
+/* r115 cross-review: a real fallback pill is visible => the container must stay clear;
+ * otherwise (pillHidden=1, make_pill not run yet, or the 350 ms unhide debounce window)
+ * the container itself is the only island and must be painted black. Using this helper in
+ * every paint site keeps the "exactly one solid island" invariant without a blank flash. */
+static BOOL
+container_uses_fallback_pill(UIView *v)
+{
+	return (pill_view != nil && !pill_view.hidden && !container_hides_pill(v));
 }
 
 static void
@@ -364,7 +381,10 @@ sync_dup_suppression_for_primary(UIView *primary)
 	}
 	if (primary != nil) {
 		set_layer_opacity_now(primary.layer, 1.0f);
-		set_container_paint(primary, island_color());
+		/* r115: strict single-island invariant — paint the primary black ONLY when the
+		 * fallback pill is hidden. When the pill is the visible island, keep the container
+		 * clear so the two never overlap (and never both disappear). */
+		set_container_paint(primary, container_uses_fallback_pill(primary) ? [UIColor clearColor] : island_color());
 	}
 	/* Hide duplicate SBSystemApertureWindow layers (never altering u.hidden/u.alpha so
 	 * primary_visible_top_container() keeps tracking candidates safely). */
@@ -448,11 +468,14 @@ update_pill_visibility(const char *why, CGSize size)
 			if (any_island_wants_pill_hidden()) {
 				return;
 			}
-			pill_view.hidden = NO;
-			if (told < 20) {
-				told++;
-				say("pill back (%s, %.1f x %.1f)", why, size.width, size.height);
-			}
+		pill_view.hidden = NO;
+		/* r115 cross-review: repaint exactly when the pill becomes visible, so the
+		 * container turns clear at the same instant (no double island, no blank flash). */
+		sync_dup_suppression_for_primary(primary_visible_top_container());
+		if (told < 20) {
+			told++;
+			say("pill back (%s, %.1f x %.1f)", why, size.width, size.height);
+		}
 		});
 	}
 }
@@ -483,6 +506,10 @@ load_settings(void)
 		prominent_scale_cap = [p[@"prominentScale"] floatValue];
 	}
 	say("settings from com.ioshyper.island.plist");
+	/* one-shot marker so the r115 build gate can prove this island dylib carries the
+	 * single-island invariant fix (load_settings runs once at hook install). */
+	say("r115 single-island invariant armed");
+	say("r116-island-unified-center");
 }
 
 static UIColor *
@@ -585,8 +612,8 @@ my_window_layout(UIWindow *self, SEL cmd)
 	}
 	CGRect frame = self.frame;
 
-	frame.origin.y = island_y / island_scale;
-	if (island_x > 0) {
+	frame.origin.y = island_y / island_scale; /* r115: keep the 2026-12-26 -2.0pt baseline */
+	if (island_x != 0) { /* r115: negative x offsets must be honoured too (was > 0) */
 		frame.origin.x = island_x / island_scale;
 	}
 	self.frame = frame;
@@ -630,7 +657,9 @@ my_content_layout(UIView *self, SEL cmd)
 	for (UIView *u = self.superview; u != nil; u = u.superview) {
 		const char *cn = object_getClassName(u);
 		if (cn != NULL && strcmp(cn, "SBSystemApertureContainerView") == 0) {
-			drop_paint = container_is_secondary_duplicate(u);
+			/* r115 cross-review: without the fallback-pill term this repainted the
+			 * primary black on every layoutSubviews, breaking the single-island invariant. */
+			drop_paint = container_is_secondary_duplicate(u) || container_uses_fallback_pill(u);
 			break;
 		}
 	}
@@ -958,20 +987,27 @@ my_container_layout(UIView *self, SEL cmd)
 
 	((void (*)(id, SEL))orig_container_layout)(self, cmd);
 	clamp_charging_container_if_needed(self);
+	/* r115: compute the authoritative container once, up front, so both the pill geometry
+	 * below and the paint/dup suppression use the SAME coordinate source. */
+	UIView *primary = primary_visible_top_container();
 	CGSize size = self.bounds.size;
 	island_size_log(self);
 	pill_while_busy(self, size);
 	/* (12-21) only the island that is on screen: SpringBoard lays out more than one, and the pill kept the size of whichever
 	 * came last -- the lock screen's 102.5 x 37.5 at y 13 on the Home Screen (idle there 95.5 x 36.5 at y 14), a sliver
 	 * above and below it */
-	if (pill_view != nil && !pill_fixed && on_screen(self) && size.height > 20 && size.height <= 40 && size.width <= 140) {
+	if (pill_view != nil && !pill_fixed && on_screen(self) && self == primary &&
+	    size.height > 20 && size.height <= 40 && size.width <= 140) {
 		CGRect s = [self convertRect:self.bounds toCoordinateSpace:self.window.screen.coordinateSpace];
 		CGRect p = [pill_view.superview convertRect:s fromCoordinateSpace:self.window.screen.coordinateSpace];
 		CGFloat W = pill_view.superview.bounds.size.width;
 
-		/* only the island at rest, at the top and centred (a lock screen transition passes idle-sized frames lower down) */
-		if (p.origin.y < -15 || p.origin.y > 30 || fabs(CGRectGetMidX(p) - W / 2) > 4) {
+		/* r116: reject mid-animation off-center frames (>1.5pt was 4pt, caused the 2.55pt
+		 * horizontal drift at L4108) and lock pill X strictly to the screen centre. */
+		if (p.origin.y < -15 || p.origin.y > 30 || fabs(CGRectGetMidX(p) - W / 2) > 1.5) {
 			p = pill_view.frame;
+		} else {
+			p.origin.x = round((W - p.size.width) * 0.5 * 2.0) / 2.0;
 		}
 		if (!CGRectEqualToRect(pill_view.frame, p)) {
 			pill_view.frame = p;
@@ -988,11 +1024,11 @@ my_container_layout(UIView *self, SEL cmd)
 	}
 	/* r105: suppress both secondary duplicate containers AND their separate SBSystemApertureWindow
 	 * layers (prevents idle 94.5x36.5 window at lvl=1055 from covering the 128x36.5 location island). */
-	UIView *primary = primary_visible_top_container();
 	sync_dup_suppression_for_primary(primary);
 	BOOL drop_paint = (primary != nil && self != primary && container_is_secondary_duplicate(self));
+	/* r115: same single-island invariant as sync_dup_suppression_for_primary. */
 	if (!drop_paint) {
-		set_container_paint(self, island_color());
+		set_container_paint(self, container_uses_fallback_pill(self) ? [UIColor clearColor] : island_color());
 	}
 	self.layer.cornerCurve = kCACornerCurveContinuous;
 	self.layer.cornerRadius = MIN(size.width, size.height) / 2;

@@ -173,6 +173,53 @@ ff_resolve_display_name(NSString *bid)
 
 /* ---------- Scene Lookup & Headless Launch ---------- */
 
+/* r115: AMapiPhone's stale "sceneID:<bid>-default" survives after the first floating window
+ * is dismissed. Re-binding it (owned=0) yields a zero-port / blank surface and a white,
+ * untouchable card (224543.txt:L9709-9768, L9806). Only skip when we can PROVE the scene
+ * has no renderable content; if the private keys are unavailable we let it through so the
+ * normal "float current app" reuse path is untouched. */
+static BOOL
+ff_scene_is_zombie(id sc)
+{
+	if (!sc) return NO;
+	@try {
+		SEL validSel = sel_registerName("isValid");
+		if ([sc respondsToSelector:validSel] && !((BOOL (*)(id, SEL))objc_msgSend)(sc, validSel)) {
+			hk_freeform_log(@"ff_scene_is_zombie valid=0 zombie=1");
+			return YES;
+		}
+		id cp = ff_msg0(sc, "clientProcess");
+		SEL runSel = sel_registerName("isRunning");
+		BOOL running = (cp != nil) &&
+		    (![cp respondsToSelector:runSel] || ((BOOL (*)(id, SEL))objc_msgSend)(cp, runSel));
+		id cs = [sc valueForKey:@"contentState"];
+		id lm = [sc valueForKey:@"layerManager"];
+		id layers = lm ? [lm valueForKey:@"layers"] : nil;
+		NSInteger nLayers = -1;
+		/* r116: iOS 27 FBSceneLayerManager.layers is an NSOrderedSet, not NSArray/NSSet.
+		 * The old type check left nLayers=-1 on every call. */
+		if (layers && [layers respondsToSelector:@selector(count)]) {
+			nLayers = (NSInteger)[(id)layers count];
+		}
+		id st = ff_msg0(sc, "settings");
+		SEL fgSel = sel_registerName("isForeground");
+		BOOL fg = (st && [st respondsToSelector:fgSel])
+		    ? ((BOOL (*)(id, SEL))objc_msgSend)(st, fgSel) : NO;
+		NSInteger state = [cs isKindOfClass:[NSNumber class]] ? [cs integerValue] : -1;
+		/* r116: a backgrounded -default scene of a RUNNING process naturally has
+		 * contentState==0. Skipping it created a conflicting 2nd -freeform scene and
+		 * caused the black screen on the 2nd fullscreen handoff. Only mark zombie
+		 * when the process is dead, or a foreground scene is stuck with 0 layers. */
+		BOOL zombie = (!running) || (fg && state == 0 && nLayers == 0);
+		hk_freeform_log(@"ff_scene_is_zombie running=%d fg=%d cs=%ld layers=%ld zombie=%d",
+		    running ? 1 : 0, fg ? 1 : 0, (long)state, (long)nLayers, zombie ? 1 : 0);
+		return zombie;
+	} @catch (NSException *ex) {
+		(void)ex;
+	}
+	return NO;
+}
+
 - (id)findExistingSceneForBundleID:(NSString *)bid
 {
 	Class mgrCls = objc_getClass("FBSceneManager");
@@ -186,6 +233,10 @@ ff_resolve_display_name(NSString *bid)
 	for (NSString *cand in directIds) {
 		id sc = ff_msg1(mgr, "sceneWithIdentifier:", cand);
 		if (sc) {
+			if ([cand hasSuffix:@"-default"] && ff_scene_is_zombie(sc)) {
+				hk_freeform_log(@"findExistingScene skipped zombie -default id=%@", cand);
+				continue;
+			}
 			hk_freeform_log(@"findExistingScene hit direct id=%@", cand);
 			return sc;
 		}
@@ -218,6 +269,13 @@ ff_resolve_display_name(NSString *bid)
 		BOOL bidMatch = ([procBid isKindOfClass:[NSString class]] && [procBid isEqualToString:bid])
 		    || ([ident isKindOfClass:[NSString class]] && [ident containsString:bid]);
 		if (!bidMatch) {
+			continue;
+		}
+		/* r115 cross-review: the direct-id loop above skips zombie -default scenes; without
+		 * the same check here the fallback enumeration would hand back that very same
+		 * zombie (and the "fallback" slot keeps it alive too). */
+		if ([ident isKindOfClass:[NSString class]] && [ident containsString:@"-default"] && ff_scene_is_zombie(sc)) {
+			hk_freeform_log(@"findExistingScene(all) skipped zombie -default id=%@", ident);
 			continue;
 		}
 		if ([ident isKindOfClass:[NSString class]] &&
@@ -1528,24 +1586,45 @@ ff_resolve_display_name(NSString *bid)
 - (void)prepareFullscreenHandoff
 {
 	NSString *bid = [_bundleID copy];
+	BOOL wasSecondary = (_createdOwnScene || _hostingController != nil);
 	CGRect restore = _hadOriginalFrame ? _savedOriginalFrame : UIScreen.mainScreen.bounds;
 	[self detachSceneObserver];
 	[self releaseKeyboardFocus];
-	if (_keepAliveAssertion) {
-		@try {
-			SEL invSel = sel_registerName("invalidate");
-			if ([_keepAliveAssertion respondsToSelector:invSel]) {
-				((void (*)(id, SEL))objc_msgSend)(_keepAliveAssertion, invSel);
-			}
-		} @catch (NSException *ex) { (void)ex; }
-		_keepAliveAssertion = nil;
+	__weak HKFreeformSceneSession *me = self;
+	if (wasSecondary) {
+		/* r116: MUST destroy the secondary -freeform scene / hosting controller BEFORE
+		 * openAppViaWorkspace: activates -default. Destroying it 200ms later tore down the
+		 * single-window app's active surface (black screen on the 2nd fullscreen). */
+		[self invalidateBackgrounding:NO];
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.04 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+			[me openAppViaWorkspace:bid];
+		});
+	} else {
+		if (_keepAliveAssertion) {
+			@try {
+				SEL invSel = sel_registerName("invalidate");
+				if ([_keepAliveAssertion respondsToSelector:invSel]) {
+					((void (*)(id, SEL))objc_msgSend)(_keepAliveAssertion, invSel);
+				}
+			} @catch (NSException *ex) { (void)ex; }
+			_keepAliveAssertion = nil;
+		}
+		if (_scene) {
+			[self applySceneFrame:restore.size restoreMode:YES];
+		}
+		if (_presenter) {
+			@try {
+				SEL deactSel = sel_registerName("deactivate");
+				if ([_presenter respondsToSelector:deactSel]) {
+					((void (*)(id, SEL))objc_msgSend)(_presenter, deactSel);
+				}
+			} @catch (NSException *ex) { (void)ex; }
+		}
+		[self openAppViaWorkspace:bid];
 	}
-	if (_scene && !_createdOwnScene) {
-		[self applySceneFrame:restore.size restoreMode:YES];
-	}
-	[self openAppViaWorkspace:bid];
-	hk_freeform_log(@"Prepared fullscreen handoff for %@ (%.0fx%.0f, hc=%d)",
-	    bid, restore.size.width, restore.size.height, [self isSceneHostingFallback] ? 1 : 0);
+	hk_freeform_log(@"Prepared fullscreen handoff for %@ (%.0fx%.0f, hc=%d, sec=%d)",
+	    bid, restore.size.width, restore.size.height,
+	    [self isSceneHostingFallback] ? 1 : 0, wasSecondary ? 1 : 0);
 }
 
 - (void)promoteToFullscreen

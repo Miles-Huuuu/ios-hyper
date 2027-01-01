@@ -60,6 +60,8 @@ ffm_bool(id obj, const char *selName)
 - (void)noteControlCenterPresented:(BOOL)presented;
 - (void)syncControlCenterState;
 - (void)syncCCReconcileTimerNeeded:(BOOL)needed;
+- (void)installSwitcherRegistrationObserver;              /* r116 */
+- (void)registerFloatingAppInSwitcher:(NSString *)bid;    /* r116 */
 @end
 
 @implementation HKFreeformCoordinator {
@@ -343,8 +345,16 @@ ffm_bool(id obj, const char *selName)
 		HKFreeformCoordinator *s = me;
 		if (!s) return;
 		NSArray *apps = s->_prefs[@"fanApps"];
-		NSString *demoBid = ([apps isKindOfClass:[NSArray class]] && apps.count > 0)
-		    ? apps.firstObject : @"com.apple.mobilenotes";
+		/* r115 cross-review: a shortcut slot is a URL prefix, not a bundle ID — skip it
+		 * or the Demo would try to create an FBScene for an illegal identifier. */
+		NSString *demoBid = nil;
+		if ([apps isKindOfClass:[NSArray class]]) {
+			for (id cand in apps) {
+				if ([cand isKindOfClass:[NSString class]] &&
+				    ![(NSString *)cand hasPrefix:HK_FREEFORM_SHORTCUT_PREFIX]) { demoBid = cand; break; }
+			}
+		}
+		if (demoBid == nil) demoBid = @"com.apple.mobilenotes";
 		hk_freeform_log(@"Demo floating window requested -> %@", demoBid);
 		[s->_cornerMgr setPreviewVisible:NO];
 		[s->_winMgr openBundleID:demoBid fromRightCorner:YES];
@@ -411,29 +421,292 @@ ffm_bool(id obj, const char *selName)
 	[self installBannerFreeformHook];
 	[self installControlCenterHook];
 	[self probeSwitcherSelectorsOnce];
+	[self installSwitcherRegistrationObserver];
 	[self startDisplayLayoutMonitorFallback];
 	[self attachWhenSceneReadyAttempt:0];
 }
 
 - (void)probeSwitcherSelectorsOnce
 {
-	const char *classes[] = { "SBFluidSwitcherGestureManager", "SBMainSwitcherControllerCoordinator" };
-	for (size_t ci = 0; ci < 2; ci++) {
+	/* r116: runs on every boot, prints real iOS 27 signatures WITH type encodings
+	 * into the syslog (hk_freeform_probe.m's Phase 0 writes a file only, which is why
+	 * "3b. Switcher" never appeared in the boot log). Instance AND class methods. */
+	static const char *classes[] = {
+		"SBFluidSwitcherGestureManager", "SBMainSwitcherControllerCoordinator",
+		"SBMainWorkspace", "SBRecentAppLayouts", "SBAppLayout", "SBDisplayItem",
+	};
+	for (size_t ci = 0; ci < sizeof(classes) / sizeof(classes[0]); ci++) {
 		Class cls = objc_getClass(classes[ci]);
 		if (!cls) continue;
-		unsigned int cnt = 0, printed = 0;
-		Method *ms = class_copyMethodList(cls, &cnt);
-		if (!ms) continue;
-		NSMutableArray<NSString *> *hits = [NSMutableArray array];
-		for (unsigned int i = 0; i < cnt && printed < 15; i++) {
-			const char *sn = sel_getName(method_getName(ms[i]));
-			if (sn && (strstr(sn, "Gesture") || strstr(sn, "Switcher") || strstr(sn, "Activate") || strstr(sn, "Began"))) {
-				[hits addObject:@(sn)];
+		for (int meta = 0; meta < 2; meta++) {
+			Class scan = meta ? object_getClass((id)cls) : cls;
+			unsigned int cnt = 0, printed = 0;
+			Method *ms = class_copyMethodList(scan, &cnt);
+			if (!ms) continue;
+			NSMutableArray<NSString *> *hits = [NSMutableArray array];
+			for (unsigned int i = 0; i < cnt && printed < 15; i++) {
+				const char *sn = sel_getName(method_getName(ms[i]));
+				if (!sn) continue;
+				NSString *low = [@(sn) lowercaseString];
+				if (![low containsString:@"recent"] && ![low containsString:@"layout"] &&
+				    ![low containsString:@"add"] && ![low containsString:@"insert"] &&
+				    ![low containsString:@"front"] && ![low containsString:@"displayitem"] &&
+				    ![low containsString:@"bundle"] && ![low containsString:@"switcher"]) continue;
+				const char *enc = method_getTypeEncoding(ms[i]);
+				[hits addObject:[NSString stringWithFormat:@"%c%s[%s]",
+				    meta ? '+' : '-', sn, enc ? enc : "?"]];
 				printed++;
 			}
+			free(ms);
+			if (hits.count > 0) {
+				hk_freeform_log(@"switcher-probe-r116: %s %c: %@",
+				    classes[ci], meta ? '+' : '-', [hits componentsJoinedByString:@", "]);
+			}
 		}
-		free(ms);
-		hk_freeform_log(@"switcher probe %s: %@", classes[ci], [hits componentsJoinedByString:@", "]);
+	}
+}
+
+/* ---------- r116: App Switcher (recent app layouts) registration ----------
+ * Root cause of "no card in the background": freeform_scene.m launches floating
+ * apps headlessly with RBSLaunchRequest (see its header lines 6-7 and
+ * -launchHeadlessProcessForBundleID:), so SpringBoard's recent-app-layouts model
+ * never learns the app exists. iOS 27 ships no public header for SBRecentAppLayouts
+ * / SBAppLayout, and this exact path has a documented respring-recursion history
+ * (CHANGELOG.md:669-670, inject_tweaks.c:468,549). Therefore: resolve every class,
+ * selector and signature at runtime, verify argument/return types, guard with
+ * @try/@catch, register once per bundle ID, and no-op (with a diagnostic log) when
+ * anything is uncertain. Never a blind private call. */
+
+/* r116: read-only ivar walk to find a live instance of a target class. */
+static id
+ffm_find_obj_of_class_in_ivars(id owner, Class targetCls)
+{
+	if (!owner || !targetCls) return nil;
+	for (Class c = object_getClass(owner); c && c != [NSObject class]; c = class_getSuperclass(c)) {
+		unsigned int cnt = 0;
+		Ivar *ivs = class_copyIvarList(c, &cnt);
+		if (!ivs) continue;
+		for (unsigned int i = 0; i < cnt; i++) {
+			const char *enc = ivar_getTypeEncoding(ivs[i]);
+			if (!enc || enc[0] != '@') continue;
+			id val = object_getIvar(owner, ivs[i]);
+			if (val && [val isKindOfClass:targetCls]) {
+				free(ivs);
+				return val;
+			}
+		}
+		free(ivs);
+	}
+	return nil;
+}
+
+/* r116: resolve the live SBRecentAppLayouts through SpringBoard's real ownership
+ * chain. SBAppSwitcherModel is gone and SBRecentAppLayouts is not a singleton.
+ * Only read-only property getters / typed @ ivars are touched, never mutators. */
+static id
+ffm_resolve_recent_app_layouts(const char **viaOut)
+{
+	Class recentCls = objc_getClass("SBRecentAppLayouts");
+	static const char *roots[] = {
+		"SBMainSwitcherControllerCoordinator", "SBMainWorkspace", "SBMainSwitcherViewController",
+	};
+	static const char *props[] = { "recentAppLayouts", "_recentAppLayouts", "appSwitcherModel" };
+	static const char *hops[] = {
+		"mainSwitcherControllerCoordinator", "switcherController", "appSwitcherController",
+	};
+	for (size_t ri = 0; ri < 3; ri++) {
+		id root = ffm_shared(roots[ri]);
+		if (!root) continue;
+		for (size_t pi = 0; pi < 3; pi++) {
+			SEL s = sel_registerName(props[pi]);
+			if (![root respondsToSelector:s]) continue;
+			id m = ((id (*)(id, SEL))objc_msgSend)(root, s);
+			if (m && (!recentCls || [m isKindOfClass:recentCls])) {
+				if (viaOut) *viaOut = roots[ri];
+				return m;
+			}
+		}
+		for (size_t hi = 0; hi < 3; hi++) {
+			SEL hs = sel_registerName(hops[hi]);
+			if (![root respondsToSelector:hs]) continue;
+			id sub = ((id (*)(id, SEL))objc_msgSend)(root, hs);
+			if (!sub) continue;
+			SEL rs = sel_registerName("recentAppLayouts");
+			if ([sub respondsToSelector:rs]) {
+				id m = ((id (*)(id, SEL))objc_msgSend)(sub, rs);
+				if (m) { if (viaOut) *viaOut = hops[hi]; return m; }
+			}
+			id iv = recentCls ? ffm_find_obj_of_class_in_ivars(sub, recentCls) : nil;
+			if (iv) { if (viaOut) *viaOut = hops[hi]; return iv; }
+		}
+		id iv = recentCls ? ffm_find_obj_of_class_in_ivars(root, recentCls) : nil;
+		if (iv) { if (viaOut) *viaOut = roots[ri]; return iv; }
+	}
+	id direct = ffm_shared("SBRecentAppLayouts");
+	if (direct) { if (viaOut) *viaOut = "SBRecentAppLayouts"; return direct; }
+	return nil;
+}
+
+static NSMutableSet<NSString *> *ffm_switcher_registered;
+static dispatch_once_t ffm_switcher_once;
+
+- (void)installSwitcherRegistrationObserver
+{
+	__weak HKFreeformCoordinator *me = self;
+	[NSNotificationCenter.defaultCenter addObserverForName:@"HKFreeformWindowOpenedNotification"
+	                                                object:nil
+	                                                 queue:NSOperationQueue.mainQueue
+	                                            usingBlock:^(NSNotification *n) {
+		NSString *bid = [n.userInfo[@"bundleID"] isKindOfClass:[NSString class]] ? n.userInfo[@"bundleID"] : nil;
+		if (bid.length == 0) return;
+		HKFreeformCoordinator *s = me;
+		if (!s) return;
+		/* Let the headless scene settle before touching the switcher model. */
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+			[s registerFloatingAppInSwitcher:bid];
+		});
+	}];
+}
+
+- (void)registerFloatingAppInSwitcher:(NSString *)bid
+{
+	if (bid.length == 0 || ![_prefs[@"registerInSwitcher"] boolValue]) return;
+	dispatch_once(&ffm_switcher_once, ^{ ffm_switcher_registered = [NSMutableSet set]; });
+	@synchronized (ffm_switcher_registered) {
+		if ([ffm_switcher_registered containsObject:bid]) return;
+	}
+
+	/* 1. r116: resolve the LIVE recent-app-layouts model through SpringBoard's
+	 * ownership chain. The old "shared instance of 3 class names" check failed
+	 * 12/12 times on the real device (no shared instance ...) and is now replaced. */
+	const char *via = NULL;
+	id model = ffm_resolve_recent_app_layouts(&via);
+	Class modelCls = model ? object_getClass(model) : NULL;
+	const char *used = via ?: (modelCls ? class_getName(modelCls) : "?");
+	if (!model || !modelCls) {
+		hk_freeform_log(@"switcher-reg: no recent app layouts model, skip (switcher-probe-r116 has signatures)");
+		return;
+	}
+	hk_freeform_log(@"switcher-reg: resolved model %s via %s", class_getName(modelCls), via ?: "?");
+
+	/* 2. r115 cross-review: only an EXACT, known-safe single-object add selector may be
+	 * called. Blind-matching the first "add"/"insert" + "Layout" method can hit
+	 * addRecentAppLayoutsObserver: or an assertion registrar -> SpringBoard respring,
+	 * and @try/@catch cannot stop EXC_BAD_ACCESS / SIGABRT / Swift traps. */
+	static const char *kSafeAddSels[] = {
+		"addAppLayout:", "insertAppLayout:", "addRecentAppLayout:", "addToFront:", /* r116 */
+	};
+	unsigned int cnt = 0;
+	Method *ms = class_copyMethodList(modelCls, &cnt);
+	SEL addSel = NULL;
+	NSMutableArray<NSString *> *cands = [NSMutableArray array];
+	for (unsigned int i = 0; i < cnt; i++) {
+		const char *sn = sel_getName(method_getName(ms[i]));
+		if (!sn) continue;
+		if (strstr(sn, "Layout") || strstr(sn, "layout")) [cands addObject:@(sn)];
+		if (addSel) continue;
+		if (strstr(sn, "Observer") || strstr(sn, "observer") ||
+		    strstr(sn, "Assertion") || strstr(sn, "assertion")) continue;
+		if (method_getNumberOfArguments(ms[i]) != 3) continue;
+		char at[32] = { 0 }, rt[32] = { 0 };
+		method_getArgumentType(ms[i], 2, at, sizeof(at));
+		method_getReturnType(ms[i], rt, sizeof(rt));
+		if (at[0] != '@' || (rt[0] != 'v' && rt[0] != 'B')) continue;
+		BOOL known = NO;
+		for (size_t k = 0; k < sizeof(kSafeAddSels) / sizeof(kSafeAddSels[0]); k++) {
+			if (strcmp(sn, kSafeAddSels[k]) == 0) { known = YES; break; }
+		}
+		if (!known) continue;
+		addSel = method_getName(ms[i]);
+	}
+	free(ms);
+	hk_freeform_log(@"switcher-reg: %s layout-methods=[%@]", used, [cands componentsJoinedByString:@", "]);
+	if (!addSel) {
+		hk_freeform_log(@"switcher-reg: no exact safe add selector, skip (probe log has the full list)");
+		return;
+	}
+
+	/* 3. r115 cross-review: NEVER pass NSString *bid into an arbitrary "Layout" class
+	 * factory (it may expect SBDisplayItem * / NSDictionary * / NSData * -> crash).
+	 * Only the exact bundle-identifier factory is allowed; wait for the Phase 0 / 3b
+	 * probe for the real SBDisplayItem signature before adding anything else. */
+	Class layoutCls = objc_getClass("SBAppLayout");
+	id layout = nil;
+	if (layoutCls) {
+		static const char *kSafeFactory = "appLayoutWithBundleIdentifier:";
+		unsigned int ccnt = 0;
+		Method *cms = class_copyMethodList(object_getClass((id)layoutCls), &ccnt);
+		NSMutableArray<NSString *> *factoryCands = [NSMutableArray array];
+		for (unsigned int i = 0; i < ccnt; i++) {
+			const char *sn = sel_getName(method_getName(cms[i]));
+			if (!sn) continue;
+			if (strstr(sn, "Layout") || strstr(sn, "layout")) {
+				[factoryCands addObject:[NSString stringWithFormat:@"+%s", sn]];
+			}
+			if (layout || strcmp(sn, kSafeFactory) != 0) continue;
+			if (method_getNumberOfArguments(cms[i]) != 3) continue;
+			char rt[32] = { 0 }, at[32] = { 0 };
+			method_getReturnType(cms[i], rt, sizeof(rt));
+			method_getArgumentType(cms[i], 2, at, sizeof(at));
+			if (rt[0] != '@' || at[0] != '@') continue;
+			@try {
+				id made = ((id (*)(id, SEL, id))objc_msgSend)((id)layoutCls, method_getName(cms[i]), bid);
+				if ([made isKindOfClass:layoutCls]) { layout = made; break; }
+			} @catch (NSException *ex) {
+				hk_freeform_log(@"switcher-reg: factory %s threw %@", sn, ex.reason);
+			}
+		}
+		free(cms);
+		hk_freeform_log(@"switcher-reg: SBAppLayout factories=[%@]", [factoryCands componentsJoinedByString:@", "]);
+	}
+	/* r116: if the bundle-identifier factory is absent, try the strictly verified
+	 * SBDisplayItem -> SBAppLayout chain. Every argument/return type must match. */
+	if (!layout && layoutCls) {
+		Class itemCls = objc_getClass("SBDisplayItem");
+		SEL itemSel = sel_registerName("displayItemWithType:bundleIdentifier:uniqueIdentifier:");
+		SEL layoutSel = sel_registerName("appLayoutWithDisplayItem:");
+		Method im = itemCls ? class_getClassMethod(itemCls, itemSel) : NULL;
+		Method lm = class_getClassMethod(layoutCls, layoutSel);
+		if (im && lm && method_getNumberOfArguments(im) == 5 && method_getNumberOfArguments(lm) == 3) {
+			char ia2[32] = { 0 }, ia3[32] = { 0 }, ia4[32] = { 0 }, irt[32] = { 0 };
+			char la2[32] = { 0 }, lrt[32] = { 0 };
+			method_getReturnType(im, irt, sizeof(irt));
+			method_getArgumentType(im, 2, ia2, sizeof(ia2));
+			method_getArgumentType(im, 3, ia3, sizeof(ia3));
+			method_getArgumentType(im, 4, ia4, sizeof(ia4));
+			method_getReturnType(lm, lrt, sizeof(lrt));
+			method_getArgumentType(lm, 2, la2, sizeof(la2));
+			BOOL iok = irt[0] == '@' && (ia2[0] == 'q' || ia2[0] == 'Q' || ia2[0] == 'i' || ia2[0] == 'l') &&
+			           ia3[0] == '@' && ia4[0] == '@';
+			BOOL lok = lrt[0] == '@' && la2[0] == '@';
+			if (iok && lok) {
+				@try {
+					NSString *uid = [NSString stringWithFormat:@"sceneID:%@-default", bid];
+					id item = ((id (*)(id, SEL, NSInteger, id, id))objc_msgSend)((id)itemCls, itemSel, 0, bid, uid);
+					if ([item isKindOfClass:itemCls]) {
+						id made = ((id (*)(id, SEL, id))objc_msgSend)((id)layoutCls, layoutSel, item);
+						if ([made isKindOfClass:layoutCls]) layout = made;
+					}
+				} @catch (NSException *ex) {
+					hk_freeform_log(@"switcher-reg: displayitem chain threw %@", ex.reason);
+				}
+			}
+		}
+		hk_freeform_log(@"switcher-reg: displayitem chain %@ (item=%s layout=%s)",
+		    layout ? @"OK" : @"unavailable", im ? "yes" : "no", lm ? "yes" : "no");
+	}
+	if (!layout) {
+		hk_freeform_log(@"switcher-reg: could not build SBAppLayout for %@, skip (no blind private call)", bid);
+		return;
+	}
+
+	/* 4. One guarded, idempotent registration. */
+	@try {
+		((void (*)(id, SEL, id))objc_msgSend)(model, addSel, layout);
+		@synchronized (ffm_switcher_registered) { [ffm_switcher_registered addObject:bid]; }
+		hk_freeform_log(@"switcher-reg: registered %@ via -[%s %s]", bid, used, sel_getName(addSel));
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"switcher-reg: add threw %@ (leaving unregistered)", ex.reason);
 	}
 }
 
@@ -688,6 +961,21 @@ my_sw_activate(id self, SEL cmd, long long env, long long mode, BOOL animated, i
 {
 	[_cornerMgr setPreviewVisible:NO];
 	hk_freeform_log(@"Corner Fan Dock selected %@ (right=%d)", bundleID, fromRight ? 1 : 0);
+	/* r115: shortcut entries open their URL scheme instead of floating an app. */
+	if ([bundleID hasPrefix:HK_FREEFORM_SHORTCUT_PREFIX]) {
+		NSDictionary *item = hk_freeform_shortcut_items()[bundleID];
+		NSString *raw = item[@"url"];
+		NSURL *u = (raw.length > 0) ? [NSURL URLWithString:raw] : nil;
+		if (!u) {
+			hk_freeform_log(@"Fan Dock shortcut unknown id %@", bundleID);
+			return;
+		}
+		hk_freeform_log(@"Fan Dock shortcut -> %@", raw);
+		[UIApplication.sharedApplication openURL:u options:@{} completionHandler:^(BOOL ok) {
+			hk_freeform_log(@"Fan Dock shortcut openURL result=%d", ok ? 1 : 0);
+		}];
+		return;
+	}
 	[_winMgr openBundleID:bundleID fromRightCorner:fromRight];
 }
 

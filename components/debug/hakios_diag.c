@@ -1173,6 +1173,10 @@ run_gfus_reprobe(FILE *out, uid_t real_uid)
 		const struct gfus_step steps[] = {
 			{ "baseInit (1000/2)",     "cmd 1000 2 0x100" },
 			{ "hwReset (1002/12)",     "cmd 1002 12 0x20" },
+			/* r116 A/B control: back-to-back 1002/12 BEFORE usi. If this still returns
+			 * 0x410 while hwReset-post returns 0, H1 (0xba7758 project name filled by
+			 * usi) is proven; if it returns 0, H2 (0xa97266 cache shadow) wins. */
+			{ "hwReset-repeat (1002/12)", "cmd 1002 12 0x20" },
 			{ "post-reset hw",         "hw" },
 			{ "sdi (1002/0)",          sdi_cmd },
 			{ "getVersion (1010/105)", "cmd 1010 105 0x1f0" },

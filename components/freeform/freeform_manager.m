@@ -253,6 +253,12 @@ ffm_app_icon(NSString *bid)
 - (void)openBundleID:(NSString *)bundleID originType:(HKFFOriginType)origin fromRightCorner:(BOOL)fromRight
 {
 	if (bundleID.length == 0) return;
+	/* r116: tell the coordinator about a newly opened floating app so it can
+	 * register the app in the system recent-app-layouts model (App Switcher card).
+	 * Broadcast here, the single funnel for corner / banner / demo openings. */
+	[NSNotificationCenter.defaultCenter postNotificationName:@"HKFreeformWindowOpenedNotification"
+	                                                  object:nil
+	                                                userInfo:@{ @"bundleID": bundleID }];
 
 	/* Deduplication: reuse existing live window for single-scene iOS apps (purge any closed zombie) */
 	HKFreeformWindowController *existing = _byBundleID[bundleID];
@@ -987,7 +993,14 @@ ffm_app_icon(NSString *bid)
 		return;
 	}
 	CGRect kbEnd = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
-	BOOL vis = (kbEnd.origin.y < scr.height - 10.0) && (kbEnd.size.height > 60.0);
+	/* r116: same transient full-screen host frame filter as freeform_window.m. */
+	if (isfinite(kbEnd.origin.y) && kbEnd.origin.y < 120.0 &&
+	    isfinite(kbEnd.size.height) && kbEnd.size.height >= scr.height * 0.65) {
+		return;
+	}
+	BOOL vis = isfinite(kbEnd.origin.y) && isfinite(kbEnd.size.height) &&
+	    kbEnd.origin.y >= 120.0 && kbEnd.origin.y < scr.height - 10.0 &&
+	    kbEnd.size.height > 60.0 && kbEnd.size.height < scr.height * 0.65;
 	_kbFromNotification = vis;
 	_kbMissTicks = 0;
 	[self broadcastKeyboardTop:(vis ? kbEnd.origin.y : scr.height)];

@@ -63,6 +63,33 @@ probe_scan_methods(NSMutableString *out, const char *clsName, NSArray<NSString *
 		}
 	}
 	free(methods);
+	/* r115 cross-review: class_copyMethodList() only returns instance methods; the
+	 * switcher work needs the "+" factory signatures of SBAppLayout / SBDisplayItem. */
+	unsigned int ccount = 0;
+	Method *cmethods = class_copyMethodList(object_getClass((id)cls), &ccount);
+	NSMutableArray<NSString *> *classHits = [NSMutableArray array];
+	if (cmethods != NULL) {
+		for (unsigned int i = 0; i < ccount; i++) {
+			NSString *name = NSStringFromSelector(method_getName(cmethods[i]));
+			NSString *lower = name.lowercaseString;
+			for (NSString *kw in keywords) {
+				if ([lower containsString:kw]) { [classHits addObject:name]; break; }
+			}
+		}
+		free(cmethods);
+	}
+	if (classHits.count > 0) {
+		[classHits sortUsingSelector:@selector(compare:)];
+		[out appendFormat:@"       matched class methods (+) on %s (%lu total):\n", clsName, (unsigned long)classHits.count];
+		NSUInteger cshown = 0;
+		for (NSString *h in classHits) {
+			if (cshown++ >= limit) {
+				[out appendFormat:@"         ... (+%lu more)\n", (unsigned long)(classHits.count - limit)];
+				break;
+			}
+			[out appendFormat:@"         + %@\n", h];
+		}
+	}
 	if (hits.count == 0) {
 		return;
 	}
@@ -192,6 +219,32 @@ hk_freeform_run_runtime_probe(void)
 		probe_check_class(out, "RBSLaunchRequest",
 		    @[],
 		    @[ @"initWithContext:", @"execute:assertion:error:", @"execute:" ]);
+
+		/* r116: evidence for App Switcher (recent app layouts) registration.
+		 * The runtime registrar resolves these dynamically; this probe records the
+		 * real iOS 27 signatures so the next pass can replace the guarded path
+		 * with an exact, verified call instead of a best-effort one. */
+		[out appendString:@"\n--- 3b. Switcher Recent App Layouts (r116 registration) ---\n"];
+		probe_check_class(out, "SBRecentAppLayouts",
+		    @[ @"sharedInstance", @"sharedInstanceIfExists" ],
+		    @[ @"recentAppLayouts", @"addAppLayout:", @"removeAppLayout:", @"appLayouts" ]);
+		probe_check_class(out, "SBAppLayout",
+		    @[ @"appLayoutWithDisplayItem:", @"appLayoutWithBundleIdentifier:" ],
+		    @[ @"bundleIdentifier", @"displayItems", @"initWithDisplayItem:" ]);
+		probe_check_class(out, "SBDisplayItem",
+		    @[ @"displayItemWithBundleIdentifier:uniqueIdentifier:", @"displayItemWithBundleIdentifier:" ],
+		    @[]);
+		probe_check_class(out, "SBMainSwitcherViewController",
+		    @[ @"sharedInstance", @"sharedInstanceIfExists" ],
+		    @[ @"recentAppLayouts" ]);
+		probe_scan_methods(out, "SBRecentAppLayouts", @[ @"layout", @"add", @"insert", @"remove", @"recent" ], 30);
+		probe_scan_methods(out, "SBAppLayout", @[ @"init", @"layout", @"displayitem", @"bundle" ], 30);
+		probe_scan_methods(out, "SBMainSwitcherViewController", @[ @"recent", @"layout" ], 20);
+		probe_check_class(out, "SBMainSwitcherControllerCoordinator",
+		    @[ @"sharedInstance", @"sharedInstanceIfExists" ],
+		    @[ @"recentAppLayouts", @"mainSwitcherControllerCoordinator" ]);
+		probe_scan_methods(out, "SBMainSwitcherControllerCoordinator", @[ @"recent", @"layout", @"add" ], 25);
+		probe_scan_methods(out, "SBDisplayItem", @[ @"displayitem", @"bundle", @"unique" ], 25);
 
 		[out appendString:@"\n--- 4. RunningBoard Keep-Alive & Keyboard Focus ---\n"];
 		probe_check_class(out, "RBSProcessIdentity",

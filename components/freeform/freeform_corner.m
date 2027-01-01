@@ -492,6 +492,11 @@ ff_build_bezel_arc_path(BOOL right, CGFloat rx, CGFloat ry, CGFloat devR, CGFloa
 	double _fanInnerEndDeg;
 	double _fanOuterStartDeg;
 	double _fanOuterEndDeg;
+	/* r115: third Fan Dock ring (4 + 6 + 8 = 18 slots). */
+	BOOL _fanThreeRows;
+	CGFloat _fanThirdR;
+	double _fanThirdStartDeg;
+	double _fanThirdEndDeg;
 	BOOL _slotsDirty;
 	BOOL _cachedRight;
 	BOOL _cachedIncludeCurrent;
@@ -791,6 +796,8 @@ ff_edge_reader_main(void *arg)
 		NSMutableDictionary<NSString *, UIImage *> *icons = [NSMutableDictionary dictionary];
 		for (NSString *bid in configured) {
 			if (![bid isKindOfClass:[NSString class]] || bid.length == 0) continue;
+			/* r115: shortcut entries have no app icon; use an SF Symbol at layout time. */
+			if ([bid hasPrefix:HK_FREEFORM_SHORTCUT_PREFIX]) continue;
 			UIImage *img = ff_app_icon(bid);
 			if (img) icons[bid] = img;
 		}
@@ -1082,7 +1089,7 @@ ff_edge_reader_main(void *arg)
 	_pullHintLayer.strokeColor = (armed
 	    ? [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.95]
 	    : [UIColor colorWithWhite:1.0 alpha:0.55]).CGColor;
-	_hoverPill.alpha = armed ? 1.0 : 0.65;
+	_hoverPill.alpha = 0.0; /* r115: fan dock hint pill removed per user request */
 }
 
 /* ---------- Flyme Frosted Radial Fan Dock UI ---------- */
@@ -1120,17 +1127,15 @@ ff_edge_reader_main(void *arg)
 		}
 		UIView *root = _fanWin.rootViewController.view;
 		UIControl *bg = [[UIControl alloc] initWithFrame:root.bounds];
-		bg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.26];
+		bg.backgroundColor = [UIColor colorWithWhite:0 alpha:0.18]; /* r116: lighter now that arc blur is gone */
 		bg.alpha = 0.0;
 		[bg addTarget:self action:@selector(backdropTapped) forControlEvents:UIControlEventTouchDown];
 		[root addSubview:bg];
 		_backdrop = bg;
 
-		_arcBlurView = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial]];
-		_arcBlurView.frame = root.bounds;
-		_arcBlurView.userInteractionEnabled = NO;
-		_arcBlurView.alpha = 0.0;
-		[root addSubview:_arcBlurView];
+		/* r116: no arc backdrop blur behind the Fan Dock; keep the ivar as nil so
+		 * the existing alpha assignments below stay harmless no-ops. */
+		_arcBlurView = nil;
 
 		_hoverPill = [self makeHoverPill];
 		_hoverPill.alpha = 0.0;
@@ -1143,13 +1148,18 @@ ff_edge_reader_main(void *arg)
 	CGFloat prefIcon = (CGFloat)[_prefs[@"fanIconSizePt"] integerValue];
 	if (prefIcon < 30.0) prefIcon = 40.0;
 	CGFloat iconSize = MIN(MAX(prefIcon, 32.0), 52.0);
-	CGFloat rInner = MAX(108.0 * u, iconSize * 2.55);
-	CGFloat rOuter = rInner + iconSize + 16.0 * u;
+	/* r116: widen 3-ring radii & radial step so 4+6+8 slots never touch even at 52pt. */
+	CGFloat rInner = MAX(134.0 * u, iconSize * 3.10);
+	CGFloat dr = (iconSize >= 44.0) ? (iconSize + 20.0 * u) : (iconSize + 22.0 * u);
+	CGFloat rOuter = rInner + dr;
+	CGFloat rThird = rOuter + dr;
+	CGFloat curR = MAX(72.0 * u, rInner - iconSize - 16.0 * u);
 	_fanAnchor = anchor;
 	_fanIconSize = iconSize;
 	_fanInnerR = rInner;
 	_fanOuterR = rOuter;
-	_fanCurR = MAX(62.0 * u, rInner - iconSize - 8.0 * u);
+	_fanThirdR = rThird;
+	_fanCurR = curR;
 
 	if (needRebuild) {
 		for (HKFanSlotItem *old in _slots) {
@@ -1171,42 +1181,53 @@ ff_edge_reader_main(void *arg)
 		}
 
 		NSUInteger count = apps.count;
-		/* r94: dual-row staggered Fan Dock when count > 5. */
+		/* r115: 1 row <=5, 2 rows 6..11, 3 rows 12..18 (4 + 6 + 8 = 18). */
 		BOOL twoRows = (count > 5);
+		BOOL threeRows = (count > 11);
 		_fanTwoRows = twoRows;
+		_fanThreeRows = threeRows;
 		_fanInnerStartDeg = 90.0; _fanInnerEndDeg = 0.0;
 		_fanOuterStartDeg = 90.0; _fanOuterEndDeg = 0.0;
-		NSUInteger innerCount = twoRows ? MIN(MAX((NSUInteger)3, count / 2), (NSUInteger)4) : count;
-		NSUInteger outerCount = twoRows ? (count - innerCount) : 0;
+		_fanThirdStartDeg = 90.0; _fanThirdEndDeg = 0.0;
+		NSUInteger ringCnt[3] = { 0, 0, 0 };
+		if (threeRows) {
+			ringCnt[0] = 4;
+			ringCnt[1] = 6;
+			ringCnt[2] = MIN(count - 10, (NSUInteger)8);
+		} else if (twoRows) {
+			ringCnt[0] = MIN(MAX((NSUInteger)3, count / 2), (NSUInteger)4);
+			ringCnt[1] = count - ringCnt[0];
+		} else {
+			ringCnt[0] = count;
+		}
 
-		CGFloat blurR = twoRows ? ((rInner + rOuter) * 0.5) : rInner;
-		CGFloat blurW = twoRows ? ((rOuter - rInner) + iconSize + 24.0 * u) : (iconSize + 26.0 * u);
-		CAShapeLayer *maskArc = [CAShapeLayer layer];
-		maskArc.frame = root.bounds;
-		maskArc.fillColor = UIColor.clearColor.CGColor;
-		maskArc.strokeColor = UIColor.blackColor.CGColor;
-		maskArc.lineWidth = blurW;
-		maskArc.lineCap = kCALineCapRound;
-		CGFloat trackStart = right ? (CGFloat)(M_PI + 0.12) : (CGFloat)(-M_PI_2 + 0.12);
-		CGFloat trackEnd   = right ? (CGFloat)(M_PI * 1.5 - 0.12) : (CGFloat)(-0.12);
-		maskArc.path = [UIBezierPath bezierPathWithArcCenter:anchor radius:blurR startAngle:trackStart endAngle:trackEnd clockwise:YES].CGPath;
-		_arcBlurView.layer.mask = maskArc;
+		/* r116: arc backdrop removed (was CAShapeLayer mask on _arcBlurView). */
+		hk_freeform_log(@"r116-fan-wide-nobg count=%lu r=%.0f/%.0f/%.0f icon=%.0f",
+		    (unsigned long)count, rInner, rOuter, rThird, iconSize);
 
 		for (NSUInteger i = 0; i < count; i++) {
 			NSString *bid = apps[i];
-			BOOL isOuter = (twoRows && i >= innerCount);
-			NSUInteger rowIdx = isOuter ? (i - innerCount) : i;
-			NSUInteger rowCnt = isOuter ? outerCount : innerCount;
-			CGFloat radius = isOuter ? rOuter : rInner;
-			CGFloat span = (rowCnt <= 3) ? 46.0 : (rowCnt <= 4 ? 58.0 : (rowCnt <= 6 ? 68.0 : 74.0));
-			CGFloat startDeg = 46.0 - span * 0.5 + (isOuter ? 2.0 : 0.0);
-			CGFloat endDeg   = 46.0 + span * 0.5 - (isOuter ? 2.0 : 0.0);
-			if (isOuter) {
+			/* r115: generic 3-ring placement; each ring gets a slightly wider arc so the
+			 * staggered fan reads as three clean rows instead of a crowded two-row blob. */
+			NSUInteger ring = 0, rowIdx = i, rowCnt = ringCnt[0];
+			if (rowIdx >= ringCnt[0]) { ring = 1; rowIdx -= ringCnt[0]; rowCnt = ringCnt[1]; }
+			if (ring == 1 && rowIdx >= ringCnt[1]) { ring = 2; rowIdx -= ringCnt[1]; rowCnt = ringCnt[2]; }
+			CGFloat radius = (ring == 0) ? rInner : ((ring == 1) ? rOuter : rThird);
+		/* r115 cross-review: outer rings must NOT narrow the arc (ring*2.0 shrank it by
+		 * 4 deg per ring and made 8 slots physically overlap at 52pt icon size). */
+		/* r116: wider angular span for the enlarged rings. */
+		CGFloat span = (rowCnt <= 3) ? 50.0 : (rowCnt <= 4 ? 66.0 : (rowCnt <= 6 ? 76.0 : 80.0));
+		CGFloat startDeg = 45.5 - span * 0.5;
+		CGFloat endDeg   = 45.5 + span * 0.5;
+			if (ring == 0) {
+				_fanInnerStartDeg = MIN(_fanInnerStartDeg, startDeg);
+				_fanInnerEndDeg = MAX(_fanInnerEndDeg, endDeg);
+			} else if (ring == 1) {
 				_fanOuterStartDeg = MIN(_fanOuterStartDeg, startDeg);
 				_fanOuterEndDeg = MAX(_fanOuterEndDeg, endDeg);
 			} else {
-				_fanInnerStartDeg = MIN(_fanInnerStartDeg, startDeg);
-				_fanInnerEndDeg = MAX(_fanInnerEndDeg, endDeg);
+				_fanThirdStartDeg = MIN(_fanThirdStartDeg, startDeg);
+				_fanThirdEndDeg = MAX(_fanThirdEndDeg, endDeg);
 			}
 			double t = (rowCnt <= 1) ? 0.5 : ((double)rowIdx / (double)(rowCnt - 1));
 			double deg = startDeg + t * (endDeg - startDeg);
@@ -1221,8 +1242,17 @@ ff_edge_reader_main(void *arg)
 			btn.layer.cornerCurve = kCACornerCurveContinuous;
 			btn.clipsToBounds = YES;
 			btn.backgroundColor = ff_dyn_color([UIColor colorWithWhite:0.94 alpha:1], [UIColor colorWithWhite:0.22 alpha:1]);
-			UIImage *ico = _cachedIcons[bid] ?: ff_app_icon(bid);
-			if (ico) {
+			/* r115: a prefixed entry is a URL-scheme shortcut, not a bundle ID. */
+			NSDictionary *sc = [bid hasPrefix:HK_FREEFORM_SHORTCUT_PREFIX]
+			    ? hk_freeform_shortcut_items()[bid] : nil;
+			UIImage *ico = sc ? nil : (_cachedIcons[bid] ?: ff_app_icon(bid));
+			if (sc) {
+				UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
+				    configurationWithPointSize:iconSize * 0.46 weight:UIImageSymbolWeightSemibold];
+				[btn setImage:[UIImage systemImageNamed:(sc[@"symbol"] ?: @"link")
+				    withConfiguration:cfg] forState:UIControlStateNormal];
+				btn.tintColor = UIColor.systemBlueColor;
+			} else if (ico) {
 				_cachedIcons[bid] = ico;
 				[btn setBackgroundImage:ico forState:UIControlStateNormal];
 			} else {
@@ -1232,10 +1262,11 @@ ff_edge_reader_main(void *arg)
 
 			HKFanSlotItem *slot = [HKFanSlotItem new];
 			slot.bundleID = bid;
-			slot.title = names[bid] ?: bid.pathExtension ?: bid;
+			slot.title = sc ? (ff_is_chinese() ? (sc[@"zh"] ?: bid) : (sc[@"en"] ?: bid))
+			                : (names[bid] ?: bid.pathExtension ?: bid);
 			slot.targetCenter = CGPointMake(cx, cy);
 			slot.slotAngleDeg = deg;
-			slot.ringKind = isOuter ? 2 : 1;
+			slot.ringKind = (int)(ring + 1); /* r115: 1 / 2 / 3 */
 			slot.view = btn;
 
 			NSUInteger idx = _slots.count;
@@ -1251,7 +1282,7 @@ ff_edge_reader_main(void *arg)
 
 		if (includeCurrent) {
 			CGFloat curSize = MIN(MAX(iconSize * 0.90, 32.0), 42.0);
-			CGFloat curR = MAX(66.0 * u, rInner - iconSize - 6.0 * u);
+			CGFloat curR = _fanCurR; /* r116: keep polar snap and current-app slot consistent */
 			double rad = 45.0 * (M_PI / 180.0);
 			CGFloat cx = right ? (anchor.x - curR * (CGFloat)cos(rad)) : (anchor.x + curR * (CGFloat)cos(rad));
 			CGFloat cy = anchor.y - curR * (CGFloat)sin(rad);
@@ -1315,7 +1346,7 @@ ff_edge_reader_main(void *arg)
 	[UIView animateWithDuration:0.18 animations:^{
 		self->_backdrop.alpha = 1.0;
 		self->_arcBlurView.alpha = 1.0;
-		self->_hoverPill.alpha = 1.0;
+		self->_hoverPill.alpha = 0.0; /* r115: no fan dock hint pill */
 	}];
 
 	/* Fast staggered radial spring fan-out */
@@ -1352,10 +1383,13 @@ ff_edge_reader_main(void *arg)
 	NSInteger bestIdx = -1;
 	if (inward >= -6.0 && upward >= -6.0 && r >= 42.0 * u) {
 		CGFloat innerMin = _cachedIncludeCurrent ? ((_fanCurR + _fanInnerR) * 0.5) : (42.0 * u);
-		CGFloat innerMax = _fanTwoRows ? ((_fanInnerR + _fanOuterR) * 0.5) : (_fanInnerR + 68.0 * u);
-		CGFloat outerMax = _fanOuterR + 64.0 * u;
+		CGFloat mid12 = (_fanInnerR + _fanOuterR) * 0.5;
+		CGFloat mid23 = (_fanOuterR + _fanThirdR) * 0.5;
+		CGFloat innerMax = _fanTwoRows ? mid12 : (_fanInnerR + 68.0 * u);
+		CGFloat outerMax = _fanThreeRows ? mid23 : (_fanOuterR + 64.0 * u);
+		CGFloat thirdMax = _fanThirdR + 70.0 * u;
 		NSInteger wantRing = -1;
-		CGFloat distCap = MAX(iconSize * 1.45, 58.0);
+		CGFloat distCap = MAX(iconSize * 1.55, 64.0); /* r116: match enlarged ring radii */
 		double aMin = 12.0, aMax = 78.0;
 		if (_cachedIncludeCurrent && r < innerMin) {
 			wantRing = 0;
@@ -1366,15 +1400,21 @@ ff_edge_reader_main(void *arg)
 			aMax = _fanInnerEndDeg + 14.0;
 		} else if (_fanTwoRows && r <= outerMax) {
 			wantRing = 2;
-			distCap = MAX(iconSize * 1.80, 72.0);
+			distCap = MAX(iconSize * 1.80, 62.0);
 			aMin = _fanOuterStartDeg - 14.0;
 			aMax = _fanOuterEndDeg + 14.0;
+		} else if (_fanThreeRows && r <= thirdMax) {
+			/* r115: third ring snap, with a slightly wider cap to avoid cross-ring mis-snap. */
+			wantRing = 3;
+			distCap = MAX(iconSize * 2.0, 76.0 * u);
+			aMin = _fanThirdStartDeg - 14.0;
+			aMax = _fanThirdEndDeg + 14.0;
 		}
 		if (wantRing == 0 && deg >= aMin && deg <= aMax) {
 			for (NSUInteger i = 0; i < _slots.count; i++) {
 				if (_slots[i].ringKind == 0) { bestIdx = (NSInteger)i; break; }
 			}
-		} else if ((wantRing == 1 || wantRing == 2) && deg >= aMin && deg <= aMax) {
+		} else if ((wantRing == 1 || wantRing == 2 || wantRing == 3) && deg >= aMin && deg <= aMax) {
 			double bestAng = 1e9;
 			for (NSUInteger i = 0; i < _slots.count; i++) {
 				HKFanSlotItem *s = _slots[i];

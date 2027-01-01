@@ -48,6 +48,84 @@ hk_ff_icon_badge(NSString *symbolName, UIColor *bgColor)
 	}];
 }
 
+/* r116: Pure-UIKit iOS 27 Liquid Glass cell styling (zero QuartzCore dependency).
+ * UIGlassEffect is iOS 26+; resolve it dynamically so older SDK links stay valid. */
+static UIVisualEffect *
+hk_ff_glass_effect(void)
+{
+	Class glassCls = objc_getClass("UIGlassEffect");
+	if (glassCls != Nil) {
+		@try {
+			SEL styleSel = sel_registerName("effectWithStyle:");
+			if ([glassCls respondsToSelector:styleSel]) {
+				id eff = ((id (*)(Class, SEL, NSInteger))objc_msgSend)(glassCls, styleSel, (NSInteger)0);
+				if ([eff isKindOfClass:[UIVisualEffect class]]) return (UIVisualEffect *)eff;
+			}
+			SEL effSel = sel_registerName("effect");
+			if ([glassCls respondsToSelector:effSel]) {
+				id eff = ((id (*)(Class, SEL))objc_msgSend)(glassCls, effSel);
+				if ([eff isKindOfClass:[UIVisualEffect class]]) return (UIVisualEffect *)eff;
+			}
+		} @catch (NSException *ex) { (void)ex; }
+	}
+	return [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+}
+
+static void
+hk_ff_apply_glass_cell(UITableViewCell *cell)
+{
+	if (!cell) return;
+	cell.backgroundColor = UIColor.clearColor;
+	cell.contentView.backgroundColor = UIColor.clearColor;
+	if (@available(iOS 14.0, *)) {
+		UIBackgroundConfiguration *bg = [UIBackgroundConfiguration listGroupedCellConfiguration];
+		bg.visualEffect = hk_ff_glass_effect();
+		bg.backgroundColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+			return (tc.userInterfaceStyle == UIUserInterfaceStyleDark)
+			    ? [UIColor colorWithWhite:1.0 alpha:0.07]
+			    : [UIColor colorWithWhite:1.0 alpha:0.52];
+		}];
+		bg.strokeColor = [UIColor colorWithDynamicProvider:^UIColor *(UITraitCollection *tc) {
+			return (tc.userInterfaceStyle == UIUserInterfaceStyleDark)
+			    ? [UIColor colorWithWhite:1.0 alpha:0.16]
+			    : [UIColor colorWithWhite:1.0 alpha:0.78];
+		}];
+		bg.strokeWidth = 0.5;
+		cell.backgroundConfiguration = bg;
+	} else {
+		UIVisualEffectView *vev = [[UIVisualEffectView alloc] initWithEffect:hk_ff_glass_effect()];
+		cell.backgroundView = vev;
+	}
+}
+
+/* r116: soft tinted backdrop so glass cells have real depth while scrolling.
+ * Pure UIKit/CoreGraphics drawing, no QuartzCore layer objects. */
+static UIImage *
+hk_ff_glass_backdrop_image(CGSize size, BOOL dark)
+{
+	UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:size];
+	return [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+		(void)ctx;
+		CGContextRef cg = UIGraphicsGetCurrentContext();
+		if (!cg) return;
+		UIColor *top = dark ? [UIColor colorWithRed:0.055 green:0.075 blue:0.13 alpha:1.0]
+		                    : [UIColor colorWithRed:0.90 green:0.94 blue:0.99 alpha:1.0];
+		UIColor *bot = dark ? [UIColor colorWithRed:0.10 green:0.12 blue:0.20 alpha:1.0]
+		                    : [UIColor colorWithRed:0.96 green:0.97 blue:1.00 alpha:1.0];
+		CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+		CGFloat locs[2] = { 0.0, 1.0 };
+		CGColorRef cols[2] = { top.CGColor, bot.CGColor };
+		CFArrayRef arr = CFArrayCreate(NULL, (const void **)cols, 2, &kCFTypeArrayCallBacks);
+		CGGradientRef grad = CGGradientCreateWithColors(cs, arr, locs);
+		if (grad) {
+			CGContextDrawLinearGradient(cg, grad, CGPointMake(0, 0), CGPointMake(0, size.height), 0);
+			CGGradientRelease(grad);
+		}
+		if (arr) CFRelease(arr);
+		if (cs) CGColorSpaceRelease(cs);
+	}];
+}
+
 /* ---------- Refined Vector Illustration Header View ---------- */
 
 @interface HKFreeformHeroView : UIView
@@ -345,16 +423,31 @@ hk_ff_icon_badge(NSString *symbolName, UIColor *bgColor)
 
 - (void)rebuildUnselected
 {
-	NSMutableArray<NSArray<NSString *> *> *list = [NSMutableArray array];
-	for (NSString *bid in _nameByBid) {
-		if (![_selected containsObject:bid]) {
-			[list addObject:@[ _nameByBid[bid], bid ]];
-		}
+	/* r115: built-in URL-scheme shortcuts are add-able slots alongside installed apps.
+	 * Names are refreshed here so they follow a runtime Chinese/English switch. */
+	NSDictionary<NSString *, NSDictionary *> *shortcuts = hk_freeform_shortcut_items();
+	for (NSString *key in shortcuts) {
+		NSDictionary *item = shortcuts[key];
+		_nameByBid[key] = _zh ? (item[@"zh"] ?: key) : (item[@"en"] ?: key);
 	}
-	[list sortUsingComparator:^NSComparisonResult(NSArray<NSString *> *a, NSArray<NSString *> *b) {
+	/* r116: keep the shortcut actions grouped at the top of the add list so they
+	 * are findable among hundreds of installed applications. */
+	NSMutableArray<NSArray<NSString *> *> *scList = [NSMutableArray array];
+	NSMutableArray<NSArray<NSString *> *> *appList = [NSMutableArray array];
+	for (NSString *bid in _nameByBid) {
+		if ([_selected containsObject:bid]) continue;
+		NSArray<NSString *> *row = @[ _nameByBid[bid], bid ];
+		if ([bid hasPrefix:HK_FREEFORM_SHORTCUT_PREFIX]) [scList addObject:row];
+		else [appList addObject:row];
+	}
+	[scList sortUsingComparator:^NSComparisonResult(NSArray<NSString *> *a, NSArray<NSString *> *b) {
 		return [a[0] localizedStandardCompare:b[0]];
 	}];
-	_unselectedApps = list;
+	[appList sortUsingComparator:^NSComparisonResult(NSArray<NSString *> *a, NSArray<NSString *> *b) {
+		return [a[0] localizedStandardCompare:b[0]];
+	}];
+	[scList addObjectsFromArray:appList];
+	_unselectedApps = scList;
 	[self.tableView reloadData];
 }
 
@@ -391,7 +484,7 @@ hk_ff_icon_badge(NSString *symbolName, UIColor *bgColor)
 		    : [NSString stringWithFormat:@"Fan Dock Slots (%lu / %d)",
 		        (unsigned long)_selected.count, HK_FREEFORM_MAX_FAN_APPS];
 	}
-	return _zh ? @"可添加的应用" : @"Available Apps";
+	return _zh ? @"快捷功能与可添加的应用" : @"Shortcuts & Available Apps";
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
@@ -456,15 +549,18 @@ hk_ff_icon_badge(NSString *symbolName, UIColor *bgColor)
 	if (indexPath.section == 0) {
 		bid = _selected[(NSUInteger)indexPath.row];
 		name = _nameByBid[bid] ?: bid.pathExtension ?: bid;
+		NSString *shown = [bid hasPrefix:HK_FREEFORM_SHORTCUT_PREFIX]
+		    ? (hk_freeform_shortcut_items()[bid][@"url"] ?: bid) : bid;
 		cell.detailTextLabel.text = _zh
-		    ? [NSString stringWithFormat:@"槽位 #%ld · %@", (long)(indexPath.row + 1), bid]
-		    : [NSString stringWithFormat:@"Slot #%ld · %@", (long)(indexPath.row + 1), bid];
+		    ? [NSString stringWithFormat:@"槽位 #%ld · %@", (long)(indexPath.row + 1), shown]
+		    : [NSString stringWithFormat:@"Slot #%ld · %@", (long)(indexPath.row + 1), shown];
 		cell.accessoryType = UITableViewCellAccessoryCheckmark;
 	} else {
 		NSArray<NSString *> *entry = _unselectedApps[(NSUInteger)indexPath.row];
 		name = entry[0];
 		bid = entry[1];
-		cell.detailTextLabel.text = bid;
+		cell.detailTextLabel.text = [bid hasPrefix:HK_FREEFORM_SHORTCUT_PREFIX]
+		    ? (hk_freeform_shortcut_items()[bid][@"url"] ?: bid) : bid;
 		cell.accessoryType = UITableViewCellAccessoryNone;
 	}
 	cell.textLabel.text = name;
@@ -472,10 +568,20 @@ hk_ff_icon_badge(NSString *symbolName, UIColor *bgColor)
 	cell.detailTextLabel.textColor = UIColor.secondaryLabelColor;
 	cell.detailTextLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
 
-	SEL iconSel = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
-	cell.imageView.image = [UIImage respondsToSelector:iconSel]
-	    ? ((UIImage *(*)(id, SEL, id, int, CGFloat))objc_msgSend)(UIImage.class, iconSel, bid, 0, UIScreen.mainScreen.scale)
-	    : nil;
+	cell.imageView.tintColor = nil;
+	if ([bid hasPrefix:HK_FREEFORM_SHORTCUT_PREFIX]) {
+		NSDictionary *sc = hk_freeform_shortcut_items()[bid];
+		UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration
+		    configurationWithPointSize:20.0 weight:UIImageSymbolWeightSemibold];
+		cell.imageView.image = [UIImage systemImageNamed:(sc[@"symbol"] ?: @"link") withConfiguration:cfg];
+		cell.imageView.tintColor = UIColor.systemBlueColor;
+	} else {
+		SEL iconSel = sel_registerName("_applicationIconImageForBundleIdentifier:format:scale:");
+		cell.imageView.image = [UIImage respondsToSelector:iconSel]
+		    ? ((UIImage *(*)(id, SEL, id, int, CGFloat))objc_msgSend)(UIImage.class, iconSel, bid, 0, UIScreen.mainScreen.scale)
+		    : nil;
+	}
+	hk_ff_apply_glass_cell(cell); /* r116: iOS 27 glass cell */
 	return cell;
 }
 
@@ -542,7 +648,7 @@ typedef NS_ENUM(NSInteger, HKFFWinRow) {
 	HKFFWinAvoidLandscape,
 	HKFFWinHaptics,
 	HKFFWinMultiMode,
-	HKFFWinCount
+	HKFFWinCount /* r116: switcher registration is now hidden & always on */
 };
 
 @implementation HKFreeformPrefsController {
@@ -565,9 +671,15 @@ typedef NS_ENUM(NSInteger, HKFFWinRow) {
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
-	/* Opaque grouped background for smooth interactive swipe-back pops. */
+	/* r116: keep an opaque view background for smooth swipe-back pops, but make the
+	 * table itself transparent over a soft tinted gradient so glass cells read through. */
 	self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
-	self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
+	self.tableView.backgroundColor = UIColor.clearColor;
+	BOOL dark = (self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark);
+	UIImageView *bd = [[UIImageView alloc] initWithImage:hk_ff_glass_backdrop_image(UIScreen.mainScreen.bounds.size, dark)];
+	bd.contentMode = UIViewContentModeScaleToFill;
+	self.tableView.backgroundView = bd;
+	self.tableView.accessibilityIdentifier = @"r116-glass-prefs";
 	self.tableView.separatorInset = UIEdgeInsetsMake(0, 56, 0, 0);
 	if (@available(iOS 15.0, *)) {
 		self.tableView.sectionHeaderTopPadding = 12.0;
@@ -637,6 +749,12 @@ typedef NS_ENUM(NSInteger, HKFFWinRow) {
 	if ([key isEqualToString:@"defaultScale"] || [key isEqualToString:@"contentAspectMode"]) {
 		unlink(HK_FREEFORM_STATE_PATH.UTF8String);
 	}
+	/* r115: grey out every row below the master switch as soon as it is turned off.
+	 * Section 0 is deliberately not reloaded so the switch animation is not interrupted. */
+	if ([key isEqualToString:@"enabled"] && HKFFSecCount > 1) {
+		[self.tableView reloadSections:[NSIndexSet indexSetWithIndexesInRange:NSMakeRange(1, HKFFSecCount - 1)]
+		             withRowAnimation:UITableViewRowAnimationNone];
+	}
 	notify_post(HK_FREEFORM_NOTIFY_RELOAD);
 }
 
@@ -689,14 +807,11 @@ typedef NS_ENUM(NSInteger, HKFFWinRow) {
 	}
 }
 
+/* r115: the explanatory footer under the master switch was removed per user request. */
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section
 {
 	(void)tableView;
-	if (section == HKFFSecMaster) {
-		return _zh
-		    ? @"从屏幕底角斜向内滑呼出扇形快捷菜单或将当前应用切换为自由小窗。"
-		    : @"Swipe inward from a bottom corner to open the Fan Dock or float the current app.";
-	}
+	(void)section;
 	return nil;
 }
 
@@ -826,6 +941,7 @@ typedef NS_ENUM(NSInteger, HKFFWinRow) {
 		[row.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:8.0],
 		[row.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-8.0],
 	]];
+	hk_ff_apply_glass_cell(cell); /* r116: iOS 27 glass cell */
 	return cell;
 }
 
@@ -868,6 +984,7 @@ typedef NS_ENUM(NSInteger, HKFFWinRow) {
 		[stack.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-10.0],
 		[seg.heightAnchor constraintEqualToConstant:32.0],
 	]];
+	hk_ff_apply_glass_cell(cell); /* r116: iOS 27 glass cell */
 	return cell;
 }
 
@@ -1034,9 +1151,32 @@ typedef NS_ENUM(NSInteger, HKFFWinRow) {
 	return [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
 }
 
+/* r115: master switch OFF -> every setting row below is dimmed and non-interactive.
+ * Walk the subview tree so both accessoryView switches and nested segmented controls are covered,
+ * without depending on QuartzCore (make check requires tweak_prefs.m to build without it). */
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)indexPath
+{
+	(void)tableView;
+	if (indexPath.section == HKFFSecMaster) return;
+	BOOL on = [_prefs[@"enabled"] boolValue];
+	cell.userInteractionEnabled = on;
+	cell.contentView.alpha = on ? 1.0 : 0.42;
+	if (!on) cell.selectionStyle = UITableViewCellSelectionStyleNone;
+	NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:cell.contentView];
+	if (cell.accessoryView) [stack addObject:cell.accessoryView];
+	while (stack.count > 0) {
+		UIView *v = stack.lastObject;
+		[stack removeLastObject];
+		if ([v isKindOfClass:[UISwitch class]]) ((UISwitch *)v).enabled = on;
+		else if ([v isKindOfClass:[UISegmentedControl class]]) ((UISegmentedControl *)v).enabled = on;
+		[stack addObjectsFromArray:v.subviews];
+	}
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath
 {
 	[tableView deselectRowAtIndexPath:indexPath animated:YES];
+	if (indexPath.section != HKFFSecMaster && ![_prefs[@"enabled"] boolValue]) return;
 	if (indexPath.section == HKFFSecTrigger && indexPath.row == HKFFTrigFanApps) {
 		__weak HKFreeformPrefsController *me = self;
 		HKFreeformAppsController *vc = [[HKFreeformAppsController alloc] initWithChinese:_zh onChange:^{
