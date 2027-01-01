@@ -415,8 +415,9 @@ ffm_app_icon(NSString *bid)
 	}
 
 	/* Single shared outside-tap backdrop strictly below all Normal windows */
+	NSInteger outsideMode = [_prefs[@"tapOutsideMode"] integerValue];
 	BOOL wantBackdrop = (!_systemLockedOrBlank && !_ccHidden && !_landscapeHidden &&
-	    normals.count > 0 && [_prefs[@"tapOutsideCloses"] boolValue]);
+	    normals.count > 0 && outsideMode != HKFreeformTapOutsideIgnore);
 	if (wantBackdrop) {
 		UIWindowScene *scene = [self.delegate freeformActiveWindowScene];
 		if (!_backdropWin && scene) {
@@ -486,9 +487,20 @@ ffm_app_icon(NSString *bid)
 		if (_backdropWin) _backdropWin.hidden = YES;
 		return;
 	}
-	hk_freeform_log(@"shared backdrop tap -> dismiss %@", target.activeBundleID ?: @"?");
-	[self.delegate freeformFireHapticSelection:NO];
-	[target dismissAnimated:YES];
+	NSInteger outsideMode = [_prefs[@"tapOutsideMode"] integerValue];
+	if (outsideMode == HKFreeformTapOutsideHang) {
+		hk_freeform_log(@"shared backdrop tap -> hang %@", target.activeBundleID ?: @"?");
+		[self.delegate freeformFireHapticSelection:NO];
+		[target enterHangingOnRight:target.dockOnRight atYRatio:target.hangYRatio];
+		[self refreshAll];
+		return;
+	}
+	if (outsideMode == HKFreeformTapOutsideClose) {
+		hk_freeform_log(@"shared backdrop tap -> dismiss %@", target.activeBundleID ?: @"?");
+		[self.delegate freeformFireHapticSelection:NO];
+		[target dismissAnimated:YES];
+		return;
+	}
 }
 
 /* ---------- Thermal & Memory Budgets ---------- */

@@ -451,6 +451,9 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 - (void)viewDidLoad
 {
 	[super viewDidLoad];
+	/* r106: ensure opaque grouped background during SwiftUI interactive swipe-back pops. */
+	self.view.backgroundColor = UIColor.systemGroupedBackgroundColor;
+	self.tableView.backgroundColor = UIColor.systemGroupedBackgroundColor;
 	HKFreeformHeroView *hero = [[HKFreeformHeroView alloc] initWithChinese:_zh];
 	self.tableView.tableHeaderView = hero;
 	NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -510,6 +513,9 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 - (void)setPref:(NSString *)key value:(id)val
 {
 	_prefs[key] = val;
+	if ([key isEqualToString:@"tapOutsideMode"]) {
+		_prefs[@"tapOutsideCloses"] = @([val integerValue] != HKFreeformTapOutsideIgnore);
+	}
 	[_prefs writeToFile:HK_FREEFORM_PREFS_PATH atomically:YES];
 	/* H2: changing the scale/aspect preset invalidates the saved card geometry so the new formula applies */
 	if ([key isEqualToString:@"defaultScale"] || [key isEqualToString:@"contentAspectMode"]) {
@@ -531,8 +537,8 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 	}
 	if (indexPath.section == HKFFSecWindow) {
 		return indexPath.row == HKFFWinScale || indexPath.row == HKFFWinAspect ||
-		       indexPath.row == HKFFWinHomeBarMode || indexPath.row == HKFFWinHaptics ||
-		       indexPath.row == HKFFWinMultiMode;
+		       indexPath.row == HKFFWinHomeBarMode || indexPath.row == HKFFWinTapOutside ||
+		       indexPath.row == HKFFWinHaptics || indexPath.row == HKFFWinMultiMode;
 	}
 	return NO;
 }
@@ -763,7 +769,8 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			return [self segCellWithTitle:_zh ? @"扇形图标大小" : @"Fan Icon Size" seg:seg];
 		}
 		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinScale) {
-			HKFFPrefSeg *seg = [self makeSegWithItems:@[ @"70%", @"85%", @"90%" ]
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[
+				_zh ? @"小" : @"Small", _zh ? @"中" : @"Medium", _zh ? @"大" : @"Large" ]
 			                                   values:@[ @(HKFreeformScaleCompact), @(HKFreeformScaleStandard), @(HKFreeformScaleLarge) ]
 			                                      key:@"defaultScale"
 			                                  current:[_prefs[@"defaultScale"] integerValue]];
@@ -783,6 +790,14 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 			                                      key:@"homeBarInterruptMode"
 			                                  current:[_prefs[@"homeBarInterruptMode"] integerValue]];
 			return [self segCellWithTitle:_zh ? @"系统小白条上滑打断小窗" : @"Home Bar Interrupts Window" seg:seg];
+		}
+		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinTapOutside) {
+			HKFFPrefSeg *seg = [self makeSegWithItems:@[
+				_zh ? @"关闭" : @"Close", _zh ? @"挂起" : @"Hang", _zh ? @"无操作" : @"None" ]
+			                                   values:@[ @(HKFreeformTapOutsideClose), @(HKFreeformTapOutsideHang), @(HKFreeformTapOutsideIgnore) ]
+			                                      key:@"tapOutsideMode"
+			                                  current:[_prefs[@"tapOutsideMode"] integerValue]];
+			return [self segCellWithTitle:_zh ? @"点击小窗外空白处" : @"Tap Outside Window" seg:seg];
 		}
 		if (indexPath.section == HKFFSecWindow && indexPath.row == HKFFWinHaptics) {
 			HKFFPrefSeg *seg = [self makeSegWithItems:@[
@@ -845,10 +860,6 @@ typedef NS_ENUM(NSInteger, HKFFDiagRow) {
 		case HKFFWinEdgeDock:
 			cell.textLabel.text = _zh ? @"允许贴边迷你挂起" : @"Edge Mini-Dock";
 			cell.accessoryView = [self makeSwitchForKey:@"edgeDockEnabled"];
-			break;
-		case HKFFWinTapOutside:
-			cell.textLabel.text = _zh ? @"点击小窗外空白处关闭" : @"Tap Outside to Close";
-			cell.accessoryView = [self makeSwitchForKey:@"tapOutsideCloses"];
 			break;
 		case HKFFWinAvoidLandscape:
 			cell.textLabel.text = _zh ? @"横屏防误触" : @"Suppress In Landscape";

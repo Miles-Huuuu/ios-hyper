@@ -475,6 +475,11 @@ ffm_bool(id obj, const char *selName)
 				[s syncControlCenterState];
 				NSString *prev = s->_lastLayoutFrontBid;
 				s->_lastLayoutFrontBid = topBid;
+				if (topBid != nil && ![topBid isEqualToString:prev]) {
+					[NSNotificationCenter.defaultCenter postNotificationName:@"HKFreeformFrontmostChangedNotification"
+					                                                  object:nil
+					                                                userInfo:@{ @"bundleID": topBid }];
+				}
 				if (sawSwitcher || (prev != nil && topBid == nil)) {
 					[s handleSystemHomeBarInterrupt];
 				}
@@ -572,14 +577,50 @@ my_sw_activate(id self, SEL cmd, long long env, long long mode, BOOL animated, i
 
 - (void)returnMainWorkspaceToHome
 {
+	/* r106: on iOS 27 Home-bar-only devices, clickedMenuButton alone may not dismiss the foreground app scene
+	 * (leaving a black app backdrop behind the floating window). Try SBMainWorkspace + SBHomeScreenEntity first. */
+	@try {
+		id ws = ffm_shared("SBMainWorkspace");
+		Class homeEntCls = objc_getClass("SBHomeScreenEntity");
+		SEL entSel = sel_registerName("entity");
+		SEL txSel = sel_registerName("requestTransitionWithOptions:builder:");
+		if (ws && homeEntCls && [homeEntCls respondsToSelector:entSel] && [ws respondsToSelector:txSel]) {
+			id homeEnt = ((id (*)(id, SEL))objc_msgSend)(homeEntCls, entSel);
+			if (homeEnt) {
+				void (^builder)(id) = ^(id req) {
+					SEL setReason = sel_registerName("setEventLabel:");
+					if ([req respondsToSelector:setReason]) {
+						((void (*)(id, SEL, id))objc_msgSend)(req, setReason, @"HyperIOS-FreeformReturnHome");
+					}
+					SEL modApp = sel_registerName("modifyApplicationContext:");
+					if ([req respondsToSelector:modApp]) {
+						void (^ctxBlk)(id) = ^(id ctx) {
+							SEL setEnt = sel_registerName("setActivatingEntity:");
+							if ([ctx respondsToSelector:setEnt]) {
+								((void (*)(id, SEL, id))objc_msgSend)(ctx, setEnt, homeEnt);
+							}
+						};
+						((void (*)(id, SEL, id))objc_msgSend)(req, modApp, ctxBlk);
+					}
+				};
+				((void (*)(id, SEL, NSUInteger, id))objc_msgSend)(ws, txSel, 0, builder);
+				hk_freeform_log(@"returnMainWorkspaceToHome: SBMainWorkspace SBHomeScreenEntity transition requested");
+				return;
+			}
+		}
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"returnMainWorkspaceToHome workspace exception: %@", ex.reason);
+	}
 	@try {
 		id uic = ffm_shared("SBUIController");
-		SEL menuSel = sel_registerName("clickedMenuButton");
 		SEL homeSel = sel_registerName("handleHomeButtonSinglePressUp");
-		if (uic && [uic respondsToSelector:menuSel]) {
-			((void (*)(id, SEL))objc_msgSend)(uic, menuSel);
-		} else if (uic && [uic respondsToSelector:homeSel]) {
+		SEL menuSel = sel_registerName("clickedMenuButton");
+		if (uic && [uic respondsToSelector:homeSel]) {
 			((void (*)(id, SEL))objc_msgSend)(uic, homeSel);
+			hk_freeform_log(@"returnMainWorkspaceToHome: SBUIController handleHomeButtonSinglePressUp");
+		} else if (uic && [uic respondsToSelector:menuSel]) {
+			((void (*)(id, SEL))objc_msgSend)(uic, menuSel);
+			hk_freeform_log(@"returnMainWorkspaceToHome: SBUIController clickedMenuButton");
 		}
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"returnMainWorkspaceToHome exception: %@", ex.reason);
@@ -617,6 +658,27 @@ my_sw_activate(id self, SEL cmd, long long env, long long mode, BOOL animated, i
 	[_winMgr openBundleID:bundleID fromRightCorner:fromRight];
 }
 
+- (void)openCurrentAppAfterHomeReady:(NSString *)bid fromRight:(BOOL)fromRight attempt:(int)attempt
+{
+	/* r106: wait for Home Screen (_lastLayoutFrontBid == nil) before opening the floating window
+	 * so desktop wallpaper/icons appear cleanly behind it instead of a black app container. */
+	BOOL homeReady = (_lastLayoutFrontBid == nil || [_lastLayoutFrontBid isEqualToString:@"com.apple.springboard"]);
+	if ((attempt >= 3 && homeReady) || attempt >= 9) {
+		hk_freeform_log(@"Current-app float opening %@ (homeReady=%d attempt=%d)", bid, homeReady ? 1 : 0, attempt);
+		[_winMgr openBundleID:bid fromRightCorner:fromRight];
+		__weak HKFreeformCoordinator *me = self;
+		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+			HKFreeformCoordinator *s2 = me;
+			if (s2) [s2->_winMgr reassertNormalForegroundForBundleID:bid];
+		});
+		return;
+	}
+	__weak HKFreeformCoordinator *me = self;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		[me openCurrentAppAfterHomeReady:bid fromRight:fromRight attempt:attempt + 1];
+	});
+}
+
 - (void)freeformCornerDidRequestFloatCurrentAppFromRightCorner:(BOOL)fromRight
 {
 	/* r100: use the bundleID snapshotted at ffedge BEGIN (before Fan Dock appeared),
@@ -633,19 +695,9 @@ my_sw_activate(id self, SEL cmd, long long env, long long mode, BOOL animated, i
 		return;
 	}
 	hk_freeform_log(@"Floating current foreground app (Home-first): %@", bid);
-	_suppressHomeInterruptUntil = CFAbsoluteTimeGetCurrent() + 0.65;
+	_suppressHomeInterruptUntil = CFAbsoluteTimeGetCurrent() + 1.10;
 	[self returnMainWorkspaceToHome];
-
-	__weak HKFreeformCoordinator *me = self;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.22 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-		HKFreeformCoordinator *s = me;
-		if (!s) return;
-		[s->_winMgr openBundleID:bid fromRightCorner:fromRight];
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-			HKFreeformCoordinator *s2 = me;
-			if (s2) [s2->_winMgr reassertNormalForegroundForBundleID:bid];
-		});
-	});
+	[self openCurrentAppAfterHomeReady:bid fromRight:fromRight attempt:0];
 }
 
 - (void)freeformCornerDidDetectHomeBarSwipe

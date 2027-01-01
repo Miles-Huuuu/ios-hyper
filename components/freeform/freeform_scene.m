@@ -125,9 +125,11 @@ ff_resolve_display_name(NSString *bid)
 	id _scene;
 	id _presenter;
 	id _hostingController;
+	UIViewController *_hostedVC;
 	id _keepAliveAssertion;
 	id _launchAssertion;
 	id _kbDeferRule;
+	id _sbFocusAssertion;
 	CGRect _savedOriginalFrame;
 	UIEdgeInsets _savedOriginalSafeArea;
 	BOOL _hadOriginalFrame;
@@ -462,19 +464,19 @@ ff_resolve_display_name(NSString *bid)
 			return nil;
 		}
 		Class coordCls = objc_getClass("SBSceneManagerCoordinator");
-		id coord = ff_msg0(coordCls, "sharedInstance");
+		id coord = ff_msg0(coordCls, "sharedInstanceIfExists") ?: ff_msg0(coordCls, "sharedInstance");
 		id sceneMgr = ff_msg0(coord, "mainDisplaySceneManager");
 		if (!sceneMgr && coord && display) {
 			sceneMgr = ff_msg1(coord, "sceneManagerForDisplayIdentity:", display);
 		}
 		if (!sceneMgr) {
 			Class mdCls = objc_getClass("SBMainDisplaySceneManager");
-			sceneMgr = ff_msg0(mdCls, "sharedInstance");
+			sceneMgr = ff_msg0(mdCls, "sharedInstanceIfExists") ?: ff_msg0(mdCls, "sharedInstance");
 		}
 		if (!sceneMgr) {
 			Class wsCls = objc_getClass("SBMainWorkspace");
-			id ws = ff_msg0(wsCls, "sharedInstance");
-			sceneMgr = ff_msg0(ws, "sceneManager");
+			id ws = ff_msg0(wsCls, "sharedInstanceIfExists") ?: ff_msg0(wsCls, "sharedInstance");
+			sceneMgr = ff_msg0(ws, "mainDisplaySceneManager") ?: ff_msg0(ws, "sceneManager");
 		}
 		if (!sceneMgr) {
 			sceneMgr = ff_msg0(coordCls, "mainDisplaySceneManager");
@@ -698,10 +700,15 @@ ff_resolve_display_name(NSString *bid)
 		if (![attrCls respondsToSelector:attrSel]) return;
 
 		NSArray<NSArray<NSString *> *> *candidates = @[
-			@[ @"com.apple.frontboard", @"Workspace-ForegroundActive" ],
-			@[ @"com.apple.common", @"FinishTaskUninterruptable" ],
+			@[ @"com.apple.frontboard", @"Visibility" ],
+			@[ @"com.apple.frontboard", @"Workspace-Foreground" ],
+			@[ @"com.apple.common", @"Basic" ],
+			@[ @"com.apple.runningboard", @"Active" ],
 		];
+		static NSMutableSet<NSString *> *sFailedPairs;
+		if (!sFailedPairs) sFailedPairs = [NSMutableSet set];
 		for (NSArray<NSString *> *pair in candidates) {
+			NSString *key = [NSString stringWithFormat:@"%@/%@", pair[0], pair[1]];
 			id attr = ((id (*)(id, SEL, id, id))objc_msgSend)(attrCls, attrSel, pair[0], pair[1]);
 			if (!attr) continue;
 			id assertion = [assertCls alloc];
@@ -715,10 +722,13 @@ ff_resolve_display_name(NSString *bid)
 			    ((BOOL (*)(id, SEL, NSError **))objc_msgSend)(assertion, acqSel, &err);
 			if (ok) {
 				_keepAliveAssertion = assertion;
-				hk_freeform_log(@"RBSAssertion acquired (%@/%@) for %@", pair[0], pair[1], _bundleID);
+				hk_freeform_log(@"RBSAssertion acquired (%@) for %@", key, _bundleID);
 				return;
 			}
-			hk_freeform_log(@"RBSAssertion %@/%@ failed: %@", pair[0], pair[1], err.localizedDescription ?: @"unknown");
+			if (![sFailedPairs containsObject:key]) {
+				[sFailedPairs addObject:key];
+				hk_freeform_log(@"RBSAssertion %@ failed: %@ (%ld)", key, err.domain ?: @"?", (long)err.code);
+			}
 		}
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"RBSAssertion exception: %@", ex.reason);
@@ -852,11 +862,22 @@ ff_resolve_display_name(NSString *bid)
 		v.frame = CGRectMake(0, 0, logicalSize.width, logicalSize.height);
 		_targetLogicalSize = logicalSize;
 		_hostingController = hc;
+		_hostedVC = svc;
 		_presentationView = v;
 		_isHostingLiveScene = YES;
 		_statusText = @"Live _UISceneHostingController";
-		hk_freeform_log(@"uishost: bound _UISceneHostingController for %@ (%.0fx%.0f)",
-		    bid, logicalSize.width, logicalSize.height);
+		/* r106: activate _UISceneHostingController immediately so it creates & foregrounds its hosted scene. */
+		SEL actSel = sel_registerName("setActivationState:");
+		if ([hc respondsToSelector:actSel]) {
+			((void (*)(id, SEL, NSInteger))objc_msgSend)(hc, actSel, 2);
+		}
+		SEL actSel2 = sel_registerName("activate");
+		if ([hc respondsToSelector:actSel2]) {
+			((void (*)(id, SEL))objc_msgSend)(hc, actSel2);
+		}
+		hk_freeform_log(@"uishost: bound _UISceneHostingController for %@ (%.0fx%.0f, scene=%s)",
+		    bid, logicalSize.width, logicalSize.height,
+		    [self effectiveScene] ? object_getClassName([self effectiveScene]) : "nil");
 		return YES;
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"uishost exception for %@: %@", bid, ex.reason);
@@ -947,14 +968,182 @@ ff_resolve_display_name(NSString *bid)
 	});
 }
 
+- (UIViewController *)hostedViewController
+{
+	return _hostedVC;
+}
+
+- (BOOL)isSceneHostingFallback
+{
+	return (_hostingController != nil && _scene == nil);
+}
+
+- (void)dumpHostingControllerOnce:(id)hc
+{
+	static BOOL sDumped;
+	if (sDumped || !hc) return;
+	sDumped = YES;
+	Class cls = [hc class];
+	unsigned int mc = 0;
+	Method *ms = class_copyMethodList(cls, &mc);
+	NSMutableArray<NSString *> *mHits = [NSMutableArray array];
+	for (unsigned int i = 0; i < mc && mHits.count < 24; i++) {
+		const char *sn = sel_getName(method_getName(ms[i]));
+		if (sn && (strcasestr(sn, "scene") || strcasestr(sn, "host") || strcasestr(sn, "activ") ||
+		           strcasestr(sn, "focus") || strcasestr(sn, "keyb") || strcasestr(sn, "client"))) {
+			[mHits addObject:@(sn)];
+		}
+	}
+	free(ms);
+	unsigned int ic = 0;
+	Ivar *ivs = class_copyIvarList(cls, &ic);
+	NSMutableArray<NSString *> *iHits = [NSMutableArray array];
+	for (unsigned int i = 0; i < ic && iHits.count < 16; i++) {
+		const char *in = ivar_getName(ivs[i]);
+		if (in && (strcasestr(in, "scene") || strcasestr(in, "host") || strcasestr(in, "client") || strcasestr(in, "ctrl"))) {
+			[iHits addObject:@(in)];
+		}
+	}
+	free(ivs);
+	hk_freeform_log(@"uishost probe %s methods: %@", class_getName(cls), [mHits componentsJoinedByString:@", "]);
+	hk_freeform_log(@"uishost probe %s ivars: %@", class_getName(cls), [iHits componentsJoinedByString:@", "]);
+}
+
+- (void)probeKeyboardFocusClassesOnce
+{
+	static BOOL sProbed;
+	if (sProbed) return;
+	sProbed = YES;
+	const char *classes[] = { "SBKeyboardFocusCoordinator", "SBWorkspaceKeyboardFocusController", "_UIKeyboardArbiter" };
+	for (size_t ci = 0; ci < sizeof(classes) / sizeof(classes[0]); ci++) {
+		Class cls = objc_getClass(classes[ci]);
+		if (!cls) continue;
+		unsigned int mc = 0;
+		Method *ms = class_copyMethodList(cls, &mc);
+		NSMutableArray<NSString *> *hits = [NSMutableArray array];
+		for (unsigned int i = 0; i < mc && hits.count < 18; i++) {
+			const char *sn = sel_getName(method_getName(ms[i]));
+			if (sn && (strcasestr(sn, "focus") || strcasestr(sn, "scene") || strcasestr(sn, "arbitr") || strcasestr(sn, "lock"))) {
+				[hits addObject:@(sn)];
+			}
+		}
+		free(ms);
+		hk_freeform_log(@"kbfocus probe %s: %@", classes[ci], [hits componentsJoinedByString:@", "]);
+	}
+}
+
 - (id)effectiveScene
 {
 	if (_scene) return _scene;
 	if (_hostingController) {
-		id hcScene = ff_msg0(_hostingController, "scene");
-		if (hcScene) return hcScene;
+		for (NSString *selName in @[ @"scene", @"hostedScene", @"_scene", @"_hostedScene", @"_clientScene" ]) {
+			id sc = ff_msg0(_hostingController, selName.UTF8String);
+			if (sc && [sc respondsToSelector:sel_registerName("identityToken")]) {
+				return sc;
+			}
+		}
+		for (NSString *ivarKey in @[ @"_scene", @"_hostedScene", @"_sceneHostingController", @"_clientScene" ]) {
+			@try {
+				id v = [_hostingController valueForKey:ivarKey];
+				if (v && [v respondsToSelector:sel_registerName("identityToken")]) {
+					return v;
+				}
+				if (v && [v respondsToSelector:sel_registerName("scene")]) {
+					id nested = ff_msg0(v, "scene");
+					if (nested && [nested respondsToSelector:sel_registerName("identityToken")]) {
+						return nested;
+					}
+				}
+			} @catch (NSException *ex) { (void)ex; }
+		}
+		if (_hostedVC) {
+			@try {
+				id v = ff_msg0(_hostedVC, "scene") ?: [_hostedVC valueForKey:@"_scene"];
+				if (v && [v respondsToSelector:sel_registerName("identityToken")]) {
+					return v;
+				}
+			} @catch (NSException *ex) { (void)ex; }
+		}
+		/* Last resort: find matching scene in FBSceneManager created by _UISceneHostingController */
+		id found = [self findExistingSceneForBundleID:_bundleID];
+		if (found) return found;
 	}
 	return nil;
+}
+
+- (pid_t)resolveTargetPidForScene:(id)targetScene
+{
+	if (targetScene) {
+		id proc = ff_msg0(targetScene, "clientProcess");
+		SEL pidSel = sel_registerName("pid");
+		if (proc && [proc respondsToSelector:pidSel]) {
+			pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(proc, pidSel);
+			if (pid > 0) return pid;
+		}
+	}
+	@try {
+		Class pmCls = objc_getClass("FBProcessManager");
+		id pm = ff_msg0(pmCls, "sharedInstance");
+		NSArray *procs = ff_msg1(pm, "applicationProcessesForBundleIdentifier:", _bundleID)
+		    ?: ff_msg1(pm, "processesForBundleIdentifier:", _bundleID);
+		if ([procs isKindOfClass:[NSArray class]]) {
+			for (id p in procs) {
+				SEL pidSel = sel_registerName("pid");
+				if ([p respondsToSelector:pidSel]) {
+					pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(p, pidSel);
+					if (pid > 0) return pid;
+				}
+			}
+		}
+	} @catch (NSException *ex) { (void)ex; }
+	return 0;
+}
+
+- (void)requestSpringBoardKeyboardFocusForScene:(id)targetScene
+{
+	if (!targetScene) return;
+	[self probeKeyboardFocusClassesOnce];
+	@try {
+		/* Try SBWorkspaceKeyboardFocusController / SBKeyboardFocusCoordinator APIs dynamically */
+		Class kfcCls = objc_getClass("SBKeyboardFocusCoordinator");
+		id kfc = ff_msg0(kfcCls, "sharedInstanceIfExists") ?: ff_msg0(kfcCls, "sharedInstance");
+		if (!kfc) {
+			Class wsCls = objc_getClass("SBMainWorkspace");
+			id ws = ff_msg0(wsCls, "sharedInstanceIfExists") ?: ff_msg0(wsCls, "sharedInstance");
+			kfc = ff_msg0(ws, "keyboardFocusController");
+		}
+		if (kfc) {
+			SEL reqSel = sel_registerName("userFocusRequestForScene:reason:");
+			if ([kfc respondsToSelector:reqSel]) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(kfc, reqSel, targetScene, @"HyperIOS-FreeformFocus");
+				hk_freeform_log(@"kbfocus: userFocusRequestForScene OK for %@", _bundleID);
+				return;
+			}
+			SEL arbSel = sel_registerName("requestArbitrationForReason:");
+			if ([kfc respondsToSelector:arbSel]) {
+				((void (*)(id, SEL, id))objc_msgSend)(kfc, arbSel, @"HyperIOS-FreeformFocus");
+			}
+			SEL focusSel = sel_registerName("setFocusTarget:forReason:");
+			if ([kfc respondsToSelector:focusSel]) {
+				((void (*)(id, SEL, id, id))objc_msgSend)(kfc, focusSel, targetScene, @"HyperIOS-FreeformFocus");
+				hk_freeform_log(@"kbfocus: setFocusTarget OK for %@", _bundleID);
+				return;
+			}
+			SEL lockSel = sel_registerName("acquireLockForReason:scene:");
+			if ([kfc respondsToSelector:lockSel]) {
+				_sbFocusAssertion = ((id (*)(id, SEL, id, id))objc_msgSend)(kfc, lockSel, @"HyperIOS-FreeformFocus", targetScene);
+				hk_freeform_log(@"kbfocus: acquireLockForReason=%@", _sbFocusAssertion ? @"OK" : @"nil");
+				return;
+			}
+		}
+		/* Try SBMainDisplaySceneManager / scene focus request */
+		SEL makeKeySel = sel_registerName("setUserFocusRequested:forReason:");
+		if ([targetScene respondsToSelector:makeKeySel]) {
+			((void (*)(id, SEL, BOOL, id))objc_msgSend)(targetScene, makeKeySel, YES, @"HyperIOS-FreeformFocus");
+		}
+	} @catch (NSException *ex) {
+		hk_freeform_log(@"kbfocus request exception: %@", ex.reason);
+	}
 }
 
 - (void)updateLogicalSize:(CGSize)logicalSize
@@ -969,18 +1158,21 @@ ff_resolve_display_name(NSString *bid)
 - (void)acquireKeyboardFocus
 {
 	if (_invalidated) return;
-	/* r105: on iOS 27 _UISceneHostingController fallback paths _scene is nil while
-	 * _hostingController.scene is populated — resolve it so keyboard focus reaches
-	 * the hosted app (fixes IME not popping up in mini-window). */
+	/* r106: resolve hosted scene from _UISceneHostingController (multiple iOS 27 accessors + FBSceneManager)
+	 * AND fall back to FBProcessManager pid; attach builtinDisplay + SpringBoard keyboard focus request. */
 	id targetScene = [self effectiveScene];
-	if (!targetScene) {
-		if (_hostingController) {
-			SEL actSel = sel_registerName("setActivationState:");
-			if ([_hostingController respondsToSelector:actSel]) {
-				((void (*)(id, SEL, NSInteger))objc_msgSend)(_hostingController, actSel, 2);
-			}
+	if (_hostingController) {
+		SEL actSel = sel_registerName("setActivationState:");
+		if ([_hostingController respondsToSelector:actSel]) {
+			((void (*)(id, SEL, NSInteger))objc_msgSend)(_hostingController, actSel, 2);
 		}
-		hk_freeform_log(@"Keyboard defer skipped for %@: no effectiveScene (hc=%s)",
+		if (!targetScene) {
+			[self dumpHostingControllerOnce:_hostingController];
+		}
+	}
+	pid_t pid = [self resolveTargetPidForScene:targetScene];
+	if (!targetScene && pid <= 0) {
+		hk_freeform_log(@"Keyboard defer skipped for %@: no effectiveScene & no pid (hc=%s)",
 		    _bundleID, _hostingController ? object_getClassName(_hostingController) : "nil");
 		return;
 	}
@@ -995,6 +1187,7 @@ ff_resolve_display_name(NSString *bid)
 		Class tgtCls  = objc_getClass("BKSMutableHIDEventDeferringTarget");
 		Class envCls  = objc_getClass("BKSHIDEventDeferringEnvironment");
 		Class tokCls  = objc_getClass("BKSHIDEventDeferringToken");
+		Class dspCls  = objc_getClass("BKSHIDEventDisplay");
 		if (!mgrCls || !predCls || !tgtCls || !envCls) {
 			hk_freeform_log(@"Keyboard defer skipped: mutable BKS classes missing (pred=%d tgt=%d env=%d)",
 			    predCls ? 1 : 0, tgtCls ? 1 : 0, envCls ? 1 : 0);
@@ -1003,20 +1196,7 @@ ff_resolve_display_name(NSString *bid)
 
 		id mgr = ff_msg0(mgrCls, "sharedInstance");
 		SEL deferSel = sel_registerName("deferEventsMatchingPredicate:toTarget:withReason:");
-		if (!mgr || ![mgr respondsToSelector:deferSel]) return;
-
-		id proc = ff_msg0(targetScene, "clientProcess");
-		SEL pidSel = sel_registerName("pid");
-		if (!proc || ![proc respondsToSelector:pidSel]) {
-			hk_freeform_log(@"Keyboard defer skipped for %@: no clientProcess on %s",
-			    _bundleID, object_getClassName(targetScene));
-			return;
-		}
-		pid_t pid = ((pid_t (*)(id, SEL))objc_msgSend)(proc, pidSel);
-		if (pid <= 0) {
-			hk_freeform_log(@"Keyboard defer skipped for %@: pid=%d", _bundleID, (int)pid);
-			return;
-		}
+		if (!mgr || ![mgr respondsToSelector:deferSel] || pid <= 0) return;
 
 		id env = ff_msg0(envCls, "keyboardFocusEnvironment");
 		if (!env) return;
@@ -1028,6 +1208,11 @@ ff_resolve_display_name(NSString *bid)
 			return;
 		}
 		ff_msg1_void(pred, "setEnvironment:", env);
+		/* r106: scope predicate to builtinDisplay so BackBoard routes IME/keyboard events cleanly. */
+		id disp = ff_msg0(dspCls, "builtinDisplay") ?: ff_msg0(dspCls, "mainDisplay");
+		if (disp && [pred respondsToSelector:sel_registerName("setDisplay:")]) {
+			ff_msg1_void(pred, "setDisplay:", disp);
+		}
 
 		id target = [tgtCls new];
 		SEL setPidSel = sel_registerName("setPid:");
@@ -1036,19 +1221,27 @@ ff_resolve_display_name(NSString *bid)
 			return;
 		}
 		((void (*)(id, SEL, pid_t))objc_msgSend)(target, setPidSel, pid);
-		id sceneToken = ff_msg0(targetScene, "identityToken");
-		NSString *tokenStr = ff_msg0(sceneToken, "stringRepresentation");
-		if (tokCls && tokenStr.length > 0 && [tokCls respondsToSelector:sel_registerName("tokenForString:")]) {
-			id bksTok = ff_msg1(tokCls, "tokenForString:", tokenStr);
-			if (bksTok) {
-				ff_msg1_void(target, "setToken:", bksTok);
+		BOOL hasTok = NO;
+		if (targetScene) {
+			id sceneToken = ff_msg0(targetScene, "identityToken");
+			NSString *tokenStr = ff_msg0(sceneToken, "stringRepresentation");
+			if (tokCls && tokenStr.length > 0 && [tokCls respondsToSelector:sel_registerName("tokenForString:")]) {
+				id bksTok = ff_msg1(tokCls, "tokenForString:", tokenStr);
+				if (bksTok) {
+					ff_msg1_void(target, "setToken:", bksTok);
+					hasTok = YES;
+				}
 			}
 		}
 
 		_kbDeferRule = ((id (*)(id, SEL, id, id, id))objc_msgSend)(
 		    mgr, deferSel, pred, target, @"HyperIOS-FreeformKeyboardFocus");
-		hk_freeform_log(@"Keyboard defer acquired for %@ (pid=%d, src=%s): %@",
-		    _bundleID, (int)pid, _scene ? "scene" : "uishost", _kbDeferRule ? @"OK" : @"nil");
+		if (targetScene) {
+			[self requestSpringBoardKeyboardFocusForScene:targetScene];
+		}
+		hk_freeform_log(@"Keyboard defer acquired for %@ (pid=%d, src=%s, dsp=%d, tok=%d): %@",
+		    _bundleID, (int)pid, _scene ? "scene" : (targetScene ? "uishost-scene" : "uishost-pid"),
+		    disp ? 1 : 0, hasTok ? 1 : 0, _kbDeferRule ? @"OK" : @"nil");
 	} @catch (NSException *ex) {
 		hk_freeform_log(@"acquireKeyboardFocus exception: %@", ex.reason);
 	}
@@ -1056,6 +1249,15 @@ ff_resolve_display_name(NSString *bid)
 
 - (void)releaseKeyboardFocus
 {
+	if (_sbFocusAssertion) {
+		@try {
+			SEL invSel = sel_registerName("invalidate");
+			if ([_sbFocusAssertion respondsToSelector:invSel]) {
+				((void (*)(id, SEL))objc_msgSend)(_sbFocusAssertion, invSel);
+			}
+		} @catch (NSException *ex) { (void)ex; }
+		_sbFocusAssertion = nil;
+	}
 	if (_kbDeferRule) {
 		@try {
 			SEL invSel = sel_registerName("invalidate");
@@ -1076,11 +1278,22 @@ ff_resolve_display_name(NSString *bid)
 	NSString *bid = [_bundleID copy];
 	CGRect restore = _hadOriginalFrame ? _savedOriginalFrame : UIScreen.mainScreen.bounds;
 	[self detachSceneObserver];
+	[self releaseKeyboardFocus];
+	if (_keepAliveAssertion) {
+		@try {
+			SEL invSel = sel_registerName("invalidate");
+			if ([_keepAliveAssertion respondsToSelector:invSel]) {
+				((void (*)(id, SEL))objc_msgSend)(_keepAliveAssertion, invSel);
+			}
+		} @catch (NSException *ex) { (void)ex; }
+		_keepAliveAssertion = nil;
+	}
 	if (_scene && !_createdOwnScene) {
 		[self applySceneFrame:restore.size restoreMode:YES];
 	}
 	[self openAppViaWorkspace:bid];
-	hk_freeform_log(@"Prepared fullscreen handoff for %@ (%.0fx%.0f)", bid, restore.size.width, restore.size.height);
+	hk_freeform_log(@"Prepared fullscreen handoff for %@ (%.0fx%.0f, hc=%d)",
+	    bid, restore.size.width, restore.size.height, [self isSceneHostingFallback] ? 1 : 0);
 }
 
 - (void)promoteToFullscreen

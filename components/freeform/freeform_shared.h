@@ -95,6 +95,13 @@ typedef NS_ENUM(NSInteger, HKFreeformHomeInterruptMode) {
 	HKFreeformHomeInterruptClose = 1,  /* Close floating window */
 };
 
+/* r106: action when tapping outside a Normal floating window */
+typedef NS_ENUM(NSInteger, HKFreeformTapOutsideMode) {
+	HKFreeformTapOutsideIgnore = 0,  /* Do nothing / keep open */
+	HKFreeformTapOutsideClose  = 1,  /* Close floating window (legacy tapOutsideCloses=YES) */
+	HKFreeformTapOutsideHang   = 2,  /* Hang into mini corner window */
+};
+
 /* Haptic feedback presets */
 typedef NS_ENUM(NSInteger, HKFreeformHapticLevel) {
 	HKFreeformHapticOff    = 0,
@@ -165,6 +172,18 @@ hk_freeform_load_prefs(void)
 	d[@"dimWhenUnfocused"] = @NO;
 	if (![d[@"avoidLandscape"] isKindOfClass:[NSNumber class]])     d[@"avoidLandscape"] = @YES;
 	if (![d[@"tapOutsideCloses"] isKindOfClass:[NSNumber class]])   d[@"tapOutsideCloses"] = @YES;
+	if (![d[@"tapOutsideMode"] isKindOfClass:[NSNumber class]]) {
+		d[@"tapOutsideMode"] = [d[@"tapOutsideCloses"] boolValue]
+		    ? @(HKFreeformTapOutsideClose) : @(HKFreeformTapOutsideIgnore);
+	} else {
+		NSInteger tm = [d[@"tapOutsideMode"] integerValue];
+		if (tm < HKFreeformTapOutsideIgnore || tm > HKFreeformTapOutsideHang) {
+			tm = [d[@"tapOutsideCloses"] boolValue]
+			    ? @(HKFreeformTapOutsideClose).integerValue : @(HKFreeformTapOutsideIgnore).integerValue;
+			d[@"tapOutsideMode"] = @(tm);
+		}
+		d[@"tapOutsideCloses"] = @(tm != HKFreeformTapOutsideIgnore);
+	}
 	if (![d[@"homeBarInterruptMode"] isKindOfClass:[NSNumber class]]) d[@"homeBarInterruptMode"] = @(HKFreeformHomeInterruptHide);
 	if (![d[@"hapticStrength"] isKindOfClass:[NSNumber class]])     d[@"hapticStrength"] = @(HKFreeformHapticMedium);
 	if (![d[@"maxNormalWindows"] isKindOfClass:[NSNumber class]])   d[@"maxNormalWindows"] = @1;

@@ -349,8 +349,26 @@ tweaks_class(void)
 // ---------- Settings' stack: pushes of and above the Tweaks list bypass Settings' adaptor ----------
 
 typedef void (*push_imp_t)(id, SEL, id, BOOL);
-static IMP orig_push, orig_sui_push;                             // -[UIKitNavigationController push… / _swiftui_push…]
+typedef id (*pop_imp_t)(id, SEL, BOOL);
+static IMP orig_push, orig_sui_push, orig_pop;                   // -[UIKitNavigationController push… / _swiftui_push… / pop…]
 static int direct_push;                                          // > 0: one of ours is on its way (main thread)
+static int direct_pop;                                           // > 0: one of ours is popping (main thread)
+
+static BOOL
+is_our_vc(UIViewController *vc)
+{
+	if (vc == nil) return NO;
+	Class lc = tweaks_class();
+	if (lc != Nil && [vc isKindOfClass:lc]) return YES;
+	NSString *cn = NSStringFromClass([vc class]);
+	return [cn isEqualToString:@"HKXiaomiController"] ||
+	       [cn isEqualToString:@"HKRearController"] ||
+	       [cn isEqualToString:@"HKFreeformPrefsController"] ||
+	       [cn isEqualToString:@"HKFreeformAppsController"] ||
+	       [cn isEqualToString:@"HKIRRemoteController"] ||
+	       [cn isEqualToString:@"HKDiagController"] ||
+	       [cn isEqualToString:@"HKJITController"];
+}
 
 static NSString *
 stack_text(UINavigationController *nav)
@@ -363,14 +381,13 @@ stack_text(UINavigationController *nav)
 	return [NSString stringWithFormat:@"[%@]", [a componentsJoinedByString:@" | "]];
 }
 
-// index of the Tweaks list in a stack, or NSNotFound
+// index of the Tweaks list (or Xiaomi root) in a stack, or NSNotFound
 static NSUInteger
 our_index(UINavigationController *nav)
 {
-	Class lc = tweaks_class();
 	NSArray *vcs = nav.viewControllers;
-	for (NSUInteger i = 0; lc != Nil && i < vcs.count; i++) {
-		if ([vcs[i] isKindOfClass:lc]) {
+	for (NSUInteger i = 0; i < vcs.count; i++) {
+		if (is_our_vc(vcs[i])) {
 			return i;
 		}
 	}
@@ -425,6 +442,29 @@ my_sui_push(UINavigationController *self, SEL _cmd, UIViewController *vc, BOOL a
 	((push_imp_t)objc_msgSend)(self, set, all, animated);
 }
 
+static UIViewController *
+my_pop(UINavigationController *self, SEL _cmd, BOOL animated)
+{
+	UIViewController *top = self.topViewController;
+	if (direct_pop > 0 || top == nil || !is_our_vc(top)) {
+		return ((pop_imp_t)orig_pop)(self, _cmd, animated);
+	}
+	/* r106: keep SwiftUI's UIKitNavigationController synced when popping a UIKit-only Xiaomi/Freeform page
+	 * (prevents white screen on right-swipe back via RedwoodEdgeBackApp). */
+	SEL suiPop = sel_registerName("_swiftui_popViewControllerAnimated:");
+	if ([self respondsToSelector:suiPop]) {
+		direct_pop++;
+		UIViewController *r = ((pop_imp_t)objc_msgSend)(self, suiPop, animated);
+		direct_pop--;
+		say(@"popped ours via _swiftui_pop (%@) -> %@", NSStringFromClass([top class]), stack_text(self));
+		return r;
+	}
+	direct_pop++;
+	UIViewController *r = ((pop_imp_t)orig_pop)(self, _cmd, animated);
+	direct_pop--;
+	return r;
+}
+
 static BOOL
 hook_stack(void)
 {
@@ -433,6 +473,7 @@ hook_stack(void)
 	if (!done && sn != Nil) {
 		done = replace(sn, @selector(pushViewController:animated:), (IMP)my_push, &orig_push);
 		replace(sn, sel_registerName("_swiftui_pushViewController:animated:"), (IMP)my_sui_push, &orig_sui_push);
+		replace(sn, @selector(popViewControllerAnimated:), (IMP)my_pop, &orig_pop);
 	}
 	return done;
 }

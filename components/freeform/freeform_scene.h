@@ -14,6 +14,8 @@ void hk_freeform_log(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
 @property (nonatomic, copy, readonly) NSString *bundleID;
 @property (nonatomic, copy, readonly) NSString *displayName;
 @property (nonatomic, strong, readonly) UIView *presentationView;
+@property (nonatomic, strong, readonly) UIViewController *hostedViewController;
+@property (nonatomic, assign, readonly) BOOL isSceneHostingFallback;
 @property (nonatomic, assign, readonly) BOOL isHostingLiveScene;
 @property (nonatomic, assign, readonly) BOOL isSuspended;
 @property (nonatomic, assign, readonly) CGSize targetLogicalSize;

@@ -108,6 +108,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 /* r91 (review P0-2): only swallow outside touches when the "tap outside to close" pref is on AND the
  * card is not docked; touches in the keyboard region always fall through to the keyboard. */
 @property (nonatomic, assign) BOOL swallowOutsideTouch;
+@property (nonatomic, assign) BOOL allowKeyWindow;
 @property (nonatomic, assign) CGFloat keyboardTop;
 @end
 
@@ -134,7 +135,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 }
 
 + (BOOL)_isSecure { return NO; }
-- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)canBecomeKeyWindow { return self.allowKeyWindow; }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event
 {
@@ -188,6 +189,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	NSDictionary *_prefs;
 	HKFreeformPassThroughWindow *_hostWin;
 	HKFreeformSceneSession *_session;
+	__weak UIViewController *_attachedChildVC;
 
 	/* Floating card hierarchy */
 	UIControl *_outsideTapBackdrop;
@@ -396,6 +398,14 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 {
 	_focused = focused;
 	if (_mode == HKFFWindowModeNormal) {
+		if (_hostWin) {
+			_hostWin.allowKeyWindow = focused;
+			if (focused) {
+				[_hostWin makeKeyWindow];
+			} else if (_hostWin.isKeyWindow) {
+				[_hostWin resignKeyWindow];
+			}
+		}
 		if (focused) {
 			[_session acquireKeyboardFocus];
 		} else {
@@ -427,7 +437,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 {
 	if (_managedMultiMode || !_outsideTapBackdrop || !_hostWin) return;
 	CGSize scr = _hostWin.bounds.size;
-	BOOL active = (_mode == HKFFWindowModeNormal && [_prefs[@"tapOutsideCloses"] boolValue]);
+	NSInteger mode = [_prefs[@"tapOutsideMode"] integerValue];
+	BOOL active = (_mode == HKFFWindowModeNormal && mode != HKFreeformTapOutsideIgnore);
 	_outsideTapBackdrop.hidden = !active;
 	CGFloat h = MIN(scr.height, _kbTop > 10.0 ? _kbTop : scr.height);
 	_outsideTapBackdrop.frame = CGRectMake(0, 0, scr.width, MAX(h, 0.0));
@@ -972,13 +983,33 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	return CGSizeMake(round(logicalW), MAX(logicalH, 420.0));
 }
 
+- (void)detachHostedChildVC
+{
+	UIViewController *vc = _attachedChildVC;
+	if (vc) {
+		[vc willMoveToParentViewController:nil];
+		[vc removeFromParentViewController];
+		_attachedChildVC = nil;
+	}
+}
+
 - (void)mountPresentationView:(UIView *)pv
 {
 	[_placeholderView removeFromSuperview];
 	_placeholderView = nil;
 
+	/* r106: wire _UISceneHostingController.sceneViewController into the responder/childVC chain
+	 * so software keyboard / InputUI focus propagates cleanly on iOS 27. */
+	UIViewController *hostedVC = _session.hostedViewController;
+	if (hostedVC && _hostWin.rootViewController && hostedVC.parentViewController != _hostWin.rootViewController) {
+		[_hostWin.rootViewController addChildViewController:hostedVC];
+		_attachedChildVC = hostedVC;
+	}
 	pv.translatesAutoresizingMaskIntoConstraints = YES;
 	[_contentHost addSubview:pv];
+	if (hostedVC && _attachedChildVC == hostedVC) {
+		[hostedVC didMoveToParentViewController:_hostWin.rootViewController];
+	}
 	[self layoutPresentationView];
 	if (_unfocusedTapShield) [_cardClip bringSubviewToFront:_unfocusedTapShield];
 	[_cardClip bringSubviewToFront:_topBar];
@@ -1022,6 +1053,21 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}
 }
 
+- (void)layoutBottomBarForCardSize:(CGSize)sz
+{
+	if (!_bottomBar || !_bottomGrabber || !isfinite(sz.width) || !isfinite(sz.height) || sz.width < 60.0) {
+		return;
+	}
+	/* r106: dynamically scale bottom home indicator bar width & height with card size
+	 * (including keyboard-shrunk and user-resized compact windows). */
+	CGFloat homeW = MIN(MAX(round(sz.width - 88.0), 64.0), 160.0);
+	CGFloat gw = MIN(MAX(round(sz.width * 0.28), 38.0), 108.0);
+	CGFloat gh = (sz.width < 260.0) ? 3.5 : 4.0;
+	_bottomBar.frame = CGRectMake(round((sz.width - homeW) * 0.5), sz.height - kFFBottomHomeH + 4.0, homeW, kFFBottomHomeH);
+	_bottomGrabber.frame = CGRectMake(round((homeW - gw) * 0.5), kFFBottomHomeH - 17.0, gw, gh);
+	_bottomGrabber.layer.cornerRadius = gh * 0.5;
+}
+
 - (void)layoutPresentationView
 {
 	CGSize scrNow = UIScreen.mainScreen.bounds.size;
@@ -1031,6 +1077,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		_cardClip.layer.cornerRadius = cr;
 		[self updateCardShadowPathForCornerRadius:cr];
 		[self updateResizeBracketArcsForCornerRadius:cr];
+		[self layoutBottomBarForCardSize:_cardShadow.bounds.size];
 	}
 	UIView *pv = _session.presentationView;
 	if (!pv || pv.superview != _contentHost) {
@@ -1531,6 +1578,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_dockOnRight = right;
 	_hangYRatio = MIN(MAX(yRatio, 0.12), 0.72);
 	_hostWin.swallowOutsideTouch = NO;
+	_hostWin.allowKeyWindow = NO;
+	if (_hostWin.isKeyWindow) [_hostWin resignKeyWindow];
 	[self updateOutsideBackdrop];
 	[_session releaseKeyboardFocus];
 	CGSize scr = UIScreen.mainScreen.bounds.size;
@@ -1604,6 +1653,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_dockOnRight = right;
 	_dockYRatio = MIN(MAX(yRatio, 0.14), 0.80);
 	_hostWin.swallowOutsideTouch = NO;
+	_hostWin.allowKeyWindow = NO;
+	if (_hostWin.isKeyWindow) [_hostWin resignKeyWindow];
 	[self updateOutsideBackdrop];
 	[_session releaseKeyboardFocus];
 
@@ -2321,7 +2372,14 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 - (void)handleOutsideTouch
 {
 	if (!_hostWin || _mode != HKFFWindowModeNormal || _isInteracting) return;
-	if ([_prefs[@"tapOutsideCloses"] boolValue]) {
+	NSInteger mode = [_prefs[@"tapOutsideMode"] integerValue];
+	if (mode == HKFreeformTapOutsideHang) {
+		hk_freeform_log(@"outside tap -> hang %@", _session.bundleID ?: @"?");
+		[self.delegate freeformFireHapticSelection:NO];
+		[self enterHangingOnRight:_dockOnRight atYRatio:_hangYRatio];
+		return;
+	}
+	if (mode == HKFreeformTapOutsideClose) {
 		[self dismissFromOutsideTap];
 	} else {
 		[self handleWindowFocused:NO];
@@ -2346,14 +2404,32 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	UIView *clip = _cardClip;
 	UIView *ch = _contentHost;
 	if (!w || !card || !clip || !sess) {
+		[self detachHostedChildVC];
 		_session = nil;
 		[self dismissWindowOnlyAnimated:YES];
 		[sess promoteToFullscreen];
 		[self notifyDismissed];
 		return;
 	}
-	/* r95: seamless spring expand to fullscreen while launching the real app underneath,
-	 * then short 0.10s fade-out + invalidateBackgrounding:NO so there is no jarring flash. */
+	/* r106 Scheme 2+ (agreed with Gemini):
+	 *   1. Freeze snapshot at t=0 over an opaque themed backdrop + soft blur veil.
+	 *   2. Pre-trigger prepareFullscreenHandoff at t=20ms so the real app renders 440x956 hidden behind veil.
+	 *   3. Expand card geometry smoothly (0.26s, damping 0.94) while scaling snapshot by WIDTH RATIO ONLY
+	 *      (fixes 1.75x zoom/crop distortion!) and fading snapshot alpha 1.0 -> 0.0 over 0.18s.
+	 *   4. Gate overlay fade-out on HKFreeformFrontmostChangedNotification (+100ms / +160ms for uishost)
+	 *      clamped to [180ms, 450ms] to eliminate port-0 black frames. */
+	NSString *targetBid = [sess.bundleID copy];
+	BOOL isHostFallback = sess.isSceneHostingFallback;
+	UIView *snap = nil;
+	if (ch && ch.bounds.size.width > 20.0 && ch.bounds.size.height > 20.0) {
+		snap = [ch snapshotViewAfterScreenUpdates:NO];
+	}
+	UIView *pv = sess.presentationView;
+	CGSize logical = sess.targetLogicalSize;
+	if (!isfinite(logical.width) || !isfinite(logical.height) || logical.width < 50.0 || logical.height < 50.0) {
+		logical = ch ? ch.bounds.size : card.bounds.size;
+	}
+	[self detachHostedChildVC];
 	_session = nil;
 	_hostWin = nil;
 	_outsideTapBackdrop = nil;
@@ -2389,58 +2465,143 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 	CGSize scr = UIScreen.mainScreen.bounds.size;
 	CGFloat devR = ffw_device_corner_radius(scr);
-	UIView *pv = sess.presentationView;
-	CGSize logical = sess.targetLogicalSize;
-	if (!isfinite(logical.width) || !isfinite(logical.height) || logical.width < 50.0 || logical.height < 50.0) {
-		logical = ch ? ch.bounds.size : card.bounds.size;
-	}
-	CGFloat targetScale = MAX(scr.width / MAX(logical.width, 1.0), scr.height / MAX(logical.height, 1.0));
-	w.userInteractionEnabled = NO;
+	/* Gentle width-ratio scale only (~1.12x) prevents aspect-fill clipping/stretching. */
+	CGFloat widthScale = scr.width / MAX(card.bounds.size.width, 1.0);
+	widthScale = MIN(MAX(widthScale, 1.0), 1.35);
 
-	/* r104: smoothly zoom both the card frame AND the live presentationView together,
-	 * then hand off the real fullscreen app near the end of the spring so SpringBoard's
-	 * underlying transition never fights/flashes against the expansion animation. */
+	w.userInteractionEnabled = NO;
+	w.allowKeyWindow = NO;
+	if (w.isKeyWindow) [w resignKeyWindow];
+
+	/* 100% opaque themed backdrop inside clip so port-0 / unmapped surfaces never flash black through! */
+	UIView *veilBase = [[UIView alloc] initWithFrame:clip.bounds];
+	veilBase.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	veilBase.backgroundColor = ffw_dyn(UIColor.systemBackgroundColor, [UIColor colorWithWhite:0.08 alpha:1.0]);
+	[clip addSubview:veilBase];
+
+	UIView *visualLayer = nil;
+	if (snap) {
+		snap.frame = clip.bounds;
+		snap.contentMode = UIViewContentModeScaleAspectFit;
+		snap.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+		[clip addSubview:snap];
+		visualLayer = snap;
+	} else if (pv && pv.superview == ch) {
+		[clip addSubview:ch];
+		visualLayer = ch;
+	}
+
+	UIVisualEffectView *blurVeil = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+	blurVeil.frame = clip.bounds;
+	blurVeil.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	blurVeil.alpha = 0.0;
+	[clip addSubview:blurVeil];
+
+	/* Immediately hide chrome so expansion feels sleek and native */
+	for (UIView *sub in card.subviews) {
+		if (sub != clip) sub.alpha = 0.0;
+	}
+	for (UIView *sub in clip.subviews) {
+		if (sub != veilBase && sub != visualLayer && sub != blurVeil) {
+			sub.alpha = 0.0;
+		}
+	}
+
+	/* Pre-trigger real fullscreen app handoff at t=20ms behind our opaque veil */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.02 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		[sess prepareFullscreenHandoff];
+	});
+
+	/* Gate overlay fade-out on frontmost confirmation (clamped [180ms, 450ms] after expand finishes) */
+	__block BOOL fadedOut = NO;
+	__block BOOL expandDone = NO;
+	__block BOOL frontSeen = NO;
+	__block id frontObs = nil;
+	CFAbsoluteTime startTS = CFAbsoluteTimeGetCurrent();
+	NSTimeInterval settleSec = isHostFallback ? 0.16 : 0.10;
+
+	void (^doFadeOut)(const char *) = ^(const char *reason) {
+		if (fadedOut) return;
+		fadedOut = YES;
+		if (frontObs) {
+			[NSNotificationCenter.defaultCenter removeObserver:frontObs];
+			frontObs = nil;
+		}
+		hk_freeform_log(@"fullscreen veil fade-out (%s, %.0fms) for %@",
+		    reason, (CFAbsoluteTimeGetCurrent() - startTS) * 1000.0, targetBid ?: @"?");
+		[UIView animateWithDuration:0.14 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
+			w.alpha = 0.0;
+		} completion:^(BOOL done) {
+			(void)done;
+			w.hidden = YES;
+			[sess invalidateBackgrounding:NO];
+		}];
+	};
+
+	frontObs = [NSNotificationCenter.defaultCenter addObserverForName:@"HKFreeformFrontmostChangedNotification"
+	                                                           object:nil
+	                                                            queue:NSOperationQueue.mainQueue
+	                                                       usingBlock:^(NSNotification *note) {
+		NSString *nbid = note.userInfo[@"bundleID"];
+		if (targetBid.length > 0 && [nbid isEqualToString:targetBid]) {
+			frontSeen = YES;
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(settleSec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+				if (expandDone) doFadeOut("frontmost-settled");
+			});
+		}
+	}];
+
 	[card.layer removeAllAnimations];
-	[UIView animateWithDuration:0.32 delay:0 usingSpringWithDamping:0.92 initialSpringVelocity:0.22
-	                    options:UIViewAnimationOptionCurveEaseInOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
+	[UIView animateWithDuration:0.26 delay:0 usingSpringWithDamping:0.94 initialSpringVelocity:0.15
+	                    options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState animations:^{
 		card.transform = CGAffineTransformIdentity;
 		card.bounds = (CGRect){ CGPointZero, scr };
 		card.center = CGPointMake(scr.width * 0.5, scr.height * 0.5);
 		card.layer.shadowOpacity = 0.0f;
 		clip.layer.cornerRadius = devR;
 		clip.layer.borderWidth = 0.0;
+		blurVeil.alpha = 0.72;
 		[card layoutIfNeeded];
-		if (pv && pv.superview == ch) {
-			pv.center = CGPointMake(scr.width * 0.5, scr.height * 0.5);
-			pv.transform = CGAffineTransformMakeScale(targetScale, targetScale);
-		}
-		for (UIView *sub in card.subviews) {
-			if (sub != clip) sub.alpha = 0.0;
-		}
-		for (UIView *sub in clip.subviews) {
-			if (sub != ch && sub != pv) {
-				sub.alpha = 0.0;
-			}
+		if (visualLayer) {
+			visualLayer.transform = CGAffineTransformMakeScale(widthScale, widthScale);
 		}
 	} completion:^(BOOL finished) {
 		(void)finished;
-		[sess prepareFullscreenHandoff];
-		dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-			[UIView animateWithDuration:0.14 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:^{
-				w.alpha = 0.0;
-			} completion:^(BOOL done) {
-				(void)done;
-				w.hidden = YES;
-				[sess invalidateBackgrounding:NO];
-			}];
-		});
+		expandDone = YES;
+		if (frontSeen) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(settleSec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+				doFadeOut("post-expand-front");
+			});
+		} else {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.18 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+				if (frontSeen) doFadeOut("min-hold-front");
+			});
+		}
 	}];
+
+	/* Soft fade-out of the old mini-window snapshot (matches user's "渐隐然后再完全显示" intuition cleanly!) */
+	if (visualLayer) {
+		[UIView animateWithDuration:0.18 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:^{
+			visualLayer.alpha = 0.0;
+		} completion:nil];
+	}
+
+	/* Hard upper bound so the veil can never get stuck */
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.45 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		doFadeOut("max-timeout");
+	});
+
 	[self notifyDismissed];
 }
 
 - (void)dismissWindowOnlyAnimated:(BOOL)animated
 {
+	[self detachHostedChildVC];
 	HKFreeformPassThroughWindow *w = _hostWin;
+	if (w) {
+		w.allowKeyWindow = NO;
+		if (w.isKeyWindow) [w resignKeyWindow];
+	}
 	_hostWin = nil;
 	_outsideTapBackdrop = nil;
 	_cardShadow = nil;
@@ -2493,9 +2654,14 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 {
 	/* r96: defer session invalidation until the close animation completes so the card never flashes black
 	 * on frame 0; use combined shrink + shift + shadow/backdrop fade matching the spring entrance. */
+	[self detachHostedChildVC];
 	HKFreeformSceneSession *sess = _session;
 	_session = nil;
 	HKFreeformPassThroughWindow *w = _hostWin;
+	if (w) {
+		w.allowKeyWindow = NO;
+		if (w.isKeyWindow) [w resignKeyWindow];
+	}
 	UIView *card = _cardShadow;
 	UIView *bg = _outsideTapBackdrop;
 	_hostWin = nil;
