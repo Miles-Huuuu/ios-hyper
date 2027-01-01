@@ -200,15 +200,14 @@ ff_installed_app_names(void)
 
 - (void)updateArcHintPathWithScale:(CGFloat)s
 {
+	/* r93: place visible hint along the raised outer-bezel edge above the bottom 36 pt system-gesture zone. */
 	UIBezierPath *p = [UIBezierPath bezierPath];
-	CGFloat r = 18.0 * s;
-	if (_isRightCorner) {
-		CGPoint c = CGPointMake(_rx - 18.0, _ry - 18.0);
-		[p addArcWithCenter:c radius:r startAngle:(CGFloat)(M_PI * 0.08) endAngle:(CGFloat)(M_PI * 0.42) clockwise:YES];
-	} else {
-		CGPoint c = CGPointMake(18.0, _ry - 18.0);
-		[p addArcWithCenter:c radius:r startAngle:(CGFloat)(M_PI * 0.58) endAngle:(CGFloat)(M_PI * 0.92) clockwise:YES];
-	}
+	CGFloat yTop = MAX(22.0, _ry - 96.0);
+	CGFloat yBot = MAX(yTop + 26.0, _ry - 46.0);
+	CGFloat x = _isRightCorner ? (_rx - 4.0) : 4.0;
+	CGFloat bulge = (_isRightCorner ? -3.0 : 3.0) * (s - 1.0) * 2.0;
+	[p moveToPoint:CGPointMake(x, yTop)];
+	[p addQuadCurveToPoint:CGPointMake(x, yBot) controlPoint:CGPointMake(x + bulge, (yTop + yBot) * 0.5)];
 	_arcHint.path = p.CGPath;
 }
 
@@ -238,8 +237,10 @@ ff_installed_app_names(void)
 		return NO;
 	}
 	CGFloat norm = (dx * dx) / (_rx * _rx) + (dy * dy) / (_ry * _ry);
-	/* r92: expand outer bezel edge slightly above the rounded display corner / Home-bar area. */
-	BOOL inside = (norm <= 1.0) || dy <= 28.0 || (dx <= 28.0 && dy <= 76.0);
+	/* r93: log revealed r92 bottom 34 pt touches were stolen by Home-bar system gesture gate
+	 * (haptic 55 Hz buzz, 0 touchesBegan). Extend an outer-edge strip up to y = H-150 (above the
+	 * 36 pt bottom gesture zone) and attach a non-delaying UIPanGestureRecognizer alongside touches. */
+	BOOL inside = (dy >= 36.0 && dx <= 28.0 && dy <= _ry) || (norm <= 1.0 && dy >= 28.0);
 	BOOL accept = NO;
 	if (inside) {
 		/* H1: reject here (not in touchesBegan) so Control Center / Lock Screen / landscape touches pass through */
@@ -306,6 +307,7 @@ ff_installed_app_names(void)
 @implementation HKFreeformCornerManager {
 	NSDictionary *_prefs;
 	BOOL _hidden;
+	HKCornerOverlayWindow *_triggerWin;
 	HKCornerTriggerView *_rightTrigger;
 	HKCornerTriggerView *_leftTrigger;
 
@@ -343,52 +345,64 @@ ff_installed_app_names(void)
 	HKCornerOverlayWindow *w = [[HKCornerOverlayWindow alloc] initWithWindowScene:scene];
 	w.rootViewController = [HKCornerOverlayRootVC new];
 	w.frame = frame;
-	w.windowLevel = 1000000 - 8 + offset;
+	w.windowLevel = 1000000 - 5 + offset;
 	w.backgroundColor = UIColor.clearColor;
 	w.opaque = NO;
 	w.rootViewController.view.backgroundColor = UIColor.clearColor;
 	return w;
 }
 
-- (HKCornerTriggerView *)attachTriggerOnRight:(BOOL)right cornerSize:(CGFloat)sz
+- (void)handleTriggerPan:(UIPanGestureRecognizer *)gr
+{
+	HKCornerTriggerView *v = (HKCornerTriggerView *)gr.view;
+	if (![v isKindOfClass:[HKCornerTriggerView class]]) return;
+	CGPoint pt = [gr locationInView:v.windowHost];
+	CGPoint o = v.windowHost.frame.origin;
+	CGPoint sp = CGPointMake(pt.x + o.x, pt.y + o.y);
+	if (gr.state == UIGestureRecognizerStateBegan) {
+		hk_freeform_log(@"corner pan began right=%d x=%.0f y=%.0f", v.isRightCorner ? 1 : 0, sp.x, sp.y);
+		if (!_tracking) {
+			[self cornerView:v beganAtScreenPoint:sp];
+		}
+	} else if (gr.state == UIGestureRecognizerStateChanged) {
+		if (_tracking) {
+			[self cornerView:v movedToScreenPoint:sp];
+		}
+	} else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+		if (_tracking) {
+			[self cornerView:v endedAtScreenPoint:sp cancelled:(gr.state == UIGestureRecognizerStateCancelled)];
+		}
+	}
+}
+
+- (HKCornerTriggerView *)attachTriggerOnRight:(BOOL)right cornerSize:(CGFloat)sz inWindow:(HKCornerOverlayWindow *)win
 {
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	/* r92: taller outer-edge reach (56 -> 56x78 pt) so touches land above the bottom corner cutout. */
-	CGFloat rx = MIN(MAX(sz, 44.0), 80.0);
-	CGFloat ry = MIN(MAX(sz * 1.4, 68.0), 104.0);
-	CGRect full = CGRectMake(0.0, 0.0, scr.width, scr.height);
-	/* r91: full-screen pass-through window (same proven shape as _fanWin / edge_tools.m), the trigger
-	 * view sits at the absolute screen corner; HKCornerOverlayRootVC returns nil outside the trigger. */
-	HKCornerOverlayWindow *win = [self makeWindowWithFrame:full levelOffset:0];
-	if (win == nil) {
-		hk_freeform_log(@"trigger window nil (right=%d scene=%@)", right ? 1 : 0,
-		    [self.delegate freeformActiveWindowScene] ? @"ok" : @"nil");
-		return nil;
-	}
-	win.rootViewController.view.frame = win.bounds;
+	/* r93: extend height up to 150 pt along the outer edge so the active grip starts clearly above the Home-bar zone. */
+	CGFloat rx = MIN(MAX(sz, 44.0), 76.0);
+	CGFloat ry = 150.0;
 	HKCornerTriggerView *v = [[HKCornerTriggerView alloc] initWithRightCorner:right rx:rx ry:ry];
 	CGRect vf = CGRectMake(right ? (scr.width - rx) : 0.0, scr.height - ry, rx, ry);
 	v.frame = vf;
 	v.autoresizingMask = UIViewAutoresizingNone;
 	v.windowHost = win;
 	v.triggerDelegate = self;
+	UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleTriggerPan:)];
+	pan.delaysTouchesBegan = NO;
+	pan.cancelsTouchesInView = NO;
+	[v addGestureRecognizer:pan];
 	[win.rootViewController.view addSubview:v];
-	win.hidden = NO;
-	/* pin the frame after unhide too (UIWindowScene may have laid the window out full screen) */
-	win.frame = full;
-	hk_freeform_log(@"trigger attached right=%d win=%.0fx%.0f view=%.0f,%.0f %.0fx%.0f",
+	hk_freeform_log(@"trigger attached right=%d win=%.0fx%.0f view=%.0f,%.0f %.0fx%.0f (single-win)",
 	    right ? 1 : 0, win.frame.size.width, win.frame.size.height, v.frame.origin.x, v.frame.origin.y,
 	    v.frame.size.width, v.frame.size.height);
 	return v;
 }
 
-- (void)removeTrigger:(HKCornerTriggerView *__strong *)slot
+- (void)removeAllTriggers
 {
-	if (*slot != nil) {
-		(*slot).windowHost.hidden = YES;
-		(*slot).windowHost = nil;
-		*slot = nil;
-	}
+	if (_rightTrigger) { _rightTrigger.windowHost = nil; [_rightTrigger removeFromSuperview]; _rightTrigger = nil; }
+	if (_leftTrigger)  { _leftTrigger.windowHost = nil;  [_leftTrigger removeFromSuperview];  _leftTrigger = nil; }
+	if (_triggerWin)   { _triggerWin.hidden = YES; _triggerWin = nil; }
 }
 
 - (void)applyPrefs:(NSDictionary *)prefs hidden:(BOOL)hidden
@@ -406,14 +420,23 @@ ff_installed_app_names(void)
 		[self dismissFanDockAnimated:NO];
 	}
 
-	[self removeTrigger:&_rightTrigger];
-	[self removeTrigger:&_leftTrigger];
+	[self removeAllTriggers];
 
-	if (wantRight) {
-		_rightTrigger = [self attachTriggerOnRight:YES cornerSize:sz];
-	}
-	if (wantLeft) {
-		_leftTrigger = [self attachTriggerOnRight:NO cornerSize:sz];
+	if (wantRight || wantLeft) {
+		CGSize scr = UIScreen.mainScreen.bounds.size;
+		CGRect full = CGRectMake(0.0, 0.0, scr.width, scr.height);
+		_triggerWin = [self makeWindowWithFrame:full levelOffset:0];
+		if (_triggerWin != nil) {
+			_triggerWin.rootViewController.view.frame = _triggerWin.bounds;
+			if (wantRight) {
+				_rightTrigger = [self attachTriggerOnRight:YES cornerSize:sz inWindow:_triggerWin];
+			}
+			if (wantLeft) {
+				_leftTrigger = [self attachTriggerOnRight:NO cornerSize:sz inWindow:_triggerWin];
+			}
+			_triggerWin.hidden = NO;
+			_triggerWin.frame = full;
+		}
 	}
 	if (enabled && !hidden) {
 		hk_freeform_log(@"triggers attached: right=%d left=%d size=%.0fpt", _rightTrigger != nil, _leftTrigger != nil, sz);
@@ -423,8 +446,7 @@ ff_installed_app_names(void)
 - (void)teardown
 {
 	[self dismissFanDockAnimated:NO];
-	[self removeTrigger:&_rightTrigger];
-	[self removeTrigger:&_leftTrigger];
+	[self removeAllTriggers];
 }
 
 /* ---------- Gesture State Machine ---------- */

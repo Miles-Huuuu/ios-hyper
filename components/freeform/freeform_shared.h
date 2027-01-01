@@ -112,10 +112,10 @@ static inline CGFloat
 hk_freeform_scale_ratio(NSInteger preset)
 {
 	switch (preset) {
-	case HKFreeformScaleCompact:  return 0.60;
-	case HKFreeformScaleLarge:    return 0.76;
+	case HKFreeformScaleCompact:  return 0.56;
+	case HKFreeformScaleLarge:    return 0.72;
 	case HKFreeformScaleStandard:
-	default:                      return 0.68;
+	default:                      return 0.64;
 	}
 }
 
@@ -123,21 +123,20 @@ static inline CGFloat
 hk_freeform_content_aspect(NSInteger preset, CGSize scr)
 {
 	switch (preset) {
-	case HKFreeformAspect3x4:    return 4.0 / 3.0;      /* 1.333 */
-	case HKFreeformAspect16x9:   return 1.78;
+	case HKFreeformAspect3x4:    return 4.0 / 3.0;      /* 1.333 (compact card) */
+	case HKFreeformAspect16x9:   return 1.78;           /* 9:16 tall video */
 	case HKFreeformAspectScreen: return MAX(scr.height / MAX(scr.width, 1.0), 1.30);
 	case HKFreeformAspectPhone:
-	default:                     return 1.525;          /* 3 : 4.575 */
+	default:                     return 1.56;           /* r93: Flyme-style portrait ratio (~3:4.68) */
 	}
 }
 
-/* r91: card content corner radius proportional to the device body corner radius.
- * devRadius is read from UIScreen at runtime (fallback: 12.5% of the screen width). */
+/* r93: cap card corner radius at 26 pt so rounded corners stay crisp and never clip bottom handles. */
 static inline CGFloat
 hk_freeform_card_corner_radius(CGFloat devRadius, CGFloat cardW, CGFloat scrW)
 {
 	CGFloat r = devRadius * (cardW / MAX(scrW, 1.0));
 	if (r < 14.0) r = 14.0;
-	if (r > 46.0) r = 46.0;
+	if (r > 26.0) r = 26.0;
 	return round(r);
 }

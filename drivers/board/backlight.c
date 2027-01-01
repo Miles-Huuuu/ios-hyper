@@ -1802,8 +1802,9 @@ bl_thread(__unused void *argument, __unused wait_result_t result)
 			}
 		}
 		{
-			uint32_t aod_min = aod_level < 10 ? 10 : (aod_level > BL_DIMMED_MAX ? BL_DIMMED_MAX : aod_level);
-			goal = on == 2 ? (target > BL_DIMMED_MAX ? BL_DIMMED_MAX : (target < aod_min ? aod_min : target)) : target;
+			/* r93: treat aod_level as a ceiling (never boost a dimmer screen brighter when entering AOD) */
+			uint32_t aod_cap = aod_level < 10 ? 10 : (aod_level > BL_DIMMED_MAX ? BL_DIMMED_MAX : aod_level);
+			goal = on == 2 ? (target > aod_cap ? aod_cap : target) : target;
 		}
 		goal = goal > cap ? cap : goal;
 		if (now != goal << 10) {

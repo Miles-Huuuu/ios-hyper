@@ -44,9 +44,12 @@ ffw_app_icon(NSString *bid)
 	return nil;
 }
 
-/* r91: Flyme/HarmonyOS-style chrome metrics: 32 pt top drag bar, 26 pt bottom fullscreen bar. */
-static const CGFloat kFFBarH = 32.0;
-static const CGFloat kFFBottomBarH = 26.0;
+/* r93: Flyme minimalist frameless floating window — zero solid top/bottom bars.
+ * Subtle overlay zones float inside the content edge: top 22 pt drag strip + bottom 24 pt home indicator. */
+static const CGFloat kFFBarH = 0.0;
+static const CGFloat kFFBottomBarH = 0.0;
+static const CGFloat kFFTopDragH = 22.0;
+static const CGFloat kFFBottomHomeH = 24.0;
 
 /* Device body corner radius: UIScreen._displayCornerRadius when available, else 12.5% of width. */
 static CGFloat
@@ -184,6 +187,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	NSTimer *_kbTimer;
 	BOOL _resizeDockArmed;
 	BOOL _resizeDockRight;
+	BOOL _resizeFullArmed;
 	CGFloat _dragFullProgress;
 	CGRect _bottomStartFrame;
 	int _kbMissTicks;
@@ -258,7 +262,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	NSInteger scalePreset = [_prefs[@"defaultScale"] integerValue];
 	NSInteger aspectPreset = [_prefs[@"contentAspectMode"] integerValue];
 	BOOL stateValid = [st isKindOfClass:[NSDictionary class]] &&
-	    [st[@"schemaVer"] integerValue] == 3 &&
+	    [st[@"schemaVer"] integerValue] == 4 &&
 	    [st[@"scalePreset"] integerValue] == scalePreset &&
 	    [st[@"aspectPreset"] integerValue] == aspectPreset;
 	if (stateValid &&
@@ -294,7 +298,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 - (void)persistCardFrame:(CGRect)fr
 {
 	NSDictionary *st = @{
-		@"schemaVer": @3,
+		@"schemaVer": @4,
 		@"scalePreset": @([_prefs[@"defaultScale"] integerValue]),
 		@"aspectPreset": @([_prefs[@"contentAspectMode"] integerValue]),
 		@"w": @(fr.size.width),
@@ -325,7 +329,6 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}
 
 	CGSize scr = UIScreen.mainScreen.bounds.size;
-	CGFloat barH = kFFBarH;
 	CGRect cardFrame = [self initialCardFrameForScreen:scr];
 	CGFloat cardW = cardFrame.size.width;
 	CGFloat cardH = cardFrame.size.height;
@@ -391,89 +394,66 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_cardClip.clipsToBounds = YES;
 	[_cardShadow addSubview:_cardClip];
 
-	/* Top Flyme minimalist handle bar */
-	_topBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, barH)];
+	/* r93: full-bleed content viewport (zero solid top/bottom bars) */
+	_contentHost = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, cardH)];
+	_contentHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+	_contentHost.backgroundColor = ffw_dyn(UIColor.systemBackgroundColor, [UIColor colorWithWhite:0.08 alpha:1]);
+	_contentHost.clipsToBounds = YES;
+	[_cardClip addSubview:_contentHost];
+
+	/* Minimal transparent top drag strip overlaid inside the top edge (no buttons, no solid bar) */
+	_topBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cardW, kFFTopDragH)];
 	_topBar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-	_topBar.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.95 alpha:0.96], [UIColor colorWithWhite:0.16 alpha:0.96]);
+	_topBar.backgroundColor = UIColor.clearColor;
 	[_cardClip addSubview:_topBar];
 
-	/* Center capsule indicator */
-	UIView *pill = [[UIView alloc] initWithFrame:CGRectMake((cardW - 40) / 2, 13.5, 40, 5.0)];
+	UIView *pill = [[UIView alloc] initWithFrame:CGRectMake((cardW - 32) / 2, 7.0, 32, 3.5)];
 	pill.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-	pill.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.70 alpha:1], [UIColor colorWithWhite:0.48 alpha:1]);
-	pill.layer.cornerRadius = 2.25;
+	pill.backgroundColor = [UIColor colorWithWhite:0.90 alpha:0.55];
+	pill.layer.cornerRadius = 1.75;
+	pill.layer.shadowColor = UIColor.blackColor.CGColor;
+	pill.layer.shadowOpacity = 0.35f;
+	pill.layer.shadowRadius = 2.0;
+	pill.layer.shadowOffset = CGSizeZero;
 	pill.userInteractionEnabled = NO;
 	[_topBar addSubview:pill];
 
-	UIImageSymbolConfiguration *btnCfg = [UIImageSymbolConfiguration configurationWithPointSize:11.5 weight:UIImageSymbolWeightSemibold];
-
-	/* Top-left: Edge Mini-Dock button */
-	UIButton *dockBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-	dockBtn.frame = CGRectMake(8, 3, 28, 26);
-	dockBtn.tintColor = UIColor.secondaryLabelColor;
-	[dockBtn setImage:[UIImage systemImageNamed:@"minus.rectangle" withConfiguration:btnCfg] forState:UIControlStateNormal];
-	[dockBtn addAction:[UIAction actionWithHandler:^(UIAction *a) {
-		(void)a;
-		[me collapseToEdgeDockOnRight:fromRight];
-	}] forControlEvents:UIControlEventTouchUpInside];
-	[_topBar addSubview:dockBtn];
-
-	/* Subtle app name next to dock button (fades cleanly when narrow) */
-	_barTitle = [[UILabel alloc] initWithFrame:CGRectMake(38, 6, MAX(cardW - 108, 40), 20)];
+	_barTitle = [[UILabel alloc] initWithFrame:CGRectMake(24, 14, MAX(cardW - 48, 40), 16)];
 	_barTitle.autoresizingMask = UIViewAutoresizingFlexibleWidth;
-	_barTitle.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightMedium];
-	_barTitle.textColor = UIColor.tertiaryLabelColor;
+	_barTitle.font = [UIFont systemFontOfSize:10.0 weight:UIFontWeightSemibold];
+	_barTitle.textAlignment = NSTextAlignmentCenter;
+	_barTitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.85];
+	_barTitle.layer.shadowColor = UIColor.blackColor.CGColor;
+	_barTitle.layer.shadowOpacity = 0.45f;
+	_barTitle.layer.shadowRadius = 2.0;
+	_barTitle.layer.shadowOffset = CGSizeZero;
 	_barTitle.lineBreakMode = NSLineBreakByTruncatingTail;
 	_barTitle.alpha = 0.0;
 	_barTitle.userInteractionEnabled = NO;
 	[_topBar addSubview:_barTitle];
 
-	/* Top-right: Fullscreen & Close buttons */
-	UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-	closeBtn.frame = CGRectMake(cardW - 34, 3, 26, 26);
-	closeBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-	closeBtn.tintColor = UIColor.secondaryLabelColor;
-	[closeBtn setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:btnCfg] forState:UIControlStateNormal];
-	[closeBtn addAction:[UIAction actionWithHandler:^(UIAction *a) {
-		(void)a;
-		[me dismissAnimated:YES];
-	}] forControlEvents:UIControlEventTouchUpInside];
-	[_topBar addSubview:closeBtn];
-
-	UIButton *fullBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-	fullBtn.frame = CGRectMake(cardW - 62, 3, 26, 26);
-	fullBtn.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
-	fullBtn.tintColor = UIColor.secondaryLabelColor;
-	[fullBtn setImage:[UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right" withConfiguration:btnCfg] forState:UIControlStateNormal];
-	[fullBtn addAction:[UIAction actionWithHandler:^(UIAction *a) {
-		(void)a;
-		[me expandToFullscreen];
-	}] forControlEvents:UIControlEventTouchUpInside];
-	[_topBar addSubview:fullBtn];
-
-	/* Top bar pan (move / dock / dismiss / expand) & double-tap (fullscreen) */
+	/* Top drag strip pan (move / edge-dock / flick-close / pull-down expand) & double-tap (fullscreen) */
 	UIPanGestureRecognizer *movePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleMovePan:)];
 	[_topBar addGestureRecognizer:movePan];
 	UITapGestureRecognizer *dblTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(expandToFullscreen)];
 	dblTap.numberOfTapsRequired = 2;
 	[_topBar addGestureRecognizer:dblTap];
 
-	/* Content viewport (top bar 32 pt + bottom fullscreen bar 26 pt are chrome, not app layout) */
-	_contentHost = [[UIView alloc] initWithFrame:CGRectMake(0, barH, cardW, cardH - barH - kFFBottomBarH)];
-	_contentHost.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-	_contentHost.backgroundColor = ffw_dyn(UIColor.systemBackgroundColor, [UIColor colorWithWhite:0.08 alpha:1]);
-	_contentHost.clipsToBounds = YES;
-	[_cardClip addSubview:_contentHost];
-
-	/* r91: Flyme-style bottom indicator — drag down for fullscreen, sideways to dock. */
-	_bottomBar = [[UIView alloc] initWithFrame:CGRectMake(0, cardH - kFFBottomBarH, cardW, kFFBottomBarH)];
-	_bottomBar.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleTopMargin;
-	_bottomBar.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.95 alpha:0.96], [UIColor colorWithWhite:0.16 alpha:0.96]);
+	/* r93: transparent embedded Home Indicator overlaid inside the bottom edge (drag up/down for fullscreen, sideways to dock) */
+	CGFloat homeW = MIN(MAX(cardW * 0.60, 96.0), 156.0);
+	_bottomBar = [[UIView alloc] initWithFrame:CGRectMake((cardW - homeW) / 2.0, cardH - kFFBottomHomeH, homeW, kFFBottomHomeH)];
+	_bottomBar.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin | UIViewAutoresizingFlexibleTopMargin;
+	_bottomBar.backgroundColor = UIColor.clearColor;
 	[_cardClip addSubview:_bottomBar];
-	_bottomGrabber = [[UIView alloc] initWithFrame:CGRectMake((cardW - 54) / 2, (kFFBottomBarH - 5) / 2, 54, 5)];
+	CGFloat gw = MIN(MAX(cardW * 0.34, 80.0), 116.0);
+	_bottomGrabber = [[UIView alloc] initWithFrame:CGRectMake((homeW - gw) / 2.0, kFFBottomHomeH - 11.0, gw, 4.0)];
 	_bottomGrabber.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleRightMargin;
-	_bottomGrabber.backgroundColor = ffw_dyn([UIColor colorWithWhite:0.62 alpha:1], [UIColor colorWithWhite:0.52 alpha:1]);
-	_bottomGrabber.layer.cornerRadius = 2.5;
+	_bottomGrabber.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.78];
+	_bottomGrabber.layer.cornerRadius = 2.0;
+	_bottomGrabber.layer.shadowColor = UIColor.blackColor.CGColor;
+	_bottomGrabber.layer.shadowOpacity = 0.40f;
+	_bottomGrabber.layer.shadowRadius = 2.5;
+	_bottomGrabber.layer.shadowOffset = CGSizeZero;
 	_bottomGrabber.userInteractionEnabled = NO;
 	[_bottomBar addSubview:_bottomGrabber];
 	_bottomBar.userInteractionEnabled = YES;
@@ -561,6 +541,8 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	pv.translatesAutoresizingMaskIntoConstraints = YES;
 	[_contentHost addSubview:pv];
 	[self layoutPresentationView];
+	[_cardClip bringSubviewToFront:_topBar];
+	[_cardClip bringSubviewToFront:_bottomBar];
 	[_cardClip bringSubviewToFront:_resizeBL];
 	[_cardClip bringSubviewToFront:_resizeBR];
 }
@@ -646,9 +628,11 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 - (UIView *)makeResizeCornerOnRight:(BOOL)right inCardSize:(CGSize)sz
 {
-	CGFloat hit = 28.0;
-	UIView *v = [[UIView alloc] initWithFrame:CGRectMake(right ? (sz.width - hit) : 0,
-	    sz.height - kFFBottomBarH - hit, hit, hit)];
+	/* r93: keep handles cleanly inside the 26 pt rounded corner with generous 38x38 hit zone. */
+	CGFloat hit = 38.0;
+	CGFloat inset = 2.0;
+	UIView *v = [[UIView alloc] initWithFrame:CGRectMake(right ? (sz.width - hit - inset) : inset,
+	    sz.height - hit - inset, hit, hit)];
 	v.autoresizingMask = (right ? UIViewAutoresizingFlexibleLeftMargin : UIViewAutoresizingFlexibleRightMargin)
 	    | UIViewAutoresizingFlexibleTopMargin;
 	v.backgroundColor = UIColor.clearColor;
@@ -656,14 +640,18 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 
 	CAShapeLayer *arc = [CAShapeLayer layer];
 	arc.fillColor = UIColor.clearColor.CGColor;
-	arc.strokeColor = [UIColor colorWithWhite:0.55 alpha:0.65].CGColor;
+	arc.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.78].CGColor;
 	arc.lineWidth = 3.0;
 	arc.lineCap = kCALineCapRound;
+	arc.shadowColor = UIColor.blackColor.CGColor;
+	arc.shadowOpacity = 0.45f;
+	arc.shadowRadius = 2.0;
+	arc.shadowOffset = CGSizeZero;
 	UIBezierPath *p = [UIBezierPath bezierPath];
 	if (right) {
-		[p addArcWithCenter:CGPointMake(hit - 16, hit - 16) radius:10 startAngle:0.15 endAngle:(CGFloat)(M_PI_2 - 0.15) clockwise:YES];
+		[p addArcWithCenter:CGPointMake(hit - 22, hit - 22) radius:14 startAngle:0.12 endAngle:(CGFloat)(M_PI_2 - 0.12) clockwise:YES];
 	} else {
-		[p addArcWithCenter:CGPointMake(16, hit - 16) radius:10 startAngle:(CGFloat)(M_PI_2 + 0.15) endAngle:(CGFloat)(M_PI - 0.15) clockwise:YES];
+		[p addArcWithCenter:CGPointMake(22, hit - 22) radius:14 startAngle:(CGFloat)(M_PI_2 + 0.12) endAngle:(CGFloat)(M_PI - 0.12) clockwise:YES];
 	}
 	arc.path = p.CGPath;
 	[v.layer addSublayer:arc];
@@ -681,59 +669,69 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 		_isInteracting = YES;
 		_resizeStartFrame = _cardShadow.frame;
 		_resizeDockArmed = NO;
+		_resizeFullArmed = NO;
 		_resizeDockRight = right;
 		[self.delegate freeformFireHapticSelection:NO];
 		[UIView animateWithDuration:0.14 animations:^{ self->_barTitle.alpha = 1.0; }];
 		return;
 	}
+	CGPoint t = [gr translationInView:_hostWin.rootViewController.view];
+	CGPoint vel = [gr velocityInView:_hostWin.rootViewController.view];
+	CGFloat dx = right ? t.x : -t.x;
+	CGFloat vx = right ? vel.x : -vel.x;
 	if (gr.state == UIGestureRecognizerStateChanged) {
-		/* r91: lock the CONTENT aspect and allow shrinking down to a mini card (34% width);
-		 * pushing inward to the minimum arms the edge mini-dock (Flyme-style shrink & hang). */
-		CGFloat chromeH = kFFBarH + kFFBottomBarH;
-		CGPoint t = [gr translationInView:_hostWin.rootViewController.view];
-		CGFloat dx = right ? t.x : -t.x;
 		CGFloat startW = MAX(_resizeStartFrame.size.width, 1.0);
-		CGFloat startContentH = MAX(_resizeStartFrame.size.height - chromeH, 100.0);
+		CGFloat startContentH = MAX(_resizeStartFrame.size.height, 100.0);
 		CGFloat contentAspect = startContentH / startW;
-		CGFloat minW = scr.width * 0.34;
-		CGFloat maxW = scr.width * 0.92;
+		CGFloat minW = scr.width * 0.36;
+		CGFloat maxW = scr.width * 0.90;
+		CGFloat fullW = scr.width * 0.86;
 		CGFloat maxCardH = scr.height * 0.86;
-		CGFloat newW = MIN(MAX(startW + dx, minW), maxW);
-		/* r91 review P1-5: merely reaching minW keeps a minimum-size card; the dock arms only when
-		 * the finger keeps pushing 24 pt past the minimum. */
-		BOOL atMin = (startW + dx < minW - 24.0);
-		if (newW <= minW + 0.5) {
-			newW = minW;
-		}
-		CGFloat newH = newW * contentAspect + chromeH;
+		CGFloat rawW = startW + dx;
+		CGFloat newW = MIN(MAX(rawW, minW), maxW);
+		/* r93: outward drag past 86% + 18 pt arms fullscreen; inward push 14 pt past minW arms edge mini-dock. */
+		BOOL armFull = (rawW >= fullW + 18.0) || (vx > 650.0 && newW >= scr.width * 0.80);
+		BOOL armDock = !armFull && [_prefs[@"edgeDockEnabled"] boolValue] &&
+		    ((rawW <= minW - 14.0) || (vx < -650.0 && newW <= minW + 24.0));
+		CGFloat newH = newW * contentAspect;
 		if (newH > maxCardH) {
 			newH = maxCardH;
-			newW = MIN(MAX((newH - chromeH) / contentAspect, minW), maxW);
-			newH = MIN(newW * contentAspect + chromeH, maxCardH);
+			newW = MIN(MAX(newH / contentAspect, minW), maxW);
+			newH = MIN(newW * contentAspect, maxCardH);
 		}
-		/* L2: never push the card's bottom past the screen while dragging */
 		CGFloat maxBottomH = scr.height - _resizeStartFrame.origin.y - 8.0;
 		if (newH > maxBottomH) {
 			newH = MAX(maxBottomH, 220.0);
-			newW = MIN(MAX((newH - chromeH) / contentAspect, minW), maxW);
-			newH = MIN(newW * contentAspect + chromeH, MAX(maxBottomH, 220.0));
+			newW = MIN(MAX(newH / contentAspect, minW), maxW);
+			newH = MIN(newW * contentAspect, MAX(maxBottomH, 220.0));
 		}
 		if (newH < 220.0) {
 			newH = 220.0;
-			newW = MIN(MAX((newH - chromeH) / contentAspect, minW), maxW);
+			newW = MIN(MAX(newH / contentAspect, minW), maxW);
 		}
 		CGFloat newX = right ? _resizeStartFrame.origin.x : (CGRectGetMaxX(_resizeStartFrame) - newW);
 		newX = MIN(MAX(newX, 8.0), scr.width - newW - 8.0);
 		_cardShadow.frame = CGRectMake(newX, _resizeStartFrame.origin.y, newW, newH);
 
-		BOOL armDock = atMin && [_prefs[@"edgeDockEnabled"] boolValue];
-		if (armDock != _resizeDockArmed) {
+		if (armDock != _resizeDockArmed || armFull != _resizeFullArmed) {
 			_resizeDockArmed = armDock;
-			[self.delegate freeformFireHapticSelection:armDock];
+			_resizeFullArmed = armFull;
+			[self.delegate freeformFireHapticSelection:(armDock || armFull)];
 		}
-		_zoneHintBadge.text = armDock
-		    ? (ffw_zh() ? @"再向内推 · 松手贴边挂起" : @"Keep pushing · release to Mini-Dock")
-		    : (ffw_zh() ? @"缩至最小可挂起" : @"Shrink to mini-dock");
+		if (armFull) {
+			CGRect fullRect = CGRectInset((CGRect){ CGPointZero, scr }, 10.0, 10.0);
+			_zonePreviewLayer.fillColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.16].CGColor;
+			_zonePreviewLayer.strokeColor = [UIColor colorWithRed:0.18 green:0.54 blue:0.98 alpha:0.82].CGColor;
+			_zonePreviewLayer.path = [UIBezierPath bezierPathWithRoundedRect:fullRect cornerRadius:26.0].CGPath;
+			_zonePreviewLayer.opacity = 1.0;
+			_zoneHintBadge.text = ffw_zh() ? @"松手全屏展开" : @"Release for Fullscreen";
+		} else if (armDock) {
+			_zonePreviewLayer.opacity = 0.0;
+			_zoneHintBadge.text = ffw_zh() ? @"松手贴边挂起" : @"Release to Mini-Dock";
+		} else {
+			_zonePreviewLayer.opacity = 0.0;
+			_zoneHintBadge.text = ffw_zh() ? @"外拉全屏 · 内推挂起" : @"Pull out: Full · Push in: Dock";
+		}
 		[_zoneHintBadge sizeToFit];
 		CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
 		_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, scr.height - 110.0, bw, 30.0);
@@ -743,15 +741,23 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	}
 	if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
 		_isInteracting = NO;
+		_zonePreviewLayer.opacity = 0.0;
 		[UIView animateWithDuration:0.15 animations:^{ self->_zoneHintBadge.alpha = 0.0; self->_barTitle.alpha = 0.0; }];
-		if (_resizeDockArmed && gr.state == UIGestureRecognizerStateEnded && [_prefs[@"edgeDockEnabled"] boolValue]) {
-			_resizeDockArmed = NO;
+		BOOL doFull = _resizeFullArmed && gr.state == UIGestureRecognizerStateEnded;
+		BOOL doDock = _resizeDockArmed && gr.state == UIGestureRecognizerStateEnded && [_prefs[@"edgeDockEnabled"] boolValue];
+		_resizeFullArmed = NO;
+		_resizeDockArmed = NO;
+		if (doFull) {
+			[self.delegate freeformFireHapticSelection:YES];
+			[self expandToFullscreen];
+			return;
+		}
+		if (doDock) {
 			_dockYRatio = MIN(MAX(CGRectGetMidY(_cardShadow.frame) / MAX(scr.height, 1.0), 0.16), 0.80);
 			[self.delegate freeformFireHapticSelection:YES];
 			[self collapseToEdgeDockOnRight:_resizeDockRight];
 			return;
 		}
-		_resizeDockArmed = NO;
 		_savedCardFrame = _cardShadow.frame;
 		_baseCardFrame = _savedCardFrame;
 		[self persistCardFrame:_savedCardFrame];
@@ -1203,9 +1209,9 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	CGPoint t = [gr translationInView:root];
 	CGPoint v = [gr velocityInView:root];
 	if (gr.state == UIGestureRecognizerStateChanged) {
-		if (t.y > 4.0 && fabs(t.y) >= fabs(t.x)) {
-			/* Downward drag: preview expanding toward the full screen */
-			CGFloat prog = MIN(MAX(t.y / 120.0, 0.0), 1.0);
+		if (fabs(t.y) > 4.0 && fabs(t.y) >= fabs(t.x)) {
+			/* r93: dragging the embedded Home indicator either up OR down previews fullscreen expansion */
+			CGFloat prog = MIN(MAX(fabs(t.y) / 110.0, 0.0), 1.0);
 			_dragFullProgress = prog;
 			CGRect full = CGRectInset((CGRect){ CGPointZero, scr }, 6.0, 6.0);
 			CGRect f = CGRectMake(
@@ -1215,12 +1221,12 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			    _bottomStartFrame.size.height + (full.size.height - _bottomStartFrame.size.height) * prog);
 			_cardShadow.frame = f;
 			[self layoutPresentationView];
-			_zoneHintBadge.text = (prog >= 0.55)
+			_zoneHintBadge.text = (prog >= 0.50)
 			    ? (ffw_zh() ? @"松手全屏显示" : @"Release for Fullscreen")
-			    : (ffw_zh() ? @"继续下拉进入全屏" : @"Pull down for fullscreen");
+			    : (ffw_zh() ? @"继续滑动展开全屏" : @"Slide to expand fullscreen");
 			[_zoneHintBadge sizeToFit];
 			CGFloat bw = _zoneHintBadge.bounds.size.width + 26.0;
-			CGFloat by = (prog >= 0.55) ? 104.0 : (scr.height - 110.0);
+			CGFloat by = (prog >= 0.50) ? 104.0 : (scr.height - 110.0);
 			_zoneHintBadge.frame = CGRectMake((scr.width - bw) / 2.0, by, bw, 30.0);
 			_zoneHintBadge.alpha = 1.0;
 			_zonePreviewLayer.opacity = 0.0;
@@ -1257,7 +1263,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 			[UIView animateWithDuration:0.22 animations:^{ self->_cardShadow.frame = self->_bottomStartFrame; }];
 			return;
 		}
-		if (_dragFullProgress > 0.0 && (_dragFullProgress >= 0.55 || v.y > 700.0)) {
+		if (_dragFullProgress > 0.0 && (_dragFullProgress >= 0.50 || fabs(v.y) > 650.0)) {
 			[self.delegate freeformFireHapticSelection:YES];
 			[self expandToFullscreen];
 			return;
@@ -1330,6 +1336,7 @@ typedef NS_ENUM(NSInteger, HKFFDragHint) {
 	_kbShiftY = 0;
 	_kbTop = UIScreen.mainScreen.bounds.size.height;
 	_resizeDockArmed = NO;
+	_resizeFullArmed = NO;
 	_dragFullProgress = 0.0;
 	[_kbTimer invalidate];
 	_kbTimer = nil;

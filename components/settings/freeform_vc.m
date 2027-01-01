@@ -485,12 +485,12 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 		    : @"Flyme-style floating window and bottom-corner Fan Dock launcher. On by default; create /var/jb/.freeform_disabled to disable safely.";
 	case HKFFSecTrigger:
 		return _zh
-		    ? @"从屏幕右下角或左下角向屏幕中央以 24°~78° 斜滑（约 16 pt 起触发）即可拉出扇形应用栏；热区默认 56 pt，1/4 椭圆加 20 pt 贴边 L 型条，避开底部横条与侧滑返回区域。"
-		    : @"Swipe diagonally inward (24°–78°, from ~16 pt) from the bottom-right/left corner to open the radial Fan Dock; the default 56 pt zone is a quarter ellipse plus a 20 pt bezel L-strip, clear of the Home Bar and Edge Back.";
+		    ? @"从屏幕左右下角上方侧边条（避开底部 36 pt 系统手势区）向中央斜滑即可拉出扇形应用栏。"
+		    : @"Swipe diagonally inward from the raised lower-side grip strips (clear of the bottom 36 pt system-gesture zone) to open the Fan Dock.";
 	case HKFFSecWindow:
 		return _zh
-		    ? @"小窗内容比例可选 3:4 / 标准(3:4.575) / 16:9 / 同屏，底角等比缩放不会拉扁；圆角按机身圆角同比例缩放；拖动顶部胶囊移动，双击或下拉底部指示条全屏，上甩关闭，向右/左边缘拖动或缩至最小松手贴边挂起；点击小窗外空白处关闭；弹出键盘时小窗自动上移/缩小避免遮挡。"
-		    : @"Content keeps 3:4 / Standard (3:4.575) / 16:9 / Screen aspect on resize; corner radius scales with the device body; drag the top pill to move, double-tap or pull the bottom indicator down for fullscreen, flick up to close, drag to an edge or shrink to minimum to hang in the mini-dock; tap outside to close; the card slides/scales above the keyboard.";
+		    ? @"Flyme 极简无边框：去掉上下实体条与顶栏按钮；拖动顶部微条移动、上甩关闭；拖动内嵌小白条上/下滑全屏、横滑挂起；底角手柄外拉全屏、内推挂起；点击窗外空白收起。"
+		    : @"Minimal frameless Flyme card: no solid bars or top buttons; drag the top strip to move or flick up to close; drag the embedded home indicator up/down for fullscreen or sideways to dock; pull bottom corners out for fullscreen or push in to dock; tap outside to close.";
 	case HKFFSecDiag:
 		return _zh
 		    ? @"「测试小窗」立即呼出示例小窗；「小窗探针与日志」直达诊断页的小窗交互分类，可运行探针、查看探针/运行日志与配置。"
@@ -602,7 +602,7 @@ typedef NS_ENUM(NSInteger, HKFFSection) {
 	 }
 	 if (indexPath.section == HKFFSecWindow && indexPath.row == 0) {
 		HKFFPrefSeg *seg = [self makeSegWithItems:@[
-			_zh ? @"紧凑 60%" : @"Compact 60%", _zh ? @"标准 68%" : @"Standard 68%", _zh ? @"偏大 76%" : @"Large 76%" ]
+			_zh ? @"紧凑 56%" : @"Compact 56%", _zh ? @"标准 64%" : @"Standard 64%", _zh ? @"偏大 72%" : @"Large 72%" ]
 		                                   values:@[ @(HKFreeformScaleCompact), @(HKFreeformScaleStandard), @(HKFreeformScaleLarge) ]
 		                                      key:@"defaultScale"
 		                                  current:[_prefs[@"defaultScale"] integerValue]];
